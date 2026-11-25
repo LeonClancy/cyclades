@@ -4,7 +4,7 @@
 
 ## 專案現況
 
-- 立項階段，還沒有程式碼。動工前先讀 `docs/charter.md` 的「待決事項」，還沒決定的選擇（技術棧、與朋友專案的關係、部署位置、durable 層）不要自行拍板。
+- 立項階段，還沒有程式碼。動工前先讀 `docs/charter.md` 的「待決事項」，還沒決定的選擇（部署位置、durable 層等）不要自行拍板；已決定的事項在 `docs/decisions/`。
 - 設計依據在 `docs/research/multi-machine-agent-control-plane.md`。實作偏離報告的建議時，先說明理由並取得使用者同意。
 
 ## 名稱

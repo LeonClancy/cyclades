@@ -92,8 +92,13 @@ motu node daemon（每台機器一個，憑證只在這裡）
 
 ## 待決事項
 
-1. **與朋友專案的關係**：同一個資料夾下有兩個朋友的專案，要決定只參考還是整合。
-2. **技術棧**：Claude Agent SDK 與 Codex app-server 的型別都以 TypeScript 為主。建議 TypeScript 加 Bun，Phase 0 開始前確認。
-3. **控制平面部署位置**：公開 HTTPS／WSS 端點，或全部放進 Tailscale。
-4. **durable 層**：DBOS、Restate 或自建狀態機，Phase 2 前決定。
-5. **是否直接站在現成專案上**：HAPI 的多機能力與授權、Rivet Sandbox Agent 的事件 schema，Phase 1 前花半天確認。
+已決定：
+
+- 與朋友專案的關係：只當設計參考，不重用程式碼、不整合、不當成依賴。見 [decisions/friend-projects-as-references.md](decisions/friend-projects-as-references.md)。
+- 技術棧：TypeScript 加 Bun，用 mise 固定版本。見 [decisions/tech-stack.md](decisions/tech-stack.md)。
+
+待決：
+
+1. **控制平面部署位置**：公開 HTTPS／WSS 端點，或全部放進 Tailscale。
+2. **durable 層**：DBOS、Restate 或自建狀態機，Phase 2 前決定。
+3. **是否直接站在現成專案上**：HAPI 的多機能力與授權、Rivet Sandbox Agent 的事件 schema，Phase 1 前花半天確認。
