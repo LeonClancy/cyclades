@@ -1,44 +1,34 @@
 # Cyclades 立項文件
 
 狀態：立項中（2026-11-25）
-研究依據：[docs/research/multi-machine-agent-control-plane.md](research/multi-machine-agent-control-plane.md)
+
+本文件只寫核心思想：這個工具存在的理由，以及它不管長成什麼樣子都不能違反的原則。具體的使用情境放在 [scenarios.md](scenarios.md)，怎麼做放在 [research/](research/) 與 [decisions/](decisions/)，還沒決定的事放在 [open-questions.md](open-questions.md)。這些文件可以隨時改寫，本文件只在核心思想改變時才改。
 
 ## 一句話
 
-一個入口，管所有機器上的所有 coding agent：在手機或瀏覽器開 session、指定在哪台機器跑、用哪家 agent，核准工具呼叫，並在機器之間、廠牌之間 handoff。
+一個入口，連到所有機器上的所有 agent。
 
-## 背景
+## 為什麼存在
 
-用 Orca ADE 之後，agent fleet 的協作能力很明顯：對話之間可以輕鬆 handoff，agent 可以開別家的 agent 交辦事情。但這些能力綁在單一台機器上。手上有多台機器（工作機、家用機、伺服器）時，每台都是一座孤島：
+單機的 agent fleet 工具已經證明，多個 agent 協作的能力很強：對話之間可以輕鬆交接，agent 可以開別家的 agent 來交辦事情。但這些能力都止於一台機器。手上有好幾台機器時，每台都是一座孤島：工作和脈絡帶不到另一台，人一離開那台電腦，就跟上面的 agent 斷了聯繫。
 
-- 換機器就要重開 session，前一台的脈絡帶不過來。
-- 離開電腦就看不到進度，也沒辦法核准 agent 卡住等待的工具呼叫。
-- 各家 agent（Claude、Codex、Antigravity、其他 ACP agent）各有自己的介面與 session 格式。
+Cyclades 要把機器之間的這道邊界拿掉。
 
-目前看過的參考對象各解決了一部分：
+## 核心思想
 
-| 對象 | 解決了什麼 | 缺什麼 |
-|---|---|---|
-| Orca ADE | 單機 agent fleet、Run／Task／Dispatch 編排、跨廠牌委派 | 只限一台機器；Remote Orca Server 需要私網撥入 |
-| OpenClaw（龍蝦） | Gateway 加節點的連線模型、能力宣告、IM 入口 | 事件不重播，長任務斷線會掉資料 |
-| 各家 SDK | Claude Agent SDK、Codex app-server、ACP adapter 都已穩定可用 | 只管單一 session，沒有跨機與入口 |
-
-## 目標
-
-1. **單一入口**：Telegram（先）與 Web（後）可以列出、開啟、接續任何機器上的 session。
-2. **多機**：每台機器跑一個 node daemon，主動外連控制平面，不需要開入站埠或私網。
-3. **多廠牌**：Claude 與 Codex 用原生驅動，其他 agent 走 ACP；介面依能力矩陣顯示可用功能。
-4. **遠端核准**：工具呼叫的核准可以在手機上處理，可以隔夜再回。
-5. **跨機 handoff**：session 可以從一台機器交給另一台、從一家交給另一家，以 git branch 加交接筆記為可攜單位。
-6. **憑證不離機**：每台節點用自己的登入或 key，控制平面只存 `credential_ref`。
+1. **一個入口**：人只需要面對一個對話入口，不需要知道背後有幾台機器、幾家 agent。
+2. **機器不是邊界**：工作、脈絡和協作不受限於單一台機器，可以在機器之間交接。
+3. **廠牌不是邊界**：任何 agent 都能把事情交辦給另一家的 agent。
+4. **人只在需要判斷時出現**：能自己做的就自己做，只有需要人的決定、或要做不可逆的事時才找人，而且找人時要帶著足以讓人回答的脈絡。
+5. **內容留在原地**：程式碼和完整輸出留在執行的機器上，入口只傳遞人需要的部分。
+6. **憑證留在原地**：每台機器用自己的登入，不集中保管。
+7. **站在既有工具上，但不依附任何一個**：只透過官方介面接 agent 和既有的工具，不重造它們已經做好的事。每個外部工具都只是一個可以替換的 adapter，它的概念不進入 Cyclades 的核心模型。
 
 ## 非目標
 
-- 不做多租戶或給其他人用的服務。只給本人使用，這也是能用訂閱登入的前提（見研究報告「認證與服務條款」）。
-- 不取代 Orca 的單機編排能力；Orca 可以是某台節點上的執行器。
-- 不解析 TUI、不修改 agent binary，只透過官方介面（SDK、app-server、ACP）接 agent。
-- 不自建 agent loop、不做模型推論轉接（不是 LLM proxy）。
-- 第一版不做環境佈建（box、VM）。
+- 不做多租戶或給其他人用的服務，只給本人使用。這也是各台機器能用本人訂閱登入的前提（見研究報告「認證與服務條款」）。
+- 不自建 agent loop，也不做模型推論轉接（不是 LLM proxy）。
+- 不解析 TUI、不修改 agent binary。
 
 ## 命名
 
@@ -47,58 +37,20 @@
 | 名稱 | 指的是 |
 |---|---|
 | Cyclades | 整個專案；CLI 縮寫 `cyc` |
-| delos | 控制平面（中心的島與堡壘） |
-| motu | 每台機器上的 node daemon（環礁外圈的小島） |
-| herald | Telegram 入口（傳令官） |
+| delos | 中心：入口背後的控制平面 |
+| motu | 每台機器上的常駐程式（環礁外圈的小島） |
+| herald | 對話入口（傳令官） |
 
-元件名稱是工作名稱，Phase 0 動工前可以再調整。命名時查過撞名：搜尋沒有找到叫 Cyclades 的開發工具，npm 裸名 `cyclades` 也還沒被註冊；GitHub org 與商標還沒查。
+元件名稱是工作名稱，可以再調整。命名時查過撞名：搜尋沒有找到叫 Cyclades 的開發工具，npm 裸名 `cyclades` 也還沒被註冊；GitHub org 與商標還沒查。
 
-## 架構摘要
+## 參考對象
 
-```
-herald：Telegram / Web
-      │ long polling（無入站埠）
-      ▼
-delos 控制平面：node registry、session registry、event log（session_id + seq）、approval gateway、router
-      ▲ outbound WSS，ACP v2 形狀的訊息加信封
-      │
-motu node daemon（每台機器一個，憑證只在這裡）
-  ├ Claude 驅動器：Claude Agent SDK
-  ├ Codex 驅動器：codex app-server
-  └ 通用 ACP 驅動器：agy、gemini、opencode 等
-```
+| 對象 | 借鏡什麼 |
+|---|---|
+| Orca ADE | 單機 agent fleet、跨廠牌委派、對話交接 |
+| OpenClaw（龍蝦） | Gateway 加節點的連線模型、IM 入口 |
+| 朋友的兩個專案 | 只當設計參考，見 [decisions/friend-projects-as-references.md](decisions/friend-projects-as-references.md) |
+| 各家 SDK 與 ACP | 驅動 agent 的官方介面 |
+| CI runner（GitHub Actions、Buildkite、Nomad） | 節點主動外連、能力宣告、心跳與租約 |
 
-設計理由與各元件範本見研究報告。
-
-## 里程碑
-
-| 階段 | 範圍 | 完成標準 |
-|---|---|---|
-| 0：單機打通 | Telegram bot、daemon 與控制平面同一行程、Claude 驅動器、一個 topic 一個 session、核准按鈕、SQLite 事件表 | 在手機上開 session、看串流、核准、中斷、resume |
-| 1：多機與第二家 | 控制平面獨立；節點 enrollment、能力宣告、心跳與租約；Codex 驅動器；依能力產生 UI | 兩台機器、兩家 agent，以 `--on` 派工；節點斷線時任務標成 `lost` 並通知 |
-| 2：可靠性與長尾 | durable 核准、Claude `defer`、`/handoff`、通用 ACP 驅動器、用量面板 | 跨機、跨廠牌 handoff 可重現；核准可隔夜處理 |
-| 3：對外相容 | 對外開放 ACP 端點；跨 agent 委派改用 A2A | 同一 session 可以同時從 Telegram 與編輯器操作 |
-
-## 風險
-
-| 風險 | 影響 | 對策 |
-|---|---|---|
-| 服務條款：訂閱登入只限個人使用 | 做成多人服務就必須改 API key | 非目標寫明只給本人用；節點能力宣告標註憑證類型 |
-| ACP v2 尚未凍結，遠端傳輸還是 RFD | 線上協定可能要改 | 只借 v2 的訊息形狀，傳輸自訂；保留換成 `/acp` 的空間 |
-| 各家 SDK 更新頻繁 | 驅動器跟不上 | 只用官方介面；驅動器各自獨立、各自 pin 版本 |
-| Telegram 私人聊天 topics 是新功能 | 可能不穩 | 保留「群組加 forum topics」備援 |
-| Telegram 訊息是 prompt injection 入口 | agent 被惡意輸入操控 | user ID 白名單；repo、branch 名稱當不可信資料 |
-| 有副作用的任務重跑 | 重複 push、改檔 | 租約過期標成 `lost`，由人決定，不自動重派 |
-
-## 待決事項
-
-已決定：
-
-- 與朋友專案的關係：只當設計參考，不重用程式碼、不整合、不當成依賴。見 [decisions/friend-projects-as-references.md](decisions/friend-projects-as-references.md)。
-- 技術棧：TypeScript 加 Bun，用 mise 固定版本。見 [decisions/tech-stack.md](decisions/tech-stack.md)。
-
-待決：
-
-1. **控制平面部署位置**：公開 HTTPS／WSS 端點，或全部放進 Tailscale。
-2. **durable 層**：DBOS、Restate 或自建狀態機，Phase 2 前決定。
-3. **是否直接站在現成專案上**：HAPI 的多機能力與授權、Rivet Sandbox Agent 的事件 schema，Phase 1 前花半天確認。
+詳細比較見 [research/multi-machine-agent-control-plane.md](research/multi-machine-agent-control-plane.md)。
