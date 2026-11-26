@@ -12,8 +12,8 @@
    - Claude 的權限請求與提問發生在 loop 內，「需要人」要從 callback 內發出，不能等回合結束才判斷。
    - 契約定下來後，評估 motu 是否還需要在行程內接 SDK。契約只要要求「可延後的核准」或「全量工具稽核」其中一項，Claude 路徑就需要 TS 或 Python 行程；兩項都不需要的話，motu 有機會改用 Rust（見 `decisions/tech-stack.md` 最後一節）。
 2. **每台機器的隔離基準**：各家預設讓 agent 讀得到家目錄與環境變數裡的憑證，sandbox 只包 shell，repo 裡的 agent 設定檔可能在信任前就生效。要先定出 motu 啟動 agent 時的基準：環境變數白名單（motu 自己連 delos 的 token 不能被 agent 讀到）、讀取限制（`~/.ssh`、雲端憑證、各 agent CLI 的登入檔）、egress allowlist、repo 信任政策（預設不載入 repo 內的 agent 設定）。
-3. **Orca adapter 是否可行**：orca CLI 能不能被程式驅動，能不能把 agent 的提問與完成事件往外送。要做一個 spike 驗證，驗證項目包括：能否攔截被自動放行的工具呼叫、能否延後核准、能否設定子程序環境與 sandbox。
-4. **第二個 adapter**：早一點用 Claude Agent SDK 直接跑一個最小版本，用來驗證契約沒有漏掉 Orca 專屬的東西。最小版本就要鎖定 `settingSources`、`strictMcpConfig`、`CLAUDE_CONFIG_DIR`、auto memory、`env` 白名單，並設定 `maxTurns` 與 `maxBudgetUsd`（預設都是無上限）。
+3. **Claude adapter 的最小版本**：adapter 的接入方式與順序已決定（見 [decisions/execution-adapters.md](decisions/execution-adapters.md)）。最小版本就要鎖定 `settingSources`、`strictMcpConfig`、`CLAUDE_CONFIG_DIR`、auto memory、`env` 白名單，並設定 `maxTurns` 與 `maxBudgetUsd`（預設都是無上限）。
+4. **`agy acp` spike**：實作 Gemini adapter 前，驗證 `agy acp` 是否支援 ACP 的 `systemPrompt`、權限請求的實際形狀、sandbox 與環境變數的設定方式。
 5. **入口放在哪裡與用什麼憑證**：入口要常駐，目前傾向放在雲端 VM。它本身呼叫模型時，憑證要怎麼處理（建議用 API key；ChatGPT 登入的 token 依條款不能放在遠端環境）。
 
 ## Phase 1 前
@@ -24,6 +24,7 @@
 
 ## 之後
 
+- **第三方工具的 adapter**：Orca 等第三方工具排在三家原生 agent 之後。接入前先驗證 orca CLI 能不能被程式驅動、能不能把提問與完成事件往外送、能否攔截被自動放行的工具呼叫、能否延後核准、能否設定子程序環境與 sandbox。
 9. **人直接接手時的狀態同步**：工作跑到一半，人在電腦前直接打開執行層接手，入口要怎麼知道狀態變了。adapter 自己的 stream 看不到另一個行程的操作，要靠 session 檔變動或 hooks（例如 `SessionStart`）偵測。
 10. **記憶專案的介面**：最少要能「查」和「寫入事件」；用 MCP 或其他形式。用 MCP 的話，寫入端也是一條對外管道（Codex 的 sandbox 不管 MCP），要列入安全分析。
 11. **durable 層**：DBOS、Restate 或自建狀態機。要能處理兩類核准：可以釋放行程的，與必須維持行程的。

@@ -42,7 +42,7 @@
 ## 執行層
 
 - 目前覺得 Orca 很好用，派出去的 agent 想跑在各台機器的 Orca 裡，坐到那台電腦前就看得到、接得手。
-- Orca 不是必需品，只是第一個 adapter（核心思想第 7 條）。
+- Orca 不是必需品，只是其中一個 adapter（核心思想第 7 條）。執行層先接 Claude、Codex、Gemini 三家原生 agent，Orca 等第三方工具排在之後（見 `decisions/execution-adapters.md`）。
 
 ## 開發方式
 
