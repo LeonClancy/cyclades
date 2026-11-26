@@ -39,7 +39,7 @@ export async function workBranchCommit(repoPath: string, workId: string): Promis
   return oid;
 }
 
-export async function pushWorkBranch(repoPath: string, workId: string, remote: string): Promise<void> {
+export async function pushWorkBranch(repoPath: string, workId: string, remote: string, environment = process.env): Promise<void> {
   const ref = `refs/heads/${workBranch(workId)}`;
   if (/[\x00-\x1f\x7f]/.test(remote) || !(isAbsolute(remote) || /^https:\/\/|^ssh:\/\//.test(remote))) {
     throw new Error("push remote 必須是 motu 指定的絕對路徑、HTTPS 或 SSH URL");
@@ -54,7 +54,7 @@ export async function pushWorkBranch(repoPath: string, workId: string, remote: s
   }
 
   // Run Git with an empty config stack and borrow only the source object store.
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  const env = Object.fromEntries(Object.entries(environment).filter(([key]) => !key.startsWith("GIT_")));
   Object.assign(env, {
     GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_ALLOW_PROTOCOL: isAbsolute(remote) ? "file" : remote.startsWith("https:") ? "https" : "ssh",

@@ -1,10 +1,11 @@
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
-import { query, type HookCallback, type HookJSONOutput, type Options, type Query, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { query, type HookCallback, type HookJSONOutput, type Options, type Query } from "@anthropic-ai/claude-agent-sdk";
 import { transition, type Action, type ApprovalAnswer, type Capabilities, type Start, type WorkEvent, type WorkState } from "../../../contract";
 import { allowedEnvironment, canonicalizeTrustedRepos, deniedReadPaths, isTrustedRepo } from "../../isolation";
 import { modelUsage, outputFormat, resultEvent, type EventBody } from "./output";
 import { toolInput, toolPolicy, toolSummary } from "./policy";
+import { inputStream } from "./input";
 
 type SDKQuery = Pick<Query, typeof Symbol.asyncIterator | "interrupt" | "close">;
 type SDK = (request: Parameters<typeof query>[0]) => SDKQuery;
@@ -20,33 +21,6 @@ export const claudeCapabilities = {
   usage: true,
   isolation: "builtin-sandbox",
 } satisfies Capabilities;
-
-function inputStream(first?: string) {
-  const messages = first === undefined ? [] : [first];
-  let wake: (() => void) | undefined;
-  let closed = false;
-  return {
-    send(text: string) {
-      messages.push(text);
-      wake?.();
-    },
-    close() {
-      closed = true;
-      wake?.();
-    },
-    async *[Symbol.asyncIterator](): AsyncGenerator<SDKUserMessage> {
-      while (!closed) {
-        if (!messages.length) await new Promise<void>((resume) => { wake = resume; });
-        if (closed) break;
-        const text = messages.shift()!;
-        yield {
-          type: "user", message: { role: "user", content: text }, parent_tool_use_id: null,
-          client_composed: true, priority: "now",
-        };
-      }
-    },
-  };
-}
 
 type Deferred = {
   approvalId: string;
@@ -79,7 +53,12 @@ export class ClaudeAdapter {
   readonly capabilities: Capabilities;
   private readonly works = new Map<string, Work>();
 
-  constructor(private readonly onEvent: (event: WorkEvent) => void, private readonly sdk: SDK = query, pausable = true) {
+  constructor(
+    private readonly onEvent: (event: WorkEvent) => void,
+    private readonly sdk: SDK = query,
+    pausable = true,
+    private readonly env = process.env,
+  ) {
     this.capabilities = { ...claudeCapabilities, pausableApproval: pausable };
   }
 
@@ -236,7 +215,7 @@ export class ClaudeAdapter {
 
   private options(work: Work): Options {
     const { cwd, isolation, machineContext } = work.request;
-    const env = allowedEnvironment(isolation, process.env);
+    const env = allowedEnvironment(isolation, this.env);
     const denyRead = deniedReadPaths(isolation, env.HOME ?? "", cwd);
     const gitMetadata = ["config", "config.worktree", "hooks", "info", "objects/info"].map((path) => join(cwd, ".git", path));
     const pathRules = denyRead.flatMap((path) => {

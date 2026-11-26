@@ -1,0 +1,17 @@
+{
+  "telegram": {
+    "botToken": "REPLACE_WITH_BOT_TOKEN",
+    "userId": 123456789
+  },
+  "machine": "local",
+  "repos": {
+    "demo": {
+      "path": "/absolute/path/to/demo/repo",
+      "pushRemote": "/absolute/path/to/demo/origin.git"
+    }
+  },
+  "maxTurns": 15,
+  "maxBudgetUsd": 1,
+  "dataDir": "/absolute/path/to/cyclades-data",
+  "isolationConfig": "/absolute/path/to/motu.config.json"
+}

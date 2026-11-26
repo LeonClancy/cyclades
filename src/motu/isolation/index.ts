@@ -38,7 +38,7 @@ export async function loadIsolationConfig(path: string): Promise<IsolationConfig
 
 const defaultEnv = ["PATH", "HOME", "USER", "SHELL", "LANG", "TERM", "TMPDIR"];
 
-export function allowedEnvironment(config: IsolationConfig, env: Record<string, string | undefined>): Record<string, string> {
+export function allowedEnvironment(config: Pick<IsolationConfig, "extraEnv">, env: Record<string, string | undefined>): Record<string, string> {
   return Object.fromEntries([...new Set([...defaultEnv, ...config.extraEnv])]
     .flatMap((name) => env[name] === undefined ? [] : [[name, env[name]]]));
 }
