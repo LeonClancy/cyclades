@@ -7,7 +7,7 @@
 - 已有 Claude adapter 最小版本（`src/`），用 `bun run typecheck`、`bun test` 驗證；開發計畫與驗證報告在 `docs/plans/`、`docs/reports/`。
 - 文件分三層，用途不同：
   - `docs/charter.md`：核心思想。任何設計都不能違反；要改核心思想，先取得使用者同意。
-  - `docs/scenarios.md`：使用情境，是驗收參考，不是規格。不要把情境裡的具體形式（例如管家、Telegram、Orca）當成必須實作的需求。
+  - `docs/scenarios.md`：使用情境，是驗收參考，不是規格。不要把情境裡的具體形式（例如副艦長 Navarch、Telegram、Orca）當成必須實作的需求。
   - `docs/research/`、`docs/decisions/`：怎麼做。
 - 還沒決定的事在 `docs/open-questions.md`，不要自行拍板。實作偏離研究報告的建議時，先說明理由並取得使用者同意。
 
@@ -15,7 +15,8 @@
 
 - `delos`：控制平面
 - `motu`：每台機器上的常駐程式
-- `herald`：對話入口
+- `herald`：對話入口（套件與元件名稱；對話中呈現的角色叫 Navarch，見 `docs/decisions/entry.md`）
+- Mouseion：記憶專案（另一個專案，中文暱稱「圖書館」）
 
 文件、程式識別字與 log 一律用這組名稱，不要另外取同義詞。
 
