@@ -4,7 +4,7 @@
 
 ## 專案現況
 
-- 立項階段，還沒有程式碼。
+- 已有 Claude adapter 最小版本（`src/`），用 `bun run typecheck`、`bun test` 驗證；開發計畫與驗證報告在 `docs/plans/`、`docs/reports/`。
 - 文件分三層，用途不同：
   - `docs/charter.md`：核心思想。任何設計都不能違反；要改核心思想，先取得使用者同意。
   - `docs/scenarios.md`：使用情境，是驗收參考，不是規格。不要把情境裡的具體形式（例如管家、Telegram、Orca）當成必須實作的需求。

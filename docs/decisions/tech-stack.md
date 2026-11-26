@@ -14,7 +14,7 @@ Cyclades 有三個元件：delos（控制平面）、motu（node daemon）、her
 ## 決定
 
 1. 三個元件都用 **TypeScript**，放在同一個 repo。
-2. Runtime 與套件管理用 **Bun**，版本用 **mise** 固定（`mise.toml`）。
+2. Runtime 與套件管理用 **Bun**，版本用 **mise** 固定（`mise.toml`）。2026-11-27 調整：使用者決定先用 Homebrew 全域安裝 Bun（1.4.5），暫不使用 mise；之後要固定版本時再加 `mise.toml`。
 3. 測試用 `bun test`。
 4. 任何元件發現 Bun 不相容（例如某家 SDK 依賴 Node 專屬 API），該元件可以改在 Node 上跑，但要另寫一份 decision 記錄原因；其他元件不跟著換。
 

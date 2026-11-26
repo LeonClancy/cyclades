@@ -44,7 +44,7 @@ motu 透過 adapter 驅動各家 agent（見 [execution-adapters.md](execution-a
 
 - 選項只有三個：**允許、拒絕、停止**。「之後同類動作都放行」不在聊天裡設定，要改各台機器的隔離基準。
 - `pausable` 表示這個核准能不能先放掉行程：
-  - Claude：可以，用 `defer` 結束回合，人回覆後 resume。等多久都可以。
+  - Claude：可以，用 `defer` 結束回合，人回覆後 resume。等多久都可以。2026-11-27 實作確認：resume 同一個 session 後，被延後的那個 tool call 會重新進入 `PreToolUse` hook，hook 依 tool call ID、工具名稱與原始指令比對後套用人的答案（[Hooks 文件](https://code.claude.com/docs/en/hooks#defer-a-tool-call-for-later)）。官方只保證一次延後一個 tool call。
   - Codex、Gemini：不行，行程要活著等。**預設等 30 分鐘**，逾時就替人回覆拒絕，送出 `approvalExpired`，並把「這個動作等你核准」記成待辦。人之後核准時，核心開新回合請 agent 重做。
 - 動作核准從 callback 或 hook 內部發出，不等回合結束才判斷。
 - push、開 PR、merge 由 motu 代為執行，agent 不持有憑證（見 [isolation-baseline.md](isolation-baseline.md) 第 6 節）。推到工作專屬 branch 自動放行；其他由 motu 送出 `needsApproval`。
@@ -107,5 +107,4 @@ stateDiagram-v2
 
 - `agy acp` 回報的 tool call 是否包含自動放行的呼叫；`usage_update` 是否有送。
 - `agy acp` 模式下設定檔 hooks 會不會執行；專案層 `.agents/` 設定是否在信任資料夾前就生效；agent 執行的指令會不會繼承環境變數。
-- Claude `defer` 之後，resume 被延後的那個 tool call 的具體 API。
 - Codex 的 `requestUserInput` 能否停用。

@@ -70,6 +70,9 @@
   - 推到這件工作的專屬 branch（例如 `cyclades/<workId>`）：自動放行。用途是 handoff 與開 PR 前的準備，新 branch 不影響任何人，也容易撤回。
   - 推到其他 branch、開 PR、merge：送出 `needsApproval`，由人核准。
 - motu 執行 push 前要檢查 branch 名稱，只接受符合工作 branch 規則的名稱，不把 agent 提供的字串直接放進 shell。
+- push 的目的地由 motu 的設定指定，不信任 repo 內的 `origin`、`pushurl`、`insteadOf` 等設定；push 時用乾淨的 Git 設定（停用 system／global config、hooks、credential helper、fsmonitor、ext protocol），只從 repo 取工作 branch 的 commit 與 objects。
+- agent 不能寫 `.git/config`、`.git/config.worktree`、`.git/hooks`、`.git/info`、`.git/objects/info`，權限規則與 sandbox 兩層都擋；`git add`、`git commit` 照常可用。
+- 因為停用 credential helper，HTTPS push 目前沒有憑證來源，實際推到 GitHub 時要用 SSH（ssh-agent）或另外設計 motu 的憑證來源。
 
 ## 理由
 

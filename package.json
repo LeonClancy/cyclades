@@ -1,0 +1,17 @@
+{
+  "name": "cyclades",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "demo": "bun src/demo/index.ts",
+    "demo:setup": "bash scripts/demo-setup.sh",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.332"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "typescript": "5.9.3"
+  }
+}
