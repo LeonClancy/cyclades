@@ -38,4 +38,4 @@ Cyclades 有三個元件：delos（控制平面）、motu（node daemon）、her
 
 ## 之後開發時可以留意
 
-- **motu 有機會改用 Rust**：否決 Rust 的主要原因是 motu 要在行程內接 Claude Agent SDK 的 hooks。如果執行層契約定下來後，motu 只透過 Orca CLI、ACP stdio 這類行程外的介面跟 agent 溝通，完全不需要在行程內接任何 SDK，這個障礙就不存在了。到時候可以只把 motu 改用 Rust，delos 與 herald 不動。前提是共用的訊息型別要能跨語言，例如用 JSON Schema 產生兩邊的型別，而不是只寫在 TS 裡。`decisions/execution-adapters.md` 已決定第一個 adapter 在行程內接 Claude Agent SDK，所以至少 Claude 路徑會維持 TS；Rust 只可能用在不需要行程內 SDK 的部分，要等執行層契約定下來才能評估。
+- **motu 有機會改用 Rust**：否決 Rust 的主要原因是 motu 要在行程內接 Claude Agent SDK 的 hooks。如果執行層契約定下來後，motu 只透過 Orca CLI、ACP stdio 這類行程外的介面跟 agent 溝通，完全不需要在行程內接任何 SDK，這個障礙就不存在了。到時候可以只把 motu 改用 Rust，delos 與 herald 不動。前提是共用的訊息型別要能跨語言，例如用 JSON Schema 產生兩邊的型別，而不是只寫在 TS 裡。`decisions/execution-adapters.md` 已決定第一個 adapter 在行程內接 Claude Agent SDK，所以至少 Claude 路徑會維持 TS；`decisions/execution-contract.md` 也已把 Claude 的延後核准（`pausableApproval`）與全量稽核列為要用到的能力，所以 Claude adapter 確定維持 TS。Rust 只剩一種可能：motu 核心與 Codex、Gemini adapter 用 Rust，Claude adapter 另開一個 TS 行程，兩者用契約定義的訊息溝通；這要等實作後看維護成本再評估。
