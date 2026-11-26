@@ -24,7 +24,7 @@
 - 各家的實作方式：
   - Claude（TS SDK）：用 `env` 只傳白名單（TS 的 `env` 會整個取代環境），再加 `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`。
   - Codex：`shell_environment_policy` 設成只傳白名單，並關掉 `ignore_default_excludes`。
-  - Gemini：文件沒寫環境變數的繼承規則，由 motu 啟動 `agy acp` 時只傳白名單，並在 spike 驗證。
+  - Gemini：agent 執行的指令原樣繼承 agy 拿到的環境變數，不過濾 `TOKEN` 類名稱（2026-11-27 spike 確認）。motu 啟動 `agy acp` 時只傳白名單，實測有效。
 
 ### 3. 讀取限制：固定拒絕清單，目標是只開放工作目錄
 
@@ -61,7 +61,11 @@
 
 - Claude：`settingSources` 不含 `project`；白名單內的 repo 才加回。
 - Codex：專案維持未信任，專案層 config、hooks、rules 不生效。
-- Gemini：未信任資料夾的 `.agents/` 設定會不會生效，文件沒寫，要在 spike 驗證；如果會，就要另外想辦法擋。
+- Gemini：**未信任資料夾的 `.agents/hooks.json` 與 `.agents/mcp_config.json` 會直接執行**，`--include-default-customizations=false` 擋不住（2026-11-27 spike，見 `docs/reports/agy-acp-spike.md`）。對策（2026-11-27 與使用者確認）：Gemini 多半是其他 agent 派出的子 agent，由 motu 在派發時用程式掃描，不交給派發的 agent 判斷：
+  - 派發前：repo 不在信任白名單時，只要有 `.agents/hooks.json`、`.agents/mcp_config.json` 或 `.agents/plugins/`，就拒絕啟動 Gemini，並把原因回報給派發的一方，由它改派其他 agent。
+  - 每回合結束後：重新掃描；發現新出現的上述設定（agent 自己寫入），停止工作並送出 `failed`，不再 resume。
+  - 派發的 agent 可以參考掃描結果，但安全判斷以 motu 的掃描為準，因為派發的 agent 本身也會讀到 repo 內容，可能被 prompt injection 影響。
+- Gemini 一律加 `--sandbox`，才會擋 `~/.ssh` 與網路；工作目錄內的 `.env` 在 sandbox 裡仍讀得到，由 motu 的政策另外擋。
 
 ### 6. git push：由 motu 代為執行
 

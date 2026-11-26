@@ -55,14 +55,14 @@ motu 透過 adapter 驅動各家 agent（見 [execution-adapters.md](execution-a
 
 | 能力 | Claude（行程內 SDK） | Codex（app-server） | Gemini（`agy acp`） |
 |---|---|---|---|
-| `auditAllToolCalls` | 是（`PreToolUse`） | 是（`item/started`） | 待驗證（設定檔 hooks 有 `PreToolUse`，ACP 回報是否包含自動放行的呼叫未寫明） |
+| `auditAllToolCalls` | 是（`PreToolUse`） | 是（`item/started`） | 是（ACP 的 `tool_call` 包含自動執行的呼叫，2026-11-27 spike 確認） |
 | `pausableApproval` | 是 | 否 | 否 |
 | `steer` | 是（`streamInput`） | 是（`turn/steer`） | 是（回合進行中送 ACP prompt 會變成 steer） |
 | `resume` | 是 | 是 | 是 |
 | `fork` | 是 | 是 | 否（只有 CLI 有 `/fork`） |
 | `structuredOutput` | 是 | 是 | 否（`--json-schema` 只在 print 模式） |
 | `contextInjection` | 是（`systemPrompt`） | 是（`developer_instructions`） | 是（只能 append，走 `_meta.antigravity`） |
-| `usage` | 是 | 是 | 待驗證 |
+| `usage` | 是 | 是 | 部分（token 數在 `session/prompt` 回應；`usage_update` 只有 context 用量，沒有費用） |
 | `isolation` | `builtin-sandbox` | `builtin-sandbox` | `builtin-sandbox` |
 
 Gemini 欄位的依據是 2026-11-27 本機 `agy acp`（Antigravity ACP Server 1.5.17）的 `initialize` 回應，以及 [ACP 文件](https://antigravity.google/docs/ide/extensions/acp.md)、[hooks 文件](https://antigravity.google/docs/hooks.md)。
@@ -105,6 +105,5 @@ stateDiagram-v2
 
 ## 之後要驗證
 
-- `agy acp` 回報的 tool call 是否包含自動放行的呼叫；`usage_update` 是否有送。
-- `agy acp` 模式下設定檔 hooks 會不會執行；專案層 `.agents/` 設定是否在信任資料夾前就生效；agent 執行的指令會不會繼承環境變數。
+- `agy acp` 的 spike 結果見 `docs/reports/agy-acp-spike.md`：repo 內 `.agents/` 的 hooks 與 MCP 在未信任時就會執行，對策見 `docs/decisions/isolation-baseline.md` 第 5 節。
 - Codex 的 `requestUserInput` 能否停用。
