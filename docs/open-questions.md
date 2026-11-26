@@ -8,8 +8,11 @@
 
 1. **執行層契約**：Cyclades 與執行層之間的最小契約（開始一件工作、傳話、收到「需要人」「做完了」「失敗了」事件、查狀態、停止）。契約要從入口的需求往下推，不要從任何一個工具的功能往上抽。
    - 「需要人」拆成兩種事件：需求決策（選擇題、簡答題）與動作核准。兩者的回答方式、可等待的時間與逾時行為都不同。
-   - 每個事件帶「可否暫停後續跑」的旗標，終止狀態加上「暫停中」。Claude 的 `defer` 可以釋放行程，Codex 與 ACP 的核准要求行程一直活著。
-   - Claude 的權限請求與提問發生在 loop 內，「需要人」要從 callback 內發出，不能等回合結束才判斷。
+   - **需求決策用「結束回合」處理，不依賴各家的提問 API。** 在指令檔規定：需要人做決定時，agent 把問題與選項寫成這一回合的最後一則訊息，然後結束回合。motu 把它轉成需求決策事件，行程可以放掉；人回答後，motu resume 同一個 session，把答案當成下一則訊息送進去。
+     - 好處：三家都適用（Claude、Codex app-server、ACP 都支援 resume），等多久都不佔行程，也不需要 `defer`。
+     - 要處理的細節：問題要有固定格式，herald 才能轉成選擇題或簡答題，可評估用 Claude 的 `outputFormat`、Codex 的 `outputSchema` 強制結構；各家原生的提問工具（Claude `AskUserQuestion`、Codex `requestUserInput`）要停用或由 adapter 轉成同一種事件，避免兩條路並存；agent 若沒照規定提問、而是自己猜一個方向繼續做，要靠指令檔與事後 review 抓出來。
+   - 每個事件帶「可否暫停後續跑」的旗標，終止狀態加上「暫停中」。動作核准才需要這個旗標：Claude 的 `defer` 可以釋放行程，Codex 與 ACP 的核准要求行程一直活著。
+   - Claude 的權限請求發生在 loop 內，動作核准事件要從 callback 或 hook 內發出，不能等回合結束才判斷。
    - 契約定下來後，評估 motu 是否還需要在行程內接 SDK。契約只要要求「可延後的核准」或「全量工具稽核」其中一項，Claude 路徑就需要 TS 或 Python 行程；兩項都不需要的話，motu 有機會改用 Rust（見 `decisions/tech-stack.md` 最後一節）。
 2. **每台機器的隔離基準**：各家預設讓 agent 讀得到家目錄與環境變數裡的憑證，sandbox 只包 shell，repo 裡的 agent 設定檔可能在信任前就生效。要先定出 motu 啟動 agent 時的基準：環境變數白名單（motu 自己連 delos 的 token 不能被 agent 讀到）、讀取限制（`~/.ssh`、雲端憑證、各 agent CLI 的登入檔）、egress allowlist、repo 信任政策（預設不載入 repo 內的 agent 設定）。
 3. **Claude adapter 的最小版本**：adapter 的接入方式與順序已決定（見 [decisions/execution-adapters.md](decisions/execution-adapters.md)）。最小版本就要鎖定 `settingSources`、`strictMcpConfig`、`CLAUDE_CONFIG_DIR`、auto memory、`env` 白名單，並設定 `maxTurns` 與 `maxBudgetUsd`（預設都是無上限）。
