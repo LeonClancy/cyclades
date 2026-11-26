@@ -1,0 +1,97 @@
+# 每台機器的隔離基準
+
+狀態：accepted，2026-11-27。
+
+## 背景
+
+核心思想第 5、6 條要求內容與憑證留在原地。[agent-loop-and-capabilities.md](../research/agent-loop-and-capabilities.md) 查到，各家在預設設定下都做不到：sandbox 只包 shell，子程序繼承環境變數，家目錄可讀，repo 內會執行的設定可能在信任前就生效。這份決策定出 motu 啟動 agent 時一律套用的基準。內容依 2026-11-27 與使用者逐題確認的六個選擇。
+
+原則：**先把能給的東西限制住，需要時再一項一項放寬**，放寬的設定寫在每台機器自己的設定檔，不寫在 repo 裡。
+
+## 決定
+
+### 1. 隔離邊界：各家內建 sandbox 加補強
+
+- 第一版用 Claude、Codex、Gemini 各自的 sandbox，再由 motu 補上第 2 到 5 節的設定。
+- 能力宣告加一個「隔離方式」欄位，第一版只有一種值：`builtin-sandbox`。之後某台機器改用容器時，只要多一種值，不用改契約。
+- 已知縫隙：Claude 的 Read、WebFetch、MCP 與 Codex 的 MCP 不在 sandbox 內，所以第 3 節的讀取限制要同時設在權限規則與 sandbox 兩層。
+
+### 2. 環境變數：白名單
+
+- 預設只傳：`PATH`、`HOME`、`USER`、`SHELL`、`LANG`、`TERM`、`TMPDIR`。
+- 每台機器的設定檔可以列出要額外傳的變數，例如某個專案需要的 `DATABASE_URL`。repo 不能自己要求更多變數。
+- motu 連 delos 的 token 不放在環境變數，存在 motu 自己的設定目錄，由第 3 節擋住。
+- 各家的實作方式：
+  - Claude（TS SDK）：用 `env` 只傳白名單（TS 的 `env` 會整個取代環境），再加 `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`。
+  - Codex：`shell_environment_policy` 設成只傳白名單，並關掉 `ignore_default_excludes`。
+  - Gemini：文件沒寫環境變數的繼承規則，由 motu 啟動 `agy acp` 時只傳白名單，並在 spike 驗證。
+
+### 3. 讀取限制：固定拒絕清單，目標是只開放工作目錄
+
+第一版三家一律擋下列路徑，權限的拒絕規則與 sandbox 讀取限制兩層都設：
+
+| 類別 | 路徑 |
+|---|---|
+| SSH 與 git 憑證 | `~/.ssh`、`~/.git-credentials`、`~/.netrc`、`~/.config/gh` |
+| 雲端與容器憑證 | `~/.aws`、`~/.config/gcloud`、`~/.kube`、`~/.docker/config.json` |
+| 各家 agent 的登入檔 | `~/.claude` 內的憑證、`~/.claude.json`、`~/.codex/auth.json`、`~/.gemini` 內的憑證 |
+| Cyclades 自己 | motu 的設定目錄 |
+| 專案機密 | 所有 `.env`、`.env.*` |
+
+- 每台機器的設定檔可以再補路徑。
+- agent 程式本身要讀得到自己的登入檔才能登入；擋的是 agent 執行的指令與讀檔工具。各家怎麼做到這個區分，要在 adapter 實作時逐一確認。
+- **目標**：改成只開放這件工作的 repo、系統目錄與暫存目錄，其他一律看不到（Gemini 的 sandbox 預設已接近這個狀態）。Claude 與 Codex 的 sandbox 能不能這樣設定，列入 adapter 的 spike 驗證，可行就升級。
+
+### 4. 網路
+
+| 層 | 預設 | 公司機器可改成 |
+|---|---|---|
+| shell（sandbox 管的指令連線） | 白名單：常用套件來源（npm、PyPI、Packagist、crates.io 等）與 git 主機 | 同左 |
+| agent 的網頁工具（WebFetch、web search、`read_url`） | 開放 | 白名單，只能連列出來的網域 |
+
+- 實際白名單在實作時依常用工具調整。
+- 公司機器是否要改，依公司規定決定（見 `open-questions.md` 的公司機器項目）。
+
+### 5. repo 信任：白名單
+
+| repo 內的檔案 | 預設 | 列在機器設定檔白名單裡的 repo |
+|---|---|---|
+| 會執行的設定：hooks、MCP 設定、環境變數覆寫（`.claude/settings.json`、`.mcp.json`、`.codex/config.toml`、`.agents/hooks.json`、`.agents/mcp_config.json` 等） | **不載入** | 載入 |
+| 純文字指令：AGENTS.md、CLAUDE.md、GEMINI.md、`.agents/rules/`、skills | 讀，但當成不可信內容 | 讀 |
+
+- Claude：`settingSources` 不含 `project`；白名單內的 repo 才加回。
+- Codex：專案維持未信任，專案層 config、hooks、rules 不生效。
+- Gemini：未信任資料夾的 `.agents/` 設定會不會生效，文件沒寫，要在 spike 驗證；如果會，就要另外想辦法擋。
+
+### 6. git push：由 motu 代為執行
+
+- agent 只在本機 commit，碰不到任何 push 憑證（第 2、3 節已擋）。
+- push 由 motu 用自己保管的憑證執行：
+  - 推到這件工作的專屬 branch（例如 `cyclades/<workId>`）：自動放行。用途是 handoff 與開 PR 前的準備，新 branch 不影響任何人，也容易撤回。
+  - 推到其他 branch、開 PR、merge：送出 `needsApproval`，由人核准。
+- motu 執行 push 前要檢查 branch 名稱，只接受符合工作 branch 規則的名稱，不把 agent 提供的字串直接放進 shell。
+
+## 理由
+
+- 白名單漏掉的後果是「指令失敗，補一行設定」；黑名單漏掉的後果是「機密外洩」。前者容易發現、容易修。
+- 放寬的設定一律放在機器設定檔，陌生 repo 沒辦法自己替自己放寬權限，對應研究報告中「repo 設定檔在信任前生效」那一類漏洞。
+- 憑證完全不進 agent 的範圍，branch 名稱注入偷 token 這類攻擊就沒有東西可偷。
+- 網頁工具開放是為了讓 agent 能查文件；憑證已被擋，剩下的風險是程式碼外洩，個人專案可以接受，公司機器可以收緊。
+
+## 被否決的選項
+
+- **一律用容器**：隔離最完整，但第一版要處理登入憑證進容器、映像檔與 repo 掛載，工作量大很多。保留為之後的隔離方式。
+- **環境變數黑名單**：名字不像機密的機密會漏掉，例如帶密碼的 `DATABASE_URL`。
+- **照各家預設的讀取範圍**：Claude 與 Codex 都讀得到憑證。
+- **網路全開**：agent 同時具備讀私人資料、接觸不可信內容、往外送資料三種能力。
+- **repo 設定全部照載**：就是研究報告列出的 CVE 情境。
+- **repo 指令檔也不讀**：agent 不知道專案規則，公司 repo 的 AGENTS.md 會失效。
+- **給 agent 受限的 GitHub token**：token 沒辦法限制只能推到某個 branch，被偷走就能推到任何 branch。
+- **每次 push 都問人**：handoff 與開 PR 前都要等人，「出門前丟一句話」會被卡住。
+
+## 之後要驗證
+
+- Claude 與 Codex 的 sandbox 能否只開放工作目錄。
+- 各家如何讓 agent 程式本身讀得到登入檔、但工具與指令讀不到。
+- `agy acp` 啟動時只傳白名單環境變數後，agent 執行的指令實際看到什麼。
+- Gemini 未信任資料夾的 `.agents/hooks.json`、`.agents/mcp_config.json` 會不會生效。

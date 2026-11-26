@@ -47,6 +47,7 @@ motu 透過 adapter 驅動各家 agent（見 [execution-adapters.md](execution-a
   - Claude：可以，用 `defer` 結束回合，人回覆後 resume。等多久都可以。
   - Codex、Gemini：不行，行程要活著等。**預設等 30 分鐘**，逾時就替人回覆拒絕，送出 `approvalExpired`，並把「這個動作等你核准」記成待辦。人之後核准時，核心開新回合請 agent 重做。
 - 動作核准從 callback 或 hook 內部發出，不等回合結束才判斷。
+- push、開 PR、merge 由 motu 代為執行，agent 不持有憑證（見 [isolation-baseline.md](isolation-baseline.md) 第 6 節）。推到工作專屬 branch 自動放行；其他由 motu 送出 `needsApproval`。
 
 ### 5. 能力宣告
 
@@ -62,6 +63,7 @@ motu 透過 adapter 驅動各家 agent（見 [execution-adapters.md](execution-a
 | `structuredOutput` | 是 | 是 | 否（`--json-schema` 只在 print 模式） |
 | `contextInjection` | 是（`systemPrompt`） | 是（`developer_instructions`） | 是（只能 append，走 `_meta.antigravity`） |
 | `usage` | 是 | 是 | 待驗證 |
+| `isolation` | `builtin-sandbox` | `builtin-sandbox` | `builtin-sandbox` |
 
 Gemini 欄位的依據是 2026-11-27 本機 `agy acp`（Antigravity ACP Server 1.5.17）的 `initialize` 回應，以及 [ACP 文件](https://antigravity.google/docs/ide/extensions/acp.md)、[hooks 文件](https://antigravity.google/docs/hooks.md)。
 

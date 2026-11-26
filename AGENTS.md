@@ -23,7 +23,7 @@
 
 以下由核心思想推出，實作時一律遵守：
 
-1. 憑證不離開各台機器。控制平面只存 `credential_ref`，不存任何 token、API key 或 session cookie。
+1. 憑證不離開各台機器。控制平面只存 `credential_ref`，不存任何 token、API key 或 session cookie。agent 也碰不到憑證：環境變數用白名單、憑證路徑擋讀取、push 由 motu 代為執行（見 `docs/decisions/isolation-baseline.md`）。
 2. 只透過官方介面接 agent，不解析 TUI、不修改 agent binary。
 3. 外部工具（例如 Orca、各家 SDK）都只透過 adapter 接入，它們的 ID、欄位與流程概念不進入核心資料模型。
 4. 各台機器一律主動外連控制平面，不要求開入站埠。
