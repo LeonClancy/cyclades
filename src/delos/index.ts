@@ -9,6 +9,7 @@ interface Work {
   machine: string;
   agent: "claude";
   repo: string;
+  origin: string | null;
   state: WorkState;
   lastSeq: number;
   summary: string | null;
@@ -38,7 +39,7 @@ export class Delos {
       PRAGMA secure_delete = ON;
       CREATE TABLE IF NOT EXISTS works (
         workId TEXT PRIMARY KEY, machine TEXT NOT NULL, agent TEXT NOT NULL, repo TEXT NOT NULL,
-        state TEXT NOT NULL, lastSeq INTEGER NOT NULL DEFAULT 0, summary TEXT, retainUntil TEXT
+        state TEXT NOT NULL, lastSeq INTEGER NOT NULL DEFAULT 0, summary TEXT, retainUntil TEXT, origin TEXT
       );
       CREATE TABLE IF NOT EXISTS events (
         workId TEXT NOT NULL REFERENCES works(workId), seq INTEGER NOT NULL, body TEXT NOT NULL,
@@ -46,6 +47,10 @@ export class Delos {
       );
       CREATE TABLE IF NOT EXISTS herald_events (type TEXT NOT NULL, at TEXT NOT NULL);
     `);
+    this.db.transaction(() => {
+      const columns = this.db.query<{ name: string }, []>("PRAGMA table_info(works)").all();
+      if (!columns.some(({ name }) => name === "origin")) this.db.exec("ALTER TABLE works ADD COLUMN origin TEXT");
+    }).immediate();
     motu.onEvent((event, state) => this.record(event, state));
   }
 
@@ -75,7 +80,7 @@ export class Delos {
     ).all(workId, seq).map((row) => ({ seq: row.seq, event: JSON.parse(row.body) as WorkEvent }));
   }
 
-  recordHerald(type: "navarchMessage" | "incognitoOn" | "incognitoOff"): void {
+  recordHerald(type: "conversationMessage" | "incognitoOn" | "incognitoOff"): void {
     this.db.run("INSERT INTO herald_events (type, at) VALUES (?, ?)", [type, new Date().toISOString()]);
   }
 
@@ -86,12 +91,13 @@ export class Delos {
     ).changes;
   }
 
-  async startWork(repo: string, prompt: string): Promise<Work> {
+  async startWork(repo: string, prompt: string, origin: string | null = null): Promise<Work> {
     const cwd = this.settings.repos.get(repo);
     if (!cwd || !prompt.trim()) throw new Error("請提供設定檔內的 repo 名稱與工作說明");
     const { machine, maxBudgetUsd, maxTurns, isolation } = this.settings;
     const workId = crypto.randomUUID();
-    this.db.run("INSERT INTO works (workId, machine, agent, repo, state) VALUES (?, ?, 'claude', ?, 'running')", [workId, machine, repo]);
+    this.db.run("INSERT INTO works (workId, machine, agent, repo, state, origin) VALUES (?, ?, 'claude', ?, 'running', ?)",
+      [workId, machine, repo, origin]);
     this.live.add(workId);
     try {
       await this.motu.command({ type: "start", workId, agent: "claude", cwd, prompt, machineContext: `機器名稱 ${machine}`, isolation, maxBudgetUsd, maxTurns });

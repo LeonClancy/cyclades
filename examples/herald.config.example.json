@@ -1,7 +1,10 @@
 {
   "telegram": {
-    "botToken": "REPLACE_WITH_BOT_TOKEN",
-    "userId": 123456789
+    "userId": 123456789,
+    "bots": [
+      { "name": "work", "botToken": "REPLACE_WITH_WORK_BOT_TOKEN" },
+      { "name": "personal", "botToken": "REPLACE_WITH_PERSONAL_BOT_TOKEN" }
+    ]
   },
   "machine": "local",
   "repos": {
@@ -13,6 +16,5 @@
   "maxTurns": 15,
   "maxBudgetUsd": 1,
   "dataDir": "/absolute/path/to/cyclades-data",
-  "isolationConfig": "/absolute/path/to/motu.config.json",
-  "persona": "/absolute/path/to/navarch.md"
+  "isolationConfig": "/absolute/path/to/motu.config.json"
 }

@@ -5,8 +5,17 @@ import { loadIsolationConfig } from "../motu/isolation";
 import { Telegram } from "./telegram";
 
 const absolutePath = z.string().refine((value) => isAbsolute(value) && !/[\x00-\x1f]/.test(value));
+const telegramSchema = z.object({
+  userId: z.number().int().positive(),
+  bots: z.array(z.object({
+    name: z.string().min(1).refine((name) => !/[^a-zA-Z0-9_-]/.test(name)),
+    botToken: z.string().min(12).refine((token) => !/[^\w:-]/.test(token)),
+  })).min(1),
+}).refine(({ bots }) => new Set(bots.map(({ name }) => name)).size === bots.length
+  && new Set(bots.map(({ botToken }) => botToken)).size === bots.length);
+
 const configSchema = z.object({
-  telegram: z.object({ botToken: z.string().min(12).regex(/^[\w:-]+$/), userId: z.number().int().positive() }),
+  telegram: z.unknown(),
   machine: z.string().min(1).max(80),
   repos: z.record(z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/), z.object({
     path: absolutePath,
@@ -16,8 +25,22 @@ const configSchema = z.object({
   maxBudgetUsd: z.number().positive(),
   dataDir: absolutePath,
   isolationConfig: absolutePath,
-  persona: absolutePath.optional(),
 });
+
+export function configureTelegram(value: unknown, environment: NodeJS.ProcessEnv, request: typeof fetch = fetch) {
+  const input = telegramSchema.safeParse(value);
+  if (!input.success) throw new Error("Telegram 設定格式不正確");
+  const { bots, userId } = input.data;
+  const env = Object.fromEntries(Object.entries(environment)
+    .filter(([key, value]) => !bots.some(({ botToken }) => key.includes(botToken) || value?.includes(botToken))));
+  return {
+    userId,
+    bots: bots.map(({ name, botToken }, index) => ({
+      name, receivesUnassigned: index === 0, telegram: new Telegram(botToken, request),
+    })),
+    env,
+  };
+}
 
 function contains(parent: string, child: string): boolean {
   const path = relative(parent, child);
@@ -29,8 +52,8 @@ export async function loadConfig(path: string, request: typeof fetch = fetch) {
   if (contains(await realpath(join(import.meta.dir, "../..")), filename)) throw new Error("herald 設定必須放在 Cyclades repo 外");
   const input = configSchema.safeParse(await Bun.file(filename).json());
   if (!input.success) throw new Error("herald 設定格式不正確");
-  const { telegram, repos, isolationConfig, machine, maxBudgetUsd, maxTurns, dataDir, persona } = input.data;
-  const personaText = persona ? await loadPersona(persona) : undefined;
+  const { telegram, repos, isolationConfig, machine, maxBudgetUsd, maxTurns, dataDir } = input.data;
+  const telegramConfig = configureTelegram(telegram, process.env, request);
   const paths = new Map<string, string>();
   const remotes = new Map<string, string>();
   const isolation = await loadIsolationConfig(isolationConfig);
@@ -47,23 +70,10 @@ export async function loadConfig(path: string, request: typeof fetch = fetch) {
     throw new Error("delos 資料目錄和工作 repo 必須分開");
   }
   isolation.extraDenyRead.push(filename, cwd);
-  const env = Object.fromEntries(Object.entries(process.env)
-    .filter(([, value]) => !value?.includes(telegram.botToken)));
   return {
-    telegram: new Telegram(telegram.botToken, request),
-    userId: telegram.userId,
+    ...telegramConfig,
     work: { machine, repos: paths, maxBudgetUsd, maxTurns, isolation },
     motuRemotes: remotes,
     dataDir: cwd,
-    env,
-    persona: personaText,
   };
-}
-
-async function loadPersona(path: string): Promise<string> {
-  const file = Bun.file(await realpath(path));
-  if (file.size > 16_384) throw new Error("角色設定檔超過 16 KB");
-  const text = (await file.text()).trim();
-  if (!text || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)) throw new Error("角色設定檔是空的或含控制字元");
-  return text;
 }

@@ -3,8 +3,7 @@ import { parseArgs } from "node:util";
 import { Delos } from "./delos";
 import { Herald } from "./herald";
 import { loadConfig } from "./herald/config";
-import { Navarch } from "./herald/navarch";
-import { createNarrator } from "./herald/narrator";
+import { ConversationAgent } from "./herald/conversation";
 import { LocalMotu } from "./motu/local";
 
 async function main() {
@@ -21,13 +20,14 @@ async function main() {
   const config = await loadConfig(values.config);
   const motu = new LocalMotu(config.motuRemotes, undefined, config.env);
   const delos = new Delos(join(config.dataDir, "delos.sqlite"), motu, config.work);
-  const navarch = new Navarch(delos, config.dataDir, config.env, undefined, undefined, config.persona);
-  const narrator = createNarrator(config.dataDir, config.env, config.persona);
-  const herald = new Herald(config.telegram, config.userId, delos, navarch, narrator);
+  const bots = config.bots.map((bot) => {
+    const agent = new ConversationAgent(delos, config.dataDir, config.env, bot.name);
+    return { agent, herald: new Herald(bot.telegram, config.userId, delos, agent, bot) };
+  });
   const controller = new AbortController();
   const stop = () => {
     controller.abort();
-    navarch.close();
+    for (const { agent } of bots) agent.close();
   };
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
@@ -35,7 +35,7 @@ async function main() {
     if (values.prune) console.log(`已清理 ${delos.pruneExpired()} 筆到期事件。`);
     else {
       console.log("herald 已啟動，等待 Telegram 訊息。");
-      await herald.run(controller.signal);
+      await Promise.all(bots.map(({ herald }) => herald.run(controller.signal)));
     }
   } finally {
     process.off("SIGINT", stop);

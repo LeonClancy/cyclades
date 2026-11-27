@@ -1,8 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { ApprovalAnswer } from "../contract";
 import type { Delos, RecordedEvent } from "../delos";
-import type { Navarch } from "./navarch";
-import type { Narrator } from "./narrator";
+import type { ConversationAgent } from "./conversation";
 import { TelegramError, type ReplyMarkup, type Telegram, type Update } from "./telegram";
 import { workMessage } from "./work-message";
 
@@ -22,6 +21,7 @@ interface Approval {
 interface Question {
   workId: string;
   seq: number;
+  senderId?: number;
   options: ReadonlyMap<string, string>;
   display?: Display;
 }
@@ -39,8 +39,8 @@ export class Herald {
     private readonly telegram: Telegram,
     private readonly userId: number,
     private readonly delos: Delos,
-    private readonly navarch: Pick<Navarch, "respond" | "close" | "discardIncognito">,
-    private readonly narrator: Narrator,
+    private readonly agent: Pick<ConversationAgent, "respond" | "close" | "discardIncognito">,
+    private readonly bot: { name: string; receivesUnassigned: boolean },
     private readonly log: (line: string) => void = console.log,
   ) {
     this.cursors = new Map(delos.listWorks().map(({ workId, lastSeq }) => [workId, lastSeq]));
@@ -53,7 +53,7 @@ export class Herald {
         this.deliver(signal),
       ]);
     } finally {
-      this.navarch.close();
+      this.agent.close();
       await this.conversation;
     }
   }
@@ -107,31 +107,32 @@ export class Herald {
     if (!text) return;
     if (text === "/incognito on" || text === "/incognito off") {
       this.incognito = text.endsWith(" on");
-      if (!this.incognito) this.conversation = this.conversation.then(() => this.navarch.discardIncognito());
+      if (!this.incognito) this.conversation = this.conversation.then(() => this.agent.discardIncognito());
       this.delos.recordHerald(this.incognito ? "incognitoOn" : "incognitoOff");
       await this.telegram.sendMessage(this.userId, this.incognito ? "無痕模式已開啟。" : "無痕模式已關閉。");
       return;
     }
     const reply = message.reply_to_message;
     const question = reply && this.questions.get(reply.message_id);
-    if (question && reply?.chat.id === this.userId) {
+    if (question && reply?.chat.id === this.userId && reply.chat.type === "private"
+      && question.senderId !== undefined && reply.from?.id === question.senderId) {
       const status = await this.answerDecision(reply.message_id, question, text);
       if (status !== "已回答") await this.telegram.sendMessage(this.userId, status);
       return;
     }
     const incognito = this.incognito;
-    this.delos.recordHerald("navarchMessage");
+    this.delos.recordHerald("conversationMessage");
     this.conversation = this.conversation.then(async () => {
       if (signal.aborted) return;
       let answer: string;
       try {
-        answer = await this.navarch.respond(text, incognito);
+        answer = await this.agent.respond(text, incognito);
       } catch {
-        this.audit("navarchFailed");
-        answer = "Navarch 暫時無法回覆。";
+        this.audit("conversationFailed");
+        answer = "對話 agent 暫時無法回覆。";
       }
       if (!signal.aborted) await this.telegram.sendMessage(this.userId, answer);
-    }).catch(() => this.audit("navarchDeliveryFailed"));
+    }).catch(() => this.audit("conversationDeliveryFailed"));
   }
 
   private async handleButton(messageId: number, data: string | undefined): Promise<string> {
@@ -195,10 +196,11 @@ export class Herald {
     while (!signal.aborted) {
       try {
         await this.flushEdits();
-        for (const { workId, repo } of this.delos.listWorks()) {
+        for (const { workId, repo, origin } of this.delos.listWorks()) {
+          if (origin !== this.bot.name && (origin !== null || !this.bot.receivesUnassigned)) continue;
           for (const record of this.delos.eventsAfter(workId, this.cursors.get(workId) ?? 0)) {
             if (signal.aborted) return;
-            await this.deliverEvent(repo, record, signal);
+            await this.deliverEvent(repo, record);
             this.cursors.set(workId, record.seq);
           }
         }
@@ -211,7 +213,7 @@ export class Herald {
     }
   }
 
-  private async deliverEvent(repo: string, { seq, event }: RecordedEvent, signal: AbortSignal): Promise<void> {
+  private async deliverEvent(repo: string, { seq, event }: RecordedEvent): Promise<void> {
     const { workId } = event;
     switch (event.type) {
       case "needsDecision":
@@ -230,12 +232,7 @@ export class Herald {
       default:
         return;
     }
-    const intro = await this.narrator(repo, event, signal).catch(() => undefined);
-    if (signal.aborted) return;
-    if (event.type === "needsDecision" && !this.delos.decisionPending(workId, seq)) return;
-    if ((event.type === "needsApproval" || event.type === "approvalExpired") && !this.delos.approvalPending(workId, event.approvalId)) return;
-
-    const rendered = workMessage(repo, event, intro);
+    const rendered = workMessage(repo, event);
     const document = rendered.text.length > 3800;
     const text = document ? rendered.caption : rendered.text;
     let markup: ReplyMarkup | undefined;
@@ -254,12 +251,12 @@ export class Herald {
       }))] };
     }
 
-    const { message_id: messageId } = await (document
+    const { message_id: messageId, from } = await (document
       ? this.telegram.sendDocument(this.userId, text, rendered.raw, markup)
       : this.telegram.sendMessage(this.userId, text, markup));
     const display = { text, document };
     if (event.type === "needsDecision") {
-      this.questions.set(messageId, { workId, seq, options, display });
+      this.questions.set(messageId, { workId, seq, senderId: from?.id, options, display });
     } else if (event.type === "needsApproval" || event.type === "approvalExpired") {
       if (this.delos.approvalPending(workId, event.approvalId)) {
         this.buttons.set(messageId, { workId, approvalId: event.approvalId, display });

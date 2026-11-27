@@ -7,10 +7,10 @@ interface MessageRef {
   message_id: number;
   chat: Chat;
   date: number;
+  from?: { id: number };
 }
 
 interface Message extends MessageRef {
-  from?: { id: number };
   text?: string;
   reply_to_message?: MessageRef;
 }

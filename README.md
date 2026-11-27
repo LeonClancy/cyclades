@@ -1,24 +1,26 @@
 # Cyclades
 
-一個入口，用上所有的 AI。
+一個控制面，多個入口。
 
-單機的 agent fleet 工具已經證明多 agent 協作很強，但能力止於一台機器。Cyclades 要把機器之間、廠牌之間的邊界拿掉：人只面對一個對話入口，工作可以在機器之間交接，agent 可以交辦給別家的 agent，人只在需要判斷時被找。
+Cyclades 讓多個入口共用同一個工作控制面。工作可以在機器之間交接，agent 可以交辦給別家的 agent，使用者在需要做決定時收到通知。
 
 > 目前可在本機透過 Telegram 或終端機派發 Claude 工作。
 
 ## herald 加 delos MVP
 
-需要 Bun 1.4.5、Git、本機已登入的 Claude Code，以及自己的 Telegram bot。把 [設定範例](examples/herald.config.example.json) 複製到 repo 外，填入 bot token、自己的 Telegram user ID 和本機路徑。
+需要 Bun 1.4.5、Git、本機已登入的 Claude Code，以及至少一隻自己的 Telegram bot。把 [設定範例](examples/herald.config.example.json) 複製到 repo 外，填入共用的 `telegram.userId`、`telegram.bots` 和本機路徑。每隻 bot 要有自己的 token 和唯一名稱，名稱只可用英數、底線和連字號。
 
 ```sh
 bun install --frozen-lockfile
 bun run cyclades -- --config /absolute/path/to/herald.config.json
 ```
 
-從 Telegram 私訊 Navarch 派工或查詢進度。要回答某件工作的提問，請直接回覆那則訊息。動作核准請用訊息上的按鈕。可用 `/incognito on` 和 `/incognito off` 切換 Navarch 的無痕對話。
+從任何一隻 bot 的私人聊天都能派工、查詢所有工作的進度。工作通知只送回派工的 bot。請在收到提問的同一個聊天回覆或按選項，動作核准使用通知上的按鈕。用 `/incognito on` 和 `/incognito off` 切換目前這隻 bot 的無痕對話。
+
+既有設定請把原本的 token 搬到 `telegram.bots[0].botToken`，並給這隻 bot 一個固定的 `name`。SQLite 啟動時會自動新增來源欄位，沒有來源的工作後續由第一隻 bot 通知。bot 改名後，舊工作仍會保留原名稱。
 
 - [herald 加 delos 開發計畫](docs/plans/herald-delos-mvp.md)
-- [設定步驟與驗證報告](docs/reports/herald-delos-mvp.md)
+- [多 bot 設定與驗證報告](docs/reports/clean-agent-multi-bot.md)
 
 ## Claude adapter demo
 
