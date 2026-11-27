@@ -1,11 +1,15 @@
 import { readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import type { WorkId } from "@cyclades/contract";
-import type { DelosConnectionOptions } from "@cyclades/delos/client";
+import type {
+  DelosClient,
+  DelosConnectionOptions,
+} from "@cyclades/delos/client";
 import { z } from "zod";
 
 const WorkIdSchema = z.uuid().brand<"WorkId">();
 const Name = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/);
+const Account = z.string().regex(/^[1-9][0-9]{0,15}$/);
 const Text = z.string().min(1);
 const ConfigSchema = z.strictObject({ url: z.url(), tokenFile: Text });
 const argsSchema = z.object({
@@ -15,6 +19,8 @@ const argsSchema = z.object({
   "max-turns": z.coerce.number().int().positive().default(15),
   "max-budget-usd": z.coerce.number().positive().default(0.5),
   web: z.boolean().default(false),
+  bot: Name.optional(),
+  account: Account.optional(),
 });
 
 export type CliCommand =
@@ -32,7 +38,11 @@ export type CliCommand =
     }
   | { type: "events" | "stop"; workId: WorkId }
   | { type: "send"; workId: WorkId; text: string }
-  | { type: "watch"; workId: WorkId | undefined };
+  | { type: "watch"; workId: WorkId | undefined }
+  | Extract<
+      Parameters<DelosClient["request"]>[0],
+      { type: "createPairing" | "revokePairing" }
+    >;
 
 export async function readOptions(
   args: string[],
@@ -47,16 +57,33 @@ export async function readOptions(
       "max-turns": { type: "string" },
       "max-budget-usd": { type: "string" },
       web: { type: "boolean" },
+      bot: { type: "string" },
+      account: { type: "string" },
     },
   });
   const [type, ...rest] = positionals;
-  if (type !== "start" && Object.keys(values).some((key) => key !== "config"))
-    throw new Error("Dispatch options apply to cyc start.");
+  for (const key of Object.keys(values)) {
+    if (key === "config") continue;
+    if (key === "bot" && (type === "pair" || type === "unpair")) continue;
+    if (key === "account" && type === "unpair") continue;
+    if (key !== "bot" && key !== "account" && type === "start") continue;
+    throw new Error("Option is unavailable for this command.");
+  }
   const options = argsSchema.parse(values);
   const raw: unknown = JSON.parse(await readFile(options.config, "utf8"));
   const connection = ConfigSchema.parse(raw);
   let command: CliCommand;
   switch (type) {
+    case "pair":
+    case "unpair": {
+      const [channel] = z.tuple([z.literal("telegram")]).parse(rest);
+      const bot = Name.parse(options.bot);
+      command =
+        type === "pair"
+          ? { type: "createPairing", channel, bot }
+          : { type: "revokePairing", channel, bot, account: options.account };
+      break;
+    }
     case "machines":
     case "works":
       z.tuple([]).parse(rest);

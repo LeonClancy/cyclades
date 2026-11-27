@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { isAbsolute, join } from "node:path";
 import {
+  type Actor,
   type ApprovalId,
   type DecisionId,
   type EventRecord,
@@ -15,13 +16,22 @@ import {
   RoleSchema,
   type Work,
   type WorkId,
+  type WorkOrigin,
   WorkSchema,
   type WorkState,
 } from "@cyclades/contract";
 import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
-import { events, machines, questions, tokens, works } from "./schema";
+import {
+  events,
+  identityBindings,
+  machines,
+  pairingCodes,
+  questions,
+  tokens,
+  works,
+} from "./schema";
 
 type Question =
   | { id: DecisionId; kind: "decision" }
@@ -62,6 +72,70 @@ export function openStore(path: string) {
     },
     issueToken(hash: string, role: Role, name: string) {
       database.insert(tokens).values({ hash, role, name }).run();
+    },
+    createPairing(hash: string, bot: string, expiresAt: number) {
+      database.insert(pairingCodes).values({ hash, bot, expiresAt }).run();
+    },
+    pairingCode(hash: string) {
+      return database
+        .select({
+          bot: pairingCodes.bot,
+          expiresAt: pairingCodes.expiresAt,
+          used: pairingCodes.used,
+        })
+        .from(pairingCodes)
+        .where(eq(pairingCodes.hash, hash))
+        .get();
+    },
+    redeemPairing(hash: string, bot: string, actor: Actor, now: number) {
+      return database.transaction((transaction) => {
+        const consumed = transaction
+          .update(pairingCodes)
+          .set({ used: true })
+          .where(and(eq(pairingCodes.hash, hash), eq(pairingCodes.used, false)))
+          .returning({ hash: pairingCodes.hash })
+          .get();
+        if (consumed === undefined) return false;
+        transaction
+          .insert(identityBindings)
+          .values({ ...actor, bot, createdAt: now })
+          .onConflictDoNothing()
+          .run();
+        return true;
+      });
+    },
+    hasBinding(bot: string, { channel, account }: Actor) {
+      return (
+        database
+          .select({ account: identityBindings.account })
+          .from(identityBindings)
+          .where(
+            and(
+              eq(identityBindings.channel, channel),
+              eq(identityBindings.bot, bot),
+              eq(identityBindings.account, account),
+            ),
+          )
+          .get() !== undefined
+      );
+    },
+    revokePairing(
+      channel: Actor["channel"],
+      bot: string,
+      account: Actor["account"] | undefined,
+    ) {
+      database
+        .delete(identityBindings)
+        .where(
+          and(
+            eq(identityBindings.channel, channel),
+            eq(identityBindings.bot, bot),
+            account === undefined
+              ? undefined
+              : eq(identityBindings.account, account),
+          ),
+        )
+        .run();
     },
     register(machine: Machine): Machine {
       const { id, name, capabilities, repos } = machine;
@@ -105,14 +179,20 @@ export function openStore(path: string) {
     setState(id: WorkId, state: WorkState) {
       database.update(works).set({ state }).where(eq(works.id, id)).run();
     },
-    events(workId: WorkId | undefined, afterSeq: number): EventRecord[] {
+    events(
+      workId: WorkId | undefined,
+      afterSeq: number,
+      origin?: WorkOrigin,
+    ): EventRecord[] {
       return database
         .select({ seq: events.seq, event: events.event })
         .from(events)
+        .innerJoin(works, eq(works.id, events.workId))
         .where(
           and(
             gt(events.seq, afterSeq),
             workId === undefined ? undefined : eq(events.workId, workId),
+            origin === undefined ? undefined : eq(works.origin, origin),
           ),
         )
         .orderBy(asc(events.seq))

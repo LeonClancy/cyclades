@@ -23,7 +23,7 @@ const LaunchSchema = z.union([
   }),
   z.strictObject({
     type: z.literal("issue"),
-    role: z.literal("motu"),
+    role: z.enum(["motu", "telegram"]),
     name: MachineNameSchema,
     out: z.string().min(1),
   }),

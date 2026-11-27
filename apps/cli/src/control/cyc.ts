@@ -67,6 +67,9 @@ function printResult(
     case "events":
       for (const record of value.events) ports.event(record);
       break;
+    case "pairing":
+      ports.print(`${value.code} (expires ${value.expiresAt})`);
+      break;
     case "ok":
       break;
     default: {

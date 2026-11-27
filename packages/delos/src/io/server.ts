@@ -1,4 +1,5 @@
 import {
+  ActorSchema,
   AuthParamsSchema,
   ClientCommandSchema,
   ClientMethods,
@@ -38,7 +39,10 @@ const wrongCallKind = {
 };
 const ok = { result: { type: "ok" } };
 const NoParamsSchema = z.strictObject({});
-const ClientParamsSchema = z.looseObject({ type: z.never().optional() });
+const ClientParamsSchema = z.looseObject({
+  type: z.never().optional(),
+  actor: ActorSchema.optional(),
+});
 
 function domainFailure(
   code: z.infer<typeof DomainErrorSchema>["code"],
@@ -215,16 +219,17 @@ export function listen(
         error: { code: RpcCode.methodNotFound, message: "Method not found" },
       };
     if (!request) return wrongCallKind;
-    if (!delos.allows(auth.role, "client"))
+    if (auth.role === "motu")
       return domainFailure("forbidden", "Role cannot call this method.");
 
     const [type] = entry;
     const input = ClientParamsSchema.safeParse(params);
     if (!input.success) return invalidParams;
+    const { actor, ...commandParams } = input.data;
     const command =
       type === "subscribe"
-        ? SubscribeParamsSchema.safeParse(input.data)
-        : ClientCommandSchema.safeParse({ ...input.data, type });
+        ? SubscribeParamsSchema.safeParse(commandParams)
+        : ClientCommandSchema.safeParse({ ...commandParams, type });
     if (!command.success) return invalidParams;
     const query =
       "type" in command.data
@@ -232,7 +237,7 @@ export function listen(
         : ({ type: "subscribe", ...command.data } as const);
     if (query.type === "subscribe" && !("subscriptionId" in query))
       return invalidParams;
-    const result = delos.query(peer, query);
+    const result = delos.query(peer, auth, actor, query);
     return result.ok
       ? { result: result.value }
       : domainFailure(result.error.code, result.error.message);

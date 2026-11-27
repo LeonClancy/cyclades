@@ -78,13 +78,16 @@ function violation(
     dependency === "drizzle-kit" ||
     target === "bun:sqlite"
   ) {
-    return group === "packages" && name === "delos" && layer === "store"
+    return ((group === "packages" && name === "delos") ||
+      (group === "apps" && name === "telegram")) &&
+      layer === "store"
       ? undefined
-      : "SQLite and Drizzle imports belong in the delos store.";
+      : "SQLite and Drizzle imports belong in the delos or Telegram store.";
   }
   if (target.startsWith("@cyclades/")) {
     if (group === "apps") {
-      return target === client || (target === contract && kind === "type")
+      return target === client ||
+        (target === contract && (name === "telegram" || kind === "type"))
         ? undefined
         : "Apps can import the delos client and contract types.";
     }
@@ -98,6 +101,9 @@ function violation(
   if (layer === "control") return "Control cannot import IO dependencies.";
   const builtin =
     target === "bun" || target.startsWith("node:") || target.startsWith("bun:");
+  if (group === "apps" && name === "telegram" && target !== "zod" && !builtin) {
+    return "Telegram only uses the delos client, contract, zod, Drizzle and platform dependencies.";
+  }
   if (
     name === "delos" &&
     group === "packages" &&
@@ -117,6 +123,16 @@ test("workspace imports follow package and layer directions", async () => {
   const violations: string[] = [];
   for await (const source of glob.scan({ cwd: root })) {
     const code = await Bun.file(posix.join(root, source)).text();
+    if (
+      source.startsWith("apps/telegram/src/") &&
+      source !== "apps/telegram/src/io/bot-api.ts" &&
+      !source.endsWith(".test.ts") &&
+      /\bfetch\s*\(/.test(code)
+    ) {
+      violations.push(
+        `${source} → Telegram fetch calls belong in io/bot-api.ts.`,
+      );
+    }
     for (const [target, kind] of imports(code)) {
       const reason = violation(source, target, kind);
       if (reason !== undefined)
@@ -131,6 +147,12 @@ test("direction rules cover app imports, aliases, provider adapters and type imp
   const examples = [
     ["apps/cli/src/io/main.ts", "@cyclades/delos/client", true],
     ["apps/telegram/src/io/main.ts", "@cyclades/delos/server", false],
+    ["apps/telegram/src/io/main.ts", client, true],
+    ["apps/telegram/src/io/main.ts", contract, true],
+    ["apps/telegram/src/io/main.ts", "@cyclades/motu", false],
+    ["apps/telegram/src/io/main.ts", "drizzle-orm", false],
+    ["apps/telegram/src/store/store.ts", "drizzle-orm/bun-sqlite", true],
+    ["apps/telegram/src/io/main.ts", "telegraf", false],
     ["apps/cli/src/io/main.ts", "@cyclades/motu", false],
     ["apps/cli/src/io/main.ts", contract, false],
     ["packages/motu/src/control/session.ts", sdk, false],

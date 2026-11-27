@@ -10,8 +10,31 @@ import {
   type WorkState,
 } from "@cyclades/contract";
 
-export function allows(role: Role, operation: "client" | "report"): boolean {
-  return role === (operation === "client" ? "cli" : "motu");
+export function allows(
+  role: Role,
+  operation: ClientCommand["type"] | "report",
+): boolean {
+  switch (operation) {
+    case "report":
+      return role === "motu";
+    case "createPairing":
+    case "revokePairing":
+      return role === "cli";
+    case "redeemPairing":
+      return role === "telegram";
+    default:
+      return role === "cli" || role === "telegram";
+  }
+}
+
+export function canRedeemPairing(
+  code: { bot: string; expiresAt: number; used: boolean } | undefined,
+  bot: string,
+  now: number,
+): boolean {
+  return (
+    code !== undefined && code.bot === bot && !code.used && code.expiresAt > now
+  );
 }
 
 export function dispatchTarget(

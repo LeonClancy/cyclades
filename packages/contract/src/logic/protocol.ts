@@ -23,10 +23,29 @@ const SequenceSchema = z.int().positive();
 const CursorSchema = z.int().nonnegative();
 export const RequestIdSchema = z.uuid().brand<"RequestId">();
 
-export const RoleSchema = z.enum(["cli", "motu"]);
+export const RoleSchema = z.enum(["cli", "motu", "telegram"]);
 export const TokenSchema = z.string().regex(/^[a-f0-9]{64}$/);
 export type Role = z.infer<typeof RoleSchema>;
 export type RequestId = z.infer<typeof RequestIdSchema>;
+
+const TelegramChannelSchema = z.literal("telegram");
+export const TelegramAccountSchema = z
+  .string()
+  .regex(/^[1-9][0-9]{0,15}$/)
+  .brand<"TelegramAccount">();
+export type TelegramAccount = z.infer<typeof TelegramAccountSchema>;
+export const ActorSchema = z.strictObject({
+  channel: TelegramChannelSchema,
+  account: TelegramAccountSchema,
+});
+export type Actor = z.infer<typeof ActorSchema>;
+export type ActorInput = z.input<typeof ActorSchema>;
+
+const WorkOriginSchema = z.strictObject({
+  role: RoleSchema.exclude(["motu"]),
+  name: z.string().min(1),
+});
+export type WorkOrigin = z.infer<typeof WorkOriginSchema>;
 
 export const MachineSchema = z.strictObject({
   id: MachineIdSchema,
@@ -41,6 +60,7 @@ export const WorkSchema = z.strictObject({
   repo: RepoNameSchema,
   agent: AgentSchema,
   state: WorkStateSchema,
+  origin: WorkOriginSchema.nullable().default(null),
 });
 export const EventRecordSchema = z.strictObject({
   seq: SequenceSchema,
@@ -54,6 +74,7 @@ const SubscribeSchema = z.strictObject({
   type: z.literal("subscribe"),
   workId: WorkIdSchema.optional(),
   afterSeq: CursorSchema.default(0),
+  origin: z.literal("self").optional(),
 });
 export const SubscribeParamsSchema = SubscribeSchema.omit({
   type: true,
@@ -93,6 +114,21 @@ export const ClientCommandSchema = z.discriminatedUnion("type", [
     type: z.literal("unsubscribe"),
     subscriptionId: RequestIdSchema,
   }),
+  z.strictObject({
+    type: z.literal("createPairing"),
+    channel: TelegramChannelSchema,
+    bot: MachineNameSchema,
+  }),
+  z.strictObject({
+    type: z.literal("redeemPairing"),
+    code: z.string(),
+  }),
+  z.strictObject({
+    type: z.literal("revokePairing"),
+    channel: TelegramChannelSchema,
+    bot: MachineNameSchema,
+    account: TelegramAccountSchema.optional(),
+  }),
 ]);
 export type ClientCommand = z.infer<typeof ClientCommandSchema>;
 export type ClientInput = z.input<typeof ClientCommandSchema>;
@@ -109,6 +145,9 @@ export const ClientMethods = {
   events: "events.list",
   subscribe: "events.subscribe",
   unsubscribe: "events.unsubscribe",
+  createPairing: "pairing.create",
+  redeemPairing: "pairing.redeem",
+  revokePairing: "pairing.revoke",
 } as const satisfies Record<ClientCommand["type"], string>;
 
 export const MotuCommandSchema = z.discriminatedUnion("type", [
@@ -151,6 +190,11 @@ export const ResponseValueSchema = z.discriminatedUnion("type", [
   z.strictObject({
     type: z.literal("events"),
     events: z.array(EventRecordSchema),
+  }),
+  z.strictObject({
+    type: z.literal("pairing"),
+    code: z.string(),
+    expiresAt: z.iso.datetime(),
   }),
 ]);
 export const DomainErrorSchema = z.strictObject({

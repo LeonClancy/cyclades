@@ -1,5 +1,7 @@
 import { readFile } from "node:fs/promises";
 import {
+  type ActorInput,
+  ActorSchema,
   AuthResultSchema,
   ClientCommandSchema,
   type ClientInput,
@@ -22,8 +24,11 @@ import { decodeFrame } from "./wire";
 
 type Failure = Extract<Result, { ok: false }>;
 type Success<T> = { ok: true; value: T };
-type Request = Exclude<ClientInput, { type: "subscribe" | "unsubscribe" }>;
-type Subscription = Omit<Extract<ClientInput, { type: "subscribe" }>, "type">;
+type WithActor = { actor?: ActorInput | undefined };
+type Request = Exclude<ClientInput, { type: "subscribe" | "unsubscribe" }> &
+  WithActor;
+type Subscription = Omit<Extract<ClientInput, { type: "subscribe" }>, "type"> &
+  WithActor;
 type EventListener = (record: EventRecord) => undefined;
 
 const ConnectionSchema = z.strictObject({
@@ -32,6 +37,7 @@ const ConnectionSchema = z.strictObject({
     return !url.username && !url.password && !url.search && !url.hash;
   }),
   tokenFile: z.string().min(1),
+  role: z.enum(["cli", "telegram"]).default("cli"),
   signal: z.instanceof(AbortSignal).optional(),
 });
 
@@ -45,7 +51,11 @@ export type DelosClient = Disposable & {
     onEvent: EventListener,
     signal?: AbortSignal,
   ): Promise<Success<RequestId> | Failure>;
-  unsubscribe(subscriptionId: RequestId, signal?: AbortSignal): Promise<Result>;
+  unsubscribe(
+    subscriptionId: RequestId,
+    signal?: AbortSignal,
+    actor?: ActorInput,
+  ): Promise<Result>;
 };
 
 function unavailable(message: string): Failure {
@@ -87,7 +97,7 @@ export async function connectDelos(
       error: { code: "invalid", message: "Invalid delos connection options." },
     };
   }
-  const { url, tokenFile, signal } = input.data;
+  const { url, tokenFile, role, signal } = input.data;
   const deadline = withDeadline(signal);
   let token: string;
   let socket: WebSocket;
@@ -152,13 +162,13 @@ export async function connectDelos(
           return;
         }
         const identity = AuthResultSchema.safeParse(message.result);
-        if (identity.success && identity.data.role === "cli") {
+        if (identity.success && identity.data.role === role) {
           connected.resolve({ ok: true, value: client });
           return;
         }
         connected.resolve({
           ok: false,
-          error: { code: "forbidden", message: "A cli token is required." },
+          error: { code: "forbidden", message: `A ${role} token is required.` },
         });
         socket.close();
         return;
@@ -212,11 +222,12 @@ export async function connectDelos(
 
   function submit(
     requestId: RequestId,
-    command: ClientInput,
+    { actor, ...command }: ClientInput & WithActor,
     signal?: AbortSignal,
   ): Promise<Result> {
     const input = ClientCommandSchema.safeParse(command);
-    if (!input.success) {
+    const parsedActor = ActorSchema.optional().safeParse(actor);
+    if (!input.success || !parsedActor.success) {
       return Promise.resolve({
         ok: false,
         error: { code: "invalid", message: "Invalid delos command." },
@@ -251,8 +262,12 @@ export async function connectDelos(
             method: ClientMethods[type],
             params:
               type === "subscribe"
-                ? { ...params, subscriptionId: requestId }
-                : params,
+                ? {
+                    ...params,
+                    actor: parsedActor.data,
+                    subscriptionId: requestId,
+                  }
+                : { ...params, actor: parsedActor.data },
           }),
         );
       } catch {
@@ -287,10 +302,10 @@ export async function connectDelos(
       if (result.error.code === "unavailable") socket.close();
       return result;
     },
-    async unsubscribe(subscriptionId, signal) {
+    async unsubscribe(subscriptionId, signal, actor) {
       const result = await submit(
         RequestIdSchema.parse(crypto.randomUUID()),
-        { type: "unsubscribe", subscriptionId },
+        { type: "unsubscribe", subscriptionId, actor },
         signal,
       );
       if (result.ok) subscriptions.delete(subscriptionId);

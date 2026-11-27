@@ -1,3 +1,4 @@
+import type { WorkOrigin } from "@cyclades/contract";
 import {
   integer,
   sqliteTable,
@@ -26,7 +27,32 @@ export const works = sqliteTable("works", {
   repo: text().notNull(),
   agent: text().notNull(),
   state: text().notNull(),
+  origin: text({ mode: "json" }).$type<WorkOrigin>(),
 });
+
+export const pairingCodes = sqliteTable("pairing_codes", {
+  hash: text().primaryKey(),
+  bot: text().notNull(),
+  expiresAt: integer("expires_at").notNull(),
+  used: integer({ mode: "boolean" }).notNull().default(false),
+});
+
+export const identityBindings = sqliteTable(
+  "identity_bindings",
+  {
+    channel: text().notNull(),
+    bot: text().notNull(),
+    account: text().notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("identity_bindings_channel_bot_account").on(
+      table.channel,
+      table.bot,
+      table.account,
+    ),
+  ],
+);
 
 export const events = sqliteTable(
   "events",

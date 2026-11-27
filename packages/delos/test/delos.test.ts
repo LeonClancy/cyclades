@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
+  type ActorInput,
   ApprovalIdSchema,
   AuthResultSchema,
   type ClientInput,
@@ -21,8 +22,9 @@ import {
   RpcResponseSchema,
   TokenSchema,
 } from "@cyclades/contract";
-import { connectDelos } from "@cyclades/delos/client";
+import { connectDelos, type DelosClient } from "@cyclades/delos/client";
 import { startDelos } from "@cyclades/delos/server";
+import { openStore } from "../src/store/store";
 
 const ServerFrameSchema = RpcResponseSchema.or(RpcNotificationSchema);
 type ServerFrame = ReturnType<typeof ServerFrameSchema.parse>;
@@ -64,16 +66,20 @@ function sandbox() {
   };
 }
 
-async function credentials(path: string) {
+async function credentials(path: string, telegramBots: string[] = []) {
   const dataDir = join(path, "data");
   const config = join(path, "delos.json");
   await Bun.write(config, JSON.stringify({ dataDir }));
   const cli = join(path, "cli.token");
   const motu = join(path, "motu.token");
+  const telegramToken = (bot: string) => join(path, `telegram-${bot}.token`);
 
   for (const [role, name, out] of [
     ["cli", "operator", cli],
     ["motu", "desk", motu],
+    ...telegramBots.map(
+      (bot) => ["telegram", bot, telegramToken(bot)] as const,
+    ),
   ] as const) {
     const child = Bun.spawn(
       [
@@ -111,7 +117,7 @@ async function credentials(path: string) {
     expect(statSync(out).mode & 0o777).toBe(0o600);
   }
 
-  return { dataDir, cli, motu };
+  return { dataDir, cli, motu, telegramToken };
 }
 
 async function fakePeer(url: string) {
@@ -255,6 +261,349 @@ async function until<T>(
   }
   throw new Error("Timed out waiting for delos state.");
 }
+
+async function entry(
+  url: string,
+  tokenFile: string,
+  role: "cli" | "telegram" = "cli",
+) {
+  const connected = await connectDelos({ url, tokenFile, role });
+  if (!connected.ok) throw new Error(connected.error.message);
+  return connected.value;
+}
+
+async function createPairing(cli: DelosClient, bot: string) {
+  const result = await cli.request({
+    type: "createPairing",
+    channel: "telegram",
+    bot,
+  });
+  if (!result.ok || result.value.type !== "pairing")
+    throw new Error("Pairing code was not created.");
+  return result.value.code;
+}
+
+async function cyc(config: string, ...args: string[]) {
+  const child = Bun.spawn(
+    [process.execPath, "run", "cyc", "--", "--config", config, ...args],
+    {
+      cwd: root,
+      stdout: "pipe",
+      stderr: "pipe",
+      signal: AbortSignal.timeout(5_000),
+    },
+  );
+  const [code, output] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+  ]);
+  expect(code).toBe(0);
+  return output.trim();
+}
+
+test("cyc and Telegram pair with a hashed, expiring, bot-bound code and unpair by account or bot", async () => {
+  using temp = sandbox();
+  const files = await credentials(temp.path, ["work", "home"]);
+  await using server = startDelos({ dataDir: files.dataDir, port: 0 });
+  using cli = await entry(server.url, files.cli);
+  using telegram = await entry(
+    server.url,
+    files.telegramToken("work"),
+    "telegram",
+  );
+  using otherBot = await entry(
+    server.url,
+    files.telegramToken("home"),
+    "telegram",
+  );
+  const actor = { channel: "telegram", account: "12345" } as const;
+  const otherActor = { ...actor, account: "67890" };
+  const forbidden = { ok: false, error: { code: "forbidden" } };
+  const pairingFailed = {
+    ok: false,
+    error: { code: "invalid", message: "Pairing failed." },
+  } as const;
+  const works = { type: "works", actor } as const;
+  const create = {
+    type: "createPairing",
+    channel: "telegram",
+    bot: "work",
+  } as const;
+  const revoke = { ...create, type: "revokePairing" } as const;
+  const config = join(temp.path, "cyc.json");
+  await Bun.write(
+    config,
+    JSON.stringify({ url: server.url, tokenFile: files.cli }),
+  );
+
+  expect(await telegram.request(works)).toMatchObject(forbidden);
+  expect(await telegram.request({ type: "works" })).toMatchObject(forbidden);
+  expect(await cli.request(works)).toMatchObject(forbidden);
+  await using motu = await fakePeer(server.url);
+  await authenticate(motu, files.motu, "motu");
+  expect(await call(motu, "works.list", { actor })).toMatchObject({
+    error: { data: { code: "forbidden" } },
+  });
+  const { type: _type, ...params } = registration;
+  expect(await call(motu, "motu.register", { ...params, actor })).toMatchObject(
+    {
+      error: { code: -32602 },
+    },
+  );
+
+  const before = Date.now();
+  const printed = await cyc(config, "pair", "telegram", "--bot", "work");
+  const match = /^([0-9A-F]{4}(?:-[0-9A-F]{4}){3}) \(expires ([^)]+)\)$/.exec(
+    printed,
+  );
+  const code = match?.[1];
+  const expiry = match?.[2];
+  if (code === undefined || expiry === undefined)
+    throw new Error("Invalid cyc pair output.");
+  const expiresAt = Date.parse(expiry);
+  expect(expiresAt).toBeGreaterThanOrEqual(before + 600_000);
+  expect(expiresAt).toBeLessThanOrEqual(Date.now() + 600_000);
+  const expiredCode = "ABCD-ABCD-ABCD-ABCD";
+  {
+    using store = openStore(join(files.dataDir, "delos.sqlite"));
+    const hash = (value: string) =>
+      new Bun.CryptoHasher("sha256")
+        .update(value.replaceAll("-", ""))
+        .digest("hex");
+    expect(store.pairingCode(code)).toBeUndefined();
+    expect(store.pairingCode(hash(code))).toEqual({
+      bot: "work",
+      expiresAt,
+      used: false,
+    });
+    store.createPairing(hash(expiredCode), "work", Date.now() - 1);
+  }
+  const redeem = { type: "redeemPairing", code } as const;
+  expect(await cli.request(redeem)).toMatchObject(forbidden);
+  expect(await telegram.request(redeem)).toEqual(pairingFailed);
+  expect(
+    await telegram.request({ ...redeem, code: expiredCode, actor }),
+  ).toEqual(pairingFailed);
+  expect(await telegram.request({ ...redeem, code: "invalid", actor })).toEqual(
+    pairingFailed,
+  );
+  expect(await otherBot.request({ ...redeem, actor })).toEqual(pairingFailed);
+  expect(
+    await telegram.request({ ...redeem, code: code.toLowerCase(), actor }),
+  ).toMatchObject({ ok: true });
+  expect(await telegram.request({ ...redeem, actor: otherActor })).toEqual(
+    pairingFailed,
+  );
+  expect(await telegram.request(works)).toMatchObject({ ok: true });
+  expect(await otherBot.request(works)).toMatchObject(forbidden);
+  expect(await telegram.request({ ...create, actor })).toMatchObject(forbidden);
+  expect(await telegram.request({ ...revoke, actor })).toMatchObject(forbidden);
+
+  expect(
+    await telegram.request({
+      ...redeem,
+      code: await createPairing(cli, "work"),
+      actor: otherActor,
+    }),
+  ).toMatchObject({ ok: true });
+  expect(
+    await otherBot.request({
+      ...redeem,
+      code: await createPairing(cli, "home"),
+      actor,
+    }),
+  ).toMatchObject({ ok: true });
+  await cyc(
+    config,
+    "unpair",
+    "telegram",
+    "--bot",
+    "work",
+    "--account",
+    actor.account,
+  );
+  expect(await telegram.request(works)).toMatchObject(forbidden);
+  expect(await telegram.request({ ...works, actor: otherActor })).toMatchObject(
+    { ok: true },
+  );
+  await cyc(config, "unpair", "telegram", "--bot", "work");
+  expect(await telegram.request({ ...works, actor: otherActor })).toMatchObject(
+    forbidden,
+  );
+  expect(await otherBot.request(works)).toMatchObject({ ok: true });
+});
+
+test("Telegram origin filters replay and live notifications without limiting work access", async () => {
+  using temp = sandbox();
+  // Using the same name verifies that the role is part of the origin.
+  const bot = "operator";
+  const files = await credentials(temp.path, [bot]);
+  await using server = startDelos({ dataDir: files.dataDir, port: 0 });
+  using cli = await entry(server.url, files.cli);
+  using telegram = await entry(
+    server.url,
+    files.telegramToken(bot),
+    "telegram",
+  );
+  await using motu = await fakePeer(server.url);
+  await authenticate(motu, files.motu, "motu");
+  await register(motu);
+  await ready(motu);
+  const actor = { channel: "telegram", account: "12345" } satisfies ActorInput;
+  const code = await createPairing(cli, bot);
+  expect(
+    await telegram.request({ type: "redeemPairing", code, actor }),
+  ).toMatchObject({ ok: true });
+
+  const cliWork = await cli.request(dispatch);
+  const telegramWork = await telegram.request({ ...dispatch, actor });
+  if (
+    !cliWork.ok ||
+    cliWork.value.type !== "work" ||
+    !telegramWork.ok ||
+    telegramWork.value.type !== "work"
+  )
+    throw new Error("Dispatch failed.");
+  const cliId = cliWork.value.work.id;
+  const telegramId = telegramWork.value.work.id;
+  expect(cliWork.value.work.origin).toEqual({ role: "cli", name: bot });
+  expect(telegramWork.value.work.origin).toEqual({
+    role: "telegram",
+    name: bot,
+  });
+  expect(await motuCommand(motu, "start")).toMatchObject({ workId: cliId });
+  expect(await motuCommand(motu, "start")).toMatchObject({
+    workId: telegramId,
+  });
+  await report(motu, { motuSeq: 1, event: { type: "started", workId: cliId } });
+  await report(motu, {
+    motuSeq: 1,
+    event: { type: "started", workId: telegramId },
+  });
+
+  const records: EventRecord[] = [];
+  const collect = (record: EventRecord) => {
+    records.push(record);
+    return undefined;
+  };
+  expect(await telegram.subscribe({ origin: "self" }, collect)).toMatchObject({
+    ok: false,
+    error: { code: "forbidden" },
+  });
+  const subscription = await telegram.subscribe(
+    { origin: "self", actor },
+    collect,
+  );
+  if (!subscription.ok) throw new Error(subscription.error.message);
+  expect(records.map(({ event }) => event.workId)).toEqual([telegramId]);
+  await report(motu, {
+    motuSeq: 2,
+    event: { type: "needsDecision", workId: cliId, question: "Continue?" },
+  });
+  const approvalId = ApprovalIdSchema.parse(crypto.randomUUID());
+  await report(motu, {
+    motuSeq: 2,
+    event: {
+      type: "needsApproval",
+      workId: telegramId,
+      approvalId,
+      action: { kind: "push" },
+      reason: "Ready",
+      pausable: true,
+    },
+  });
+  const works = await telegram.request({ type: "works", actor });
+  if (!works.ok || works.value.type !== "works")
+    throw new Error("Work query failed.");
+  expect(works.value.works).toEqual(
+    expect.arrayContaining([
+      { ...cliWork.value.work, state: "awaitingDecision" },
+      expect.objectContaining({
+        id: telegramId,
+        origin: telegramWork.value.work.origin,
+      }),
+    ]),
+  );
+  expect(records.map(({ event }) => event.workId)).toEqual([
+    telegramId,
+    telegramId,
+  ]);
+  const history = await telegram.request({
+    type: "events",
+    workId: cliId,
+    actor,
+  });
+  const decision =
+    history.ok && history.value.type === "events"
+      ? history.value.events.at(-1)?.event
+      : undefined;
+  if (decision?.type !== "needsDecision")
+    throw new Error("Expected a decision on the CLI work.");
+  expect(
+    await telegram.request({
+      type: "answerDecision",
+      workId: cliId,
+      decisionId: decision.decisionId,
+      text: "Yes",
+      actor,
+    }),
+  ).toMatchObject({ ok: true });
+  expect(await motuCommand(motu, "send")).toMatchObject({
+    workId: cliId,
+    text: "Yes",
+  });
+  expect(
+    await telegram.request({
+      type: "answerApproval",
+      workId: telegramId,
+      approvalId,
+      answer: "deny",
+      actor,
+    }),
+  ).toMatchObject({ ok: true });
+  expect(await motuCommand(motu, "answerApproval")).toMatchObject({
+    workId: telegramId,
+    answer: "deny",
+  });
+
+  expect(await telegram.unsubscribe(subscription.value)).toMatchObject({
+    ok: false,
+    error: { code: "forbidden" },
+  });
+  expect(
+    await telegram.unsubscribe(subscription.value, undefined, actor),
+  ).toMatchObject({ ok: true });
+  const afterSeq = records[0]?.seq;
+  const resumed: EventRecord[] = [];
+  expect(
+    await telegram.subscribe({ origin: "self", afterSeq, actor }, (record) => {
+      resumed.push(record);
+    }),
+  ).toMatchObject({ ok: true });
+  expect(resumed.map(({ event }) => event.type)).toEqual(["needsApproval"]);
+  expect(
+    await cli.request({
+      type: "revokePairing",
+      channel: "telegram",
+      bot,
+      account: actor.account,
+    }),
+  ).toMatchObject({ ok: true });
+  await report(motu, {
+    motuSeq: 3,
+    event: {
+      type: "completed",
+      workId: telegramId,
+      summary: "Done",
+      output: {},
+    },
+  });
+  expect(await telegram.request({ type: "works", actor })).toMatchObject({
+    ok: false,
+    error: { code: "forbidden" },
+  });
+  expect(resumed.map(({ event }) => event.type)).toEqual(["needsApproval"]);
+});
 
 test("dispatch, replay, live push, answering once and deduplication use real WebSockets", async () => {
   using temp = sandbox();

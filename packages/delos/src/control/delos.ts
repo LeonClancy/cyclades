@@ -1,4 +1,5 @@
 import {
+  type Actor,
   type ClientCommand,
   DecisionIdSchema,
   type EventRecord,
@@ -10,14 +11,17 @@ import {
   type Register,
   type RequestId,
   type Result,
+  type Role,
   transition,
   type Work,
   type WorkId,
   WorkIdSchema,
+  type WorkOrigin,
 } from "@cyclades/contract";
 import {
   allows,
   answerTransition,
+  canRedeemPairing,
   canSend,
   dispatchTarget,
   failure,
@@ -45,19 +49,29 @@ type Subscription = {
   peer: Peer;
   workId: WorkId | undefined;
   afterSeq: number;
+  origin: WorkOrigin | undefined;
+  binding: { bot: string; actor: Actor } | undefined;
 };
 const ok = { ok: true, value: { type: "ok" } } as const;
+const pairingLifetime = 10 * 60 * 1_000;
+
+function pairingHash(code: string): string {
+  return new Bun.CryptoHasher("sha256").update(code).digest("hex");
+}
 
 export function createDelos(store: Store) {
   const motus = new Map<MachineId, Registered>();
   const subscriptions = new Map<RequestId, Subscription>();
 
-  function publish(record: EventRecord) {
+  function publish(record: EventRecord, origin: Work["origin"]) {
     for (const [subscriptionId, subscription] of subscriptions) {
       if (
         record.seq > subscription.afterSeq &&
         (subscription.workId === undefined ||
-          subscription.workId === record.event.workId)
+          subscription.workId === record.event.workId) &&
+        (subscription.origin === undefined ||
+          (subscription.origin.name === origin?.name &&
+            subscription.origin.role === origin.role))
       ) {
         subscription.peer.sendEvent(subscriptionId, record);
       }
@@ -69,7 +83,7 @@ export function createDelos(store: Store) {
       { type: "failed", workId: work.id, reason: "interrupted" },
       "failed",
     );
-    if (record !== undefined) publish(record);
+    if (record !== undefined) publish(record, work.origin);
   }
 
   function machines() {
@@ -90,7 +104,10 @@ export function createDelos(store: Store) {
     return failure("unavailable", "Could not deliver command to motu.");
   }
 
-  function start(command: Extract<ClientCommand, { type: "start" }>): Result {
+  function start(
+    command: Extract<ClientCommand, { type: "start" }>,
+    origin: WorkOrigin,
+  ): Result {
     const target = dispatchTarget(
       machines(),
       command.profile?.machine ?? command.machine,
@@ -108,6 +125,7 @@ export function createDelos(store: Store) {
       agent,
       repo,
       state: "running",
+      origin,
     };
     store.createWork(work);
     const sent = sendCommand(work, {
@@ -183,8 +201,72 @@ export function createDelos(store: Store) {
     return sendCommand(work, command);
   }
 
-  function query(peer: Peer, command: Query): Result {
+  function query(
+    peer: Peer,
+    auth: { role: Role; name: string },
+    actor: Actor | undefined,
+    command: Query,
+  ): Result {
+    const { role, name } = auth;
+    if (role === "motu" || !allows(role, command.type))
+      return failure("forbidden", "Role cannot call this method.");
+    if (role !== "telegram" && actor !== undefined)
+      return failure("forbidden", "Role cannot send an actor.");
+
+    if (command.type === "redeemPairing") {
+      if (actor === undefined) return failure("invalid", "Pairing failed.");
+      const hash = pairingHash(command.code.replaceAll("-", "").toUpperCase());
+      const now = Date.now();
+      if (
+        !canRedeemPairing(store.pairingCode(hash), name, now) ||
+        !store.redeemPairing(hash, name, actor, now)
+      )
+        return failure("invalid", "Pairing failed.");
+      return ok;
+    }
+    if (
+      role === "telegram" &&
+      (actor === undefined || !store.hasBinding(name, actor))
+    )
+      return failure("forbidden", "A bound Telegram actor is required.");
+
+    const origin = { role, name };
     switch (command.type) {
+      case "createPairing": {
+        const raw = crypto
+          .getRandomValues(new Uint8Array(8))
+          .toHex()
+          .toUpperCase();
+        const code = [
+          raw.slice(0, 4),
+          raw.slice(4, 8),
+          raw.slice(8, 12),
+          raw.slice(12),
+        ].join("-");
+        const expiresAt = Date.now() + pairingLifetime;
+        store.createPairing(pairingHash(raw), command.bot, expiresAt);
+        return {
+          ok: true,
+          value: {
+            type: "pairing",
+            code,
+            expiresAt: new Date(expiresAt).toISOString(),
+          },
+        };
+      }
+      case "revokePairing": {
+        const { channel, bot, account } = command;
+        store.revokePairing(channel, bot, account);
+        for (const [id, { binding }] of subscriptions) {
+          if (
+            binding?.bot === bot &&
+            binding.actor.channel === channel &&
+            (account === undefined || binding.actor.account === account)
+          )
+            subscriptions.delete(id);
+        }
+        return ok;
+      }
       case "machines":
         return { ok: true, value: { type: "machines", machines: machines() } };
       case "works":
@@ -196,7 +278,7 @@ export function createDelos(store: Store) {
           : { ok: true, value: { type: "work", work } };
       }
       case "start":
-        return start(command);
+        return start(command, origin);
       case "send":
       case "stop":
       case "answerDecision":
@@ -222,7 +304,12 @@ export function createDelos(store: Store) {
         }
         if (subscriptions.has(subscriptionId))
           return failure("conflict", "Subscription ID is already in use.");
-        for (const record of store.events(command.workId, command.afterSeq)) {
+        const filter = command.origin === "self" ? origin : undefined;
+        for (const record of store.events(
+          command.workId,
+          command.afterSeq,
+          filter,
+        )) {
           if (!peer.sendEvent(subscriptionId, record)) {
             return failure("unavailable", "Could not deliver event replay.");
           }
@@ -231,6 +318,8 @@ export function createDelos(store: Store) {
           peer,
           workId: command.workId,
           afterSeq: command.afterSeq,
+          origin: filter,
+          binding: actor === undefined ? undefined : { bot: name, actor },
         });
         return ok;
       }
@@ -331,7 +420,7 @@ export function createDelos(store: Store) {
             }
           : event;
       const record = store.record(published, state, motuSeq);
-      if (record !== undefined) publish(record);
+      if (record !== undefined) publish(record, work.origin);
       return true;
     },
     disconnect(peer: Peer, machineId: MachineId | undefined) {

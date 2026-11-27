@@ -1,14 +1,17 @@
 import { expect, test } from "bun:test";
 import {
   ApprovalIdSchema,
+  ClientMethods,
   type Machine,
   MachineIdSchema,
+  RoleSchema,
   type Work,
   WorkIdSchema,
 } from "@cyclades/contract";
 import {
   allows,
   answerTransition,
+  canRedeemPairing,
   canSend,
   dispatchTarget,
   interruptedWorks,
@@ -39,10 +42,49 @@ test("dispatch checks machine ambiguity, online state and repo registration", ()
   expect(dispatchTarget([machine], "desk", "other").ok).toBe(false);
 });
 
-test("roles, continuation and recovery enforce the work rules", () => {
-  expect(allows("motu", "client")).toBe(false);
-  expect(allows("cli", "report")).toBe(false);
-  expect(allows("motu", "report")).toBe(true);
+test("roles can only call their own methods", () => {
+  const clientOperations = [
+    "machines",
+    "works",
+    "status",
+    "start",
+    "send",
+    "answerDecision",
+    "answerApproval",
+    "stop",
+    "events",
+    "subscribe",
+    "unsubscribe",
+  ] as const;
+  const operations = [
+    ...clientOperations,
+    "createPairing",
+    "redeemPairing",
+    "revokePairing",
+    "report",
+  ] as const;
+  expect(Object.keys(ClientMethods)).toEqual(operations.slice(0, -1));
+  for (const role of RoleSchema.options) {
+    expect(operations.filter((operation) => allows(role, operation))).toEqual(
+      role === "motu"
+        ? ["report"]
+        : role === "cli"
+          ? [...clientOperations, "createPairing", "revokePairing"]
+          : [...clientOperations, "redeemPairing"],
+    );
+  }
+});
+
+test("pairing codes expire at the deadline and can only be used once by their bot", () => {
+  const code = { bot: "work", expiresAt: 1000, used: false };
+  expect(canRedeemPairing(code, "work", 999)).toBe(true);
+  expect(canRedeemPairing(code, "work", 1000)).toBe(false);
+  expect(canRedeemPairing(code, "other", 999)).toBe(false);
+  expect(canRedeemPairing({ ...code, used: true }, "work", 999)).toBe(false);
+  expect(canRedeemPairing(undefined, "work", 999)).toBe(false);
+});
+
+test("continuation and recovery enforce the work rules", () => {
   expect(canSend("completed")).toBe(true);
   expect(canSend("awaitingDecision")).toBe(false);
   const replayed: Work = {
@@ -51,6 +93,7 @@ test("roles, continuation and recovery enforce the work rules", () => {
     repo: "project",
     agent: "claude",
     state: "completed",
+    origin: null,
   };
   const active: Work = {
     ...replayed,
