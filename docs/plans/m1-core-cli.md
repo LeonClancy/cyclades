@@ -1,6 +1,6 @@
 # 開發計畫：里程碑 1，核心套件加 CLI 入口
 
-狀態：進行中（2026-11-28 使用者確認範圍與架構）
+狀態：完成（2026-11-28），驗證結果見 `docs/reports/m1-step1.md`、`m1-step1.5.md`、`m1-step2.md`
 
 ## 分兩步實作
 
@@ -112,6 +112,7 @@ apps/cli/               @cyclades/cli（指令名稱 cyc）
   - adapter 以外的 motu 程式不能 import Claude SDK。
   - 工具照 `isolation-baseline.md` 第 7 節：`tools` 白名單、hook 再檢查並設 `onFailure: "block"`、啟動時比對實際工具清單、`dangerouslyDisableSandbox` 一律拒絕、`StructuredOutput` 不當成一般 `toolCall` 事件。
   - **實作前先實測兩件事**並寫進報告：設了 `tools` 白名單後 `outputFormat` 的結構化輸出是否仍可用；resume 同一個 session 時能不能換工具清單（用於執行中加入上網工具）。不能的話，停下來回報，不要自己改設計。
+- **本里程碑不做推到其他 branch 與開 PR 的核准流程**（2026-11-28 回覆實作者）：agent 直接執行的 `git push` 一律拒絕，並告訴 agent 工作 branch 會在完成時由 motu 推送、其他需求請寫在結構化輸出交給使用者。`isolation-baseline.md` 第 6 節「推到其他 branch 要核准」留到之後的里程碑。
 - **代為 push**：工作 branch 名稱固定為 `cyclades/<workId>`，嚴格驗證；用參數陣列執行 git，不經過 shell；用乾淨的 Git 設定，推到設定檔指定的目的地，不信任 repo 內的 remote 設定（照 `isolation-baseline.md` 第 6 節）。
 
 ### 6a. context 控管（2026-11-28 使用者同意）

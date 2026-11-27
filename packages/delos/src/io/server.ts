@@ -83,9 +83,12 @@ export function listen(
               params: { subscriptionId, record },
             });
           },
-          sendCommand(command) {
+          sendCommand(command, motuSeq) {
             const { type, ...params } = command;
-            return send(socket, { method: `exec.${type}`, params });
+            return send(socket, {
+              method: `exec.${type}`,
+              params: { ...params, motuSeq },
+            });
           },
         };
         AbortSignal.timeout(config.authTimeoutMs).addEventListener(

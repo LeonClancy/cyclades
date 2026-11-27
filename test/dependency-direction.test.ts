@@ -25,7 +25,9 @@ function imports(source: string): Map<string, "runtime" | "type"> {
     const specifier = match[1];
     if (specifier !== undefined) imports.set(specifier, "type");
   }
-  for (const { path } of transpiler.scanImports(source))
+  for (const { path } of transpiler.scanImports(
+    source.replace(/^#![^\n]*\n/, ""),
+  ))
     imports.set(path, "runtime");
   return imports;
 }

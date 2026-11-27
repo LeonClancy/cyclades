@@ -1,0 +1,19 @@
+{
+  "delosUrl": "ws://127.0.0.1:7821/",
+  "tokenFile": "/absolute/private/cyclades/motu.token",
+  "name": "desk",
+  "dataDir": "/absolute/local/motu-data",
+  "repos": {
+    "demo": {
+      "path": "/absolute/demo",
+      "trusted": false,
+      "allowWeb": true,
+      "pushDestination": "/absolute/demo.git"
+    }
+  },
+  "extraEnv": [],
+  "deniedPaths": [],
+  "allowedDomains": ["registry.npmjs.org", "pypi.org"],
+  "allowWeb": true,
+  "approvalTimeoutMs": 1800000
+}

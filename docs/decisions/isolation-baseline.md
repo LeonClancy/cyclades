@@ -83,7 +83,7 @@
 依據 `docs/research/agent-loop-and-capabilities.md` 與 2026-11-28 的兩份工具設計調查（公開 repo 與規格），與使用者逐題確認。
 
 - **執行工作的 agent 只用各家內建工具**，Cyclades 不替它們做自訂工具。需求決策用回合結束的結構化輸出，核准用 hook，push 由 motu 代為執行。自訂工具只留給之後的對話 agent 與 kybernetes，而且工具清單裡不放核准工具，delos 也依 token 角色拒絕。
-- **工具用白名單開放**：Claude 用 `tools` 選項明確列出，預設 `Read`、`Edit`、`Write`、`Glob`、`Grep`、`Bash`、`TodoWrite`。SDK 改版新增的工具預設不開。`PreToolUse` hook 再檢查一次，不在白名單上的工具一律拒絕；hook 設 `onFailure: "block"`，hook 出錯時不放行。工作啟動時比對 SDK 回報的實際工具清單，跟白名單不一致就不啟動，回報 `failed`。
+- **工具用白名單開放**：Claude 用 `tools` 選項明確列出，預設 `Read`、`Edit`、`Write`、`Glob`、`Grep`、`Bash`（2026-11-28 實測 SDK 0.3.332 不會提供明確傳入的 `TodoWrite`，先從預設移除）。有設結構化輸出時，SDK 會多提供 `StructuredOutput`，啟動比對時只允許多出這一個。SDK 改版新增的工具預設不開。`PreToolUse` hook 再檢查一次，不在白名單上的工具一律拒絕；hook 設 `onFailure: "block"`，hook 出錯時不放行。工作啟動時比對 SDK 回報的實際工具清單，跟白名單不一致就不啟動，回報 `failed`。
 - **上網工具**（`WebFetch`、`WebSearch`）預設不放進白名單，任務需要時才放：派工時明確指定（之後由 kybernetes 判斷），或 agent 執行中提出能力要求、經同意後加入。機器設定檔可以整台或針對單一 repo 關掉。
 - **工具開關只寫在每台機器的設定檔**，可針對單一 repo 調整；repo 自己不能放寬。
 - **shell 指令的核准策略：sandbox 為主**。在隔離範圍內預設自動執行；只有對外或不可逆的指令要核准，例如推到工作 branch 以外、`gh`、`ssh`、`scp`、`curl`、`wget`、`docker`、雲端 CLI、`sudo`、刪除工作目錄以外的路徑。判斷前先還原引號與反斜線；含 `eval`、命令替換等無法靜態判斷的寫法且涉及上述指令時，一律要核准。`dangerouslyDisableSandbox` 一律拒絕。真正的防線是 kernel 層的 sandbox、環境變數白名單、拒絕讀取清單與代為 push，指令判斷只用來找出對外與不可逆的動作。

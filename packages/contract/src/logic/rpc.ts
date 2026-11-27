@@ -55,27 +55,32 @@ export const EventPushSchema = z.strictObject({
   }),
 });
 
+const motuCursor = { motuSeq: z.int().nonnegative() };
 export const ExecCommandSchema = z.discriminatedUnion("method", [
   z.strictObject({
     jsonrpc: version,
     method: z.literal("exec.start"),
-    params: StartWorkSchema.extend({ repo: RepoNameSchema }).omit({
+    params: StartWorkSchema.extend({
+      repo: RepoNameSchema,
+      ...motuCursor,
+    }).omit({
       type: true,
     }),
   }),
   z.strictObject({
     jsonrpc: version,
     method: z.literal("exec.send"),
-    params: SendSchema.omit({ type: true }),
+    params: SendSchema.omit({ type: true }).extend(motuCursor),
   }),
   z.strictObject({
     jsonrpc: version,
     method: z.literal("exec.answerApproval"),
-    params: AnswerApprovalSchema.omit({ type: true }),
+    params: AnswerApprovalSchema.omit({ type: true }).extend(motuCursor),
   }),
   z.strictObject({
     jsonrpc: version,
     method: z.literal("exec.stop"),
-    params: StopSchema.omit({ type: true }),
+    params: StopSchema.omit({ type: true }).extend(motuCursor),
   }),
 ]);
+export type ExecCommand = z.infer<typeof ExecCommandSchema>;

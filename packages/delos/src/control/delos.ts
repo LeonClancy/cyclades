@@ -28,7 +28,7 @@ import type { openStore } from "../store/store";
 type Store = ReturnType<typeof openStore>;
 type Peer = {
   sendEvent(subscriptionId: RequestId, record: EventRecord): boolean;
-  sendCommand(command: MotuCommand): boolean;
+  sendCommand(command: MotuCommand, motuSeq: number): boolean;
 };
 type Query =
   | Exclude<ClientCommand, { type: "subscribe" }>
@@ -80,15 +80,25 @@ export function createDelos(store: Store) {
   }
 
   function sendCommand(work: Work, command: MotuCommand): Result {
-    if (motus.get(work.machineId)?.peer.sendCommand(command)) return ok;
+    if (
+      motus
+        .get(work.machineId)
+        ?.peer.sendCommand(command, store.latestMotuSeq(work.id))
+    )
+      return ok;
     interrupt(work);
     return failure("unavailable", "Could not deliver command to motu.");
   }
 
   function start(command: Extract<ClientCommand, { type: "start" }>): Result {
-    const target = dispatchTarget(machines(), command.machine, command.repo);
+    const target = dispatchTarget(
+      machines(),
+      command.profile?.machine ?? command.machine,
+      command.repo,
+    );
     if (!target.ok) return target;
-    const { agent, repo, prompt, limits } = command;
+    const { repo, prompt, limits, profile } = command;
+    const agent = profile?.agent ?? command.agent;
     if (target.value.capabilities[agent] === undefined) {
       return failure("invalid", "Agent is unavailable on this machine.");
     }
@@ -107,6 +117,10 @@ export function createDelos(store: Store) {
       repo,
       prompt,
       limits,
+      profile:
+        profile === undefined
+          ? undefined
+          : { ...profile, machine: target.value.name },
     });
     return sent.ok ? { ok: true, value: { type: "work", work } } : sent;
   }

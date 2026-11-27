@@ -9,7 +9,9 @@
   "scripts": {
     "check": "bun check --no-script",
     "lint": "biome check",
-    "delos": "bun packages/delos/src/main.ts"
+    "delos": "bun packages/delos/src/main.ts",
+    "motu": "bun packages/motu/src/main.ts",
+    "cyc": "bun apps/cli/src/main.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.9",

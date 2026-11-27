@@ -1,0 +1,13 @@
+{
+  "name": "@cyclades/cli",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "cyc": "./src/main.ts"
+  },
+  "dependencies": {
+    "@cyclades/contract": "workspace:*",
+    "@cyclades/delos": "workspace:*",
+    "zod": "4.6.7"
+  }
+}

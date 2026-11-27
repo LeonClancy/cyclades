@@ -4,11 +4,16 @@
 
 Cyclades 讓多個入口共用同一個工作控制面。工作可以在機器之間交接，agent 可以交辦給別家的 agent，使用者在需要做決定時收到通知。
 
-> 2026-11-27 起程式從零重寫。目前可啟動 delos，motu 與 `cyc` 會在里程碑 1 第二步加入。舊版本保留在 tag `archive/v0`。
+里程碑 1 可以在同一台機器執行 delos、motu 和 `cyc`。舊版本保留在 tag `archive/v0`。
 
-## 啟動 delos
+## 本機啟動
 
-用 Bun 1.4.5 執行 `bun install --frozen-lockfile`。建立 delos 設定檔，將 `dataDir` 換成要存放 SQLite 的本機絕對路徑。
+用 Bun 1.4.5 執行 `bun install --frozen-lockfile`，並確認 Claude Code 已登入。建立 repo 外的暫存目錄，把設定檔與 token 放在 `$run_dir/private`。在該目錄建立 `delos.json`，將 `dataDir` 換成要存放 SQLite 的本機絕對路徑。
+
+```sh
+run_dir=$(mktemp -d)
+mkdir -m 700 "$run_dir/private"
+```
 
 ```json
 {
@@ -21,14 +26,35 @@ Cyclades 讓多個入口共用同一個工作控制面。工作可以在機器�
 先發 token，再用同一份設定檔啟動服務。motu 的 token 名稱要與註冊的機器名稱相同。請選擇尚未存在的 token 檔路徑。
 
 ```sh
-bun run delos -- token issue --role cli --name operator --out ./cli.secret.json --config ./delos.json
-bun run delos -- token issue --role motu --name desk --out ./motu.secret.json --config ./delos.json
-bun run delos -- --config ./delos.json
+bun run delos -- token issue --role cli --name operator --out "$run_dir/private/cli.token" --config "$run_dir/private/delos.json"
+bun run delos -- token issue --role motu --name desk --out "$run_dir/private/motu.token" --config "$run_dir/private/delos.json"
+bun run delos -- --config "$run_dir/private/delos.json"
 ```
 
-token 檔內容是純文字，檔案權限為 `0600`。省略 `--config` 時，delos 讀取 `~/.config/cyclades/delos.config.json`。第一版請使用 loopback 位址。
+token 檔是純文字，權限為 `0600`。把 motu 設定範例複製到 `$run_dir/private/motu.json`，填入 motu token 的絕對路徑、已經有初始 commit 的本機 repo，以及本機 bare repo 的絕對路徑作為 push 目的地。motu 的 `dataDir` 放在私人目錄之外，例如 `$run_dir/motu-data`，讓 sandbox 能擋住整個私人目錄。用另一個終端機啟動 motu。[motu 設定範例](packages/motu/examples/motu.config.example.json)
 
-用 `bun check`、`bunx biome check`、`bun test` 驗證修改。測試會用暫存 SQLite 與本機 WebSocket 啟動 delos，不需要 Claude 或 motu 行程。[第一步交付報告](docs/reports/m1-step1.md)
+```sh
+bun run motu -- --config "$run_dir/private/motu.json"
+```
+
+在 `$run_dir/private/cyc.json` 設定 CLI 連線，把 token 路徑換成 `$run_dir/private/cli.token` 的絕對路徑。三個程序在 M1 都使用 loopback。
+
+```json
+{
+  "url": "ws://127.0.0.1:7821/",
+  "tokenFile": "/absolute/private/cyclades/cli.token"
+}
+```
+
+```sh
+bun run cyc -- --config "$run_dir/private/cyc.json" machines
+work_id=$(bun run cyc -- --config "$run_dir/private/cyc.json" start --repo demo "編輯 README，並提交 commit")
+bun run cyc -- --config "$run_dir/private/cyc.json" watch "$work_id"
+```
+
+`watch` 在 stdin 是 TTY 時可回答提問與核准。啟動時需要上網工具，可在 `start` 加上 `--web`。從空目錄開始的 demo 指令見交付報告。[第二步交付報告](docs/reports/m1-step2.md)
+
+用 `bun check`、`bunx biome check`、`bun test` 驗證修改。測試以暫存 SQLite、本機 WebSocket 與假的 Claude SDK 執行。
 
 ## 文件
 

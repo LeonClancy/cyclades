@@ -240,7 +240,8 @@ async function ready(peer: FakePeer) {
 async function motuCommand(peer: FakePeer, type: MotuCommand["type"]) {
   const { method, params } = ExecCommandSchema.parse(await peer.next());
   expect(method).toBe(`exec.${type}`);
-  return MotuCommandSchema.parse({ ...params, type });
+  const { motuSeq: _motuSeq, ...command } = params;
+  return MotuCommandSchema.parse({ ...command, type });
 }
 
 async function until<T>(

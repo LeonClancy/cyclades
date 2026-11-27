@@ -25,11 +25,20 @@ export const CapabilitiesSchema = z.strictObject({
   contextInjection: z.boolean(),
   usage: z.enum(["full", "partial", "none"]),
   isolation: z.literal("builtin-sandbox"),
+  web: z.boolean().optional(),
 });
 export const LimitsSchema = z.strictObject({
   maxTurns: z.int().positive().optional(),
   maxBudgetUsd: z.number().positive().optional(),
 });
+export const DefaultLimits = { maxTurns: 15, maxBudgetUsd: 0.5 } as const;
+export const WorkProfileSchema = z.strictObject({
+  machine: MachineNameSchema.optional(),
+  agent: AgentSchema,
+  tools: z.strictObject({ web: z.boolean() }),
+  limits: LimitsSchema.required(),
+});
+export type WorkProfile = z.infer<typeof WorkProfileSchema>;
 export const ApprovalAnswerSchema = z.enum(["allow", "deny", "stop"]);
 export const ApprovalActionSchema = z.strictObject({
   kind: z.enum([
@@ -40,6 +49,7 @@ export const ApprovalActionSchema = z.strictObject({
     "push",
     "pullRequest",
     "merge",
+    "webAccess",
   ]),
   command: z.string().optional(),
   path: z.string().optional(),
@@ -73,6 +83,7 @@ export const StartWorkSchema = z.strictObject({
   agent: AgentSchema,
   prompt: z.string().min(1),
   limits: LimitsSchema.optional(),
+  profile: WorkProfileSchema.optional(),
 });
 export const ExecutionCommandSchema = z.discriminatedUnion("type", [
   StartWorkSchema.extend({
@@ -112,6 +123,7 @@ const otherEvents = [
     approvalId: ApprovalIdSchema,
     action: ApprovalActionSchema,
     reason: z.string(),
+    category: z.enum(["capability", "irreversible"]).optional(),
     pausable: z.boolean(),
   }),
   z.strictObject({

@@ -15,6 +15,7 @@ import {
   StatusSchema,
   StopSchema,
   WorkIdSchema,
+  WorkProfileSchema,
   WorkStateSchema,
 } from "./execution";
 
@@ -71,6 +72,7 @@ export const ClientCommandSchema = z.discriminatedUnion("type", [
     machine: MachineNameSchema.optional(),
     prompt: z.string().min(1),
     limits: LimitsSchema.optional(),
+    profile: WorkProfileSchema.optional(),
   }),
   SendSchema,
   z.strictObject({
