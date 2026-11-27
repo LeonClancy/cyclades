@@ -2,22 +2,35 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { ApprovalAnswer } from "../contract";
 import type { Delos, RecordedEvent } from "../delos";
 import type { Navarch } from "./navarch";
-import { TelegramError, type Telegram, type Update } from "./telegram";
+import type { Narrator } from "./narrator";
+import { TelegramError, type ReplyMarkup, type Telegram, type Update } from "./telegram";
+import { workMessage } from "./work-message";
 
 const choices = { allow: "允許", deny: "拒絕", stop: "停止" } as const;
+
+interface Display {
+  text: string;
+  document: boolean;
+}
 
 interface Approval {
   workId: string;
   approvalId: string;
-  text: string;
-  document: boolean;
-  status?: string;
+  display: Display;
+}
+
+interface Question {
+  workId: string;
+  seq: number;
+  options: ReadonlyMap<string, string>;
+  display?: Display;
 }
 
 export class Herald {
   private readonly cursors: Map<string, number>;
-  private readonly questions = new Map<number, { workId: string; seq: number }>();
+  private readonly questions = new Map<number, Question>();
   private readonly buttons = new Map<number, Approval>();
+  private readonly edits = new Map<number, Display & { status: string }>();
   private incognito = false;
   private conversation = Promise.resolve();
   private offset?: number;
@@ -27,6 +40,7 @@ export class Herald {
     private readonly userId: number,
     private readonly delos: Delos,
     private readonly navarch: Pick<Navarch, "respond" | "close" | "discardIncognito">,
+    private readonly narrator: Narrator,
     private readonly log: (line: string) => void = console.log,
   ) {
     this.cursors = new Map(delos.listWorks().map(({ workId, lastSeq }) => [workId, lastSeq]));
@@ -78,21 +92,10 @@ export class Herald {
         return;
       }
       const messageId = callback.message.message_id;
-      const approval = this.buttons.get(messageId);
-      const [id, answer, extra] = callback.data?.split(":") ?? [];
-      if (!approval || approval.approvalId !== id || extra !== undefined || !isAnswer(answer) || callback.message.date === 0) {
-        await this.telegram.answerCallback(callback.id, "這筆核准已失效。");
-        return;
-      }
-      let status = "已處理或已失效";
-      try {
-        if (await this.delos.answerApprovalButton(approval.workId, id, answer)) status = `已處理（${choices[answer]}）`;
-      } catch {
-        status = "已處理，motu 未確認執行結果";
-        this.audit("approvalDispatchFailed");
-      }
-      approval.status ??= status;
-      await this.telegram.answerCallback(callback.id, approval.status);
+      const status = callback.message.date === 0
+        ? "這則訊息已失效。"
+        : await this.handleButton(messageId, callback.data);
+      await this.telegram.answerCallback(callback.id, status);
       return;
     }
     if (!message) return;
@@ -109,15 +112,11 @@ export class Herald {
       await this.telegram.sendMessage(this.userId, this.incognito ? "無痕模式已開啟。" : "無痕模式已關閉。");
       return;
     }
-    const question = message.reply_to_message && this.questions.get(message.reply_to_message.message_id);
-    if (question && message.reply_to_message?.chat.id === this.userId) {
-      try {
-        if (await this.delos.replyToDecision({ ...question, text })) return;
-        await this.telegram.sendMessage(this.userId, "這則提問已處理或已失效。");
-      } catch {
-        this.audit("decisionDispatchFailed");
-        await this.telegram.sendMessage(this.userId, "motu 未確認收到這則回答。");
-      }
+    const reply = message.reply_to_message;
+    const question = reply && this.questions.get(reply.message_id);
+    if (question && reply?.chat.id === this.userId) {
+      const status = await this.answerDecision(reply.message_id, question, text);
+      if (status !== "已回答") await this.telegram.sendMessage(this.userId, status);
       return;
     }
     const incognito = this.incognito;
@@ -135,23 +134,71 @@ export class Herald {
     }).catch(() => this.audit("navarchDeliveryFailed"));
   }
 
+  private async handleButton(messageId: number, data: string | undefined): Promise<string> {
+    const question = this.questions.get(messageId);
+    if (question) {
+      const option = data === undefined ? undefined : question.options.get(data);
+      return option === undefined ? "這個選項已失效。" : this.answerDecision(messageId, question, option);
+    }
+    const approval = this.buttons.get(messageId);
+    const [id, answer, extra] = data?.split(":") ?? [];
+    if (!approval || approval.approvalId !== id || extra !== undefined || !isAnswer(answer)) return "這筆核准已失效。";
+    let status = "已處理或已失效";
+    try {
+      if (await this.delos.answerApprovalButton(approval.workId, id, answer)) status = `已處理（${choices[answer]}）`;
+    } catch {
+      status = "已處理，motu 未確認執行結果";
+      this.audit("approvalDispatchFailed");
+    }
+    for (const [id, pending] of this.buttons) {
+      if (pending.workId !== approval.workId || pending.approvalId !== approval.approvalId) continue;
+      this.edits.set(id, { ...pending.display, status });
+      this.buttons.delete(id);
+    }
+    return status;
+  }
+
+  private async answerDecision(messageId: number, question: Question, text: string): Promise<string> {
+    const { workId, seq, display } = question;
+    let status: string;
+    let notice: string;
+    try {
+      const accepted = await this.delos.replyToDecision({ workId, seq, text });
+      notice = accepted ? "已回答" : "這則提問已處理或已失效。";
+      const answer = text.length <= 240 ? text : text.slice(0, 239).replace(/[\uD800-\uDBFF]$/, "") + "…";
+      status = accepted ? `已回答：${answer}` : notice;
+    } catch {
+      notice = "motu 未確認收到這則回答。";
+      status = notice;
+      this.audit("decisionDispatchFailed");
+    }
+    if (display) {
+      this.edits.set(messageId, { ...display, status });
+      question.display = undefined;
+    }
+    return notice;
+  }
+
+  private async flushEdits(): Promise<void> {
+    for (const [messageId, { text, status, document }] of this.edits) {
+      try {
+        await this.telegram.markAnswered(this.userId, messageId, text, status, document);
+        this.edits.delete(messageId);
+      } catch (error) {
+        if (error instanceof TelegramError && [400, 403].includes(error.code ?? 0)) this.edits.delete(messageId);
+        this.audit("messageEditFailed");
+      }
+    }
+  }
+
   private async deliver(signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
       try {
-        for (const [messageId, approval] of this.buttons) {
-          if (!approval.status) continue;
-          try {
-            await this.telegram.markApproval(this.userId, messageId, approval.text, approval.status, approval.document);
-            this.buttons.delete(messageId);
-          } catch (error) {
-            if (error instanceof TelegramError && [400, 403].includes(error.code ?? 0)) this.buttons.delete(messageId);
-            this.audit("approvalEditFailed");
-          }
-        }
+        await this.flushEdits();
         for (const { workId, repo } of this.delos.listWorks()) {
           for (const record of this.delos.eventsAfter(workId, this.cursors.get(workId) ?? 0)) {
             if (signal.aborted) return;
-            await this.deliverEvent(repo, record);
+            await this.deliverEvent(repo, record, signal);
             this.cursors.set(workId, record.seq);
           }
         }
@@ -164,49 +211,63 @@ export class Herald {
     }
   }
 
-  private async deliverEvent(repo: string, { seq, event }: RecordedEvent): Promise<void> {
+  private async deliverEvent(repo: string, { seq, event }: RecordedEvent, signal: AbortSignal): Promise<void> {
     const { workId } = event;
-    const label = `[${repo} ${workId.slice(0, 8)}]`;
     switch (event.type) {
-      case "needsDecision": {
+      case "needsDecision":
         if (!this.delos.decisionPending(workId, seq)) return;
-        const text = [`${label} 需要你的決定`, event.question, event.options?.join("／"), event.hint].filter(Boolean).join("\n");
-        const message = await this.telegram.sendMessage(this.userId, text, { force_reply: true });
-        this.questions.set(message.message_id, { workId, seq });
-        return;
-      }
+        break;
       case "needsApproval":
-      case "approvalExpired": {
-        const { approvalId, action } = event;
-        if (!this.delos.approvalPending(workId, approvalId)) return;
-        const title = event.type === "approvalExpired" ? "核准逾時，可決定是否重試" : "需要你的核准";
-        const existing = [...this.buttons.values()].some((approval) => approval.approvalId === approvalId);
-        if (existing) {
-          if (event.type === "approvalExpired") await this.telegram.sendMessage(this.userId, `${label} ${title}。請使用原訊息的按鈕。`);
-          return;
-        }
-        const reason = event.type === "needsApproval" ? event.reason : undefined;
-        const text = [`${label} ${title}`, action.kind, action.command, action.path, action.domain, action.branch,
-          reason && `Claude 提供的理由：${reason}`].filter(Boolean).join("\n");
-        const keyboard = Object.entries(choices).map(([answer, text]) => ({ text, callback_data: `${approvalId}:${answer}` }));
-        const markup = { inline_keyboard: [keyboard] };
-        const document = text.length > 4000;
-        const caption = `${label} ${title}\n完整動作見附件。`;
-        const message = await (document
-          ? this.telegram.sendApprovalDocument(this.userId, caption, text, markup)
-          : this.telegram.sendMessage(this.userId, text, markup));
-        this.buttons.set(message.message_id, { workId, approvalId, text: document ? caption : text, document });
-        return;
-      }
+      case "approvalExpired":
+        if (!this.delos.approvalPending(workId, event.approvalId)) return;
+        break;
       case "completed":
-        await this.telegram.sendMessage(this.userId, `${label} 已完成\n${event.summary}`);
-        return;
       case "failed":
-        await this.telegram.sendMessage(this.userId, `${label} 工作失敗\n${event.detail}`);
-        return;
+        break;
       case "stopped":
-        await this.telegram.sendMessage(this.userId, `${label} 工作已停止。`);
+        await this.telegram.sendMessage(this.userId, `[${repo} ${workId.slice(0, 8)}] 工作已停止。`);
+        return;
+      default:
+        return;
     }
+    const intro = await this.narrator(repo, event, signal).catch(() => undefined);
+    if (signal.aborted) return;
+    if (event.type === "needsDecision" && !this.delos.decisionPending(workId, seq)) return;
+    if ((event.type === "needsApproval" || event.type === "approvalExpired") && !this.delos.approvalPending(workId, event.approvalId)) return;
+
+    const rendered = workMessage(repo, event, intro);
+    const document = rendered.text.length > 3800;
+    const text = document ? rendered.caption : rendered.text;
+    let markup: ReplyMarkup | undefined;
+    const options = new Map<string, string>();
+    if (event.type === "needsDecision") {
+      if (event.options?.length) {
+        const code = crypto.randomUUID();
+        event.options.forEach((option, index) => options.set(`d:${code}:${index}`, option));
+        markup = { inline_keyboard: [...options].map(([callback_data, text]) => [{ text, callback_data }]) };
+      } else {
+        markup = { force_reply: true };
+      }
+    } else if (event.type === "needsApproval" || event.type === "approvalExpired") {
+      markup = { inline_keyboard: [Object.entries(choices).map(([answer, text]) => ({
+        text, callback_data: `${event.approvalId}:${answer}`,
+      }))] };
+    }
+
+    const { message_id: messageId } = await (document
+      ? this.telegram.sendDocument(this.userId, text, rendered.raw, markup)
+      : this.telegram.sendMessage(this.userId, text, markup));
+    const display = { text, document };
+    if (event.type === "needsDecision") {
+      this.questions.set(messageId, { workId, seq, options, display });
+    } else if (event.type === "needsApproval" || event.type === "approvalExpired") {
+      if (this.delos.approvalPending(workId, event.approvalId)) {
+        this.buttons.set(messageId, { workId, approvalId: event.approvalId, display });
+      } else {
+        this.edits.set(messageId, { ...display, status: "已處理或已失效" });
+      }
+    }
+    this.audit("eventSent");
   }
 }
 

@@ -4,6 +4,7 @@ import { Delos } from "./delos";
 import { Herald } from "./herald";
 import { loadConfig } from "./herald/config";
 import { Navarch } from "./herald/navarch";
+import { createNarrator } from "./herald/narrator";
 import { LocalMotu } from "./motu/local";
 
 async function main() {
@@ -21,7 +22,8 @@ async function main() {
   const motu = new LocalMotu(config.motuRemotes, undefined, config.env);
   const delos = new Delos(join(config.dataDir, "delos.sqlite"), motu, config.work);
   const navarch = new Navarch(delos, config.dataDir, config.env);
-  const herald = new Herald(config.telegram, config.userId, delos, navarch);
+  const narrator = createNarrator(config.dataDir, config.env);
+  const herald = new Herald(config.telegram, config.userId, delos, navarch, narrator);
   const controller = new AbortController();
   const stop = () => {
     controller.abort();

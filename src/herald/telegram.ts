@@ -26,7 +26,7 @@ export interface Update {
   };
 }
 
-interface ReplyMarkup {
+export interface ReplyMarkup {
   force_reply?: true;
   inline_keyboard?: { text: string; callback_data: string }[][];
 }
@@ -61,16 +61,16 @@ export class Telegram {
     }));
   }
 
-  sendApprovalDocument(chatId: number, caption: string, text: string, replyMarkup: ReplyMarkup): Promise<MessageRef> {
+  sendDocument(chatId: number, caption: string, text: string, replyMarkup?: ReplyMarkup): Promise<MessageRef> {
     const body = new FormData();
     body.set("chat_id", String(chatId));
     body.set("caption", caption);
-    body.set("document", new Blob([text], { type: "text/plain" }), "approval.txt");
-    body.set("reply_markup", JSON.stringify(replyMarkup));
+    body.set("document", new Blob([text], { type: "text/plain" }), "work-event.txt");
+    if (replyMarkup) body.set("reply_markup", JSON.stringify(replyMarkup));
     return this.write(() => this.call("sendDocument", body));
   }
 
-  markApproval(chatId: number, messageId: number, text: string, status: string, document: boolean): Promise<unknown> {
+  markAnswered(chatId: number, messageId: number, text: string, status: string, document: boolean): Promise<unknown> {
     return this.write(() => this.call(document ? "editMessageCaption" : "editMessageText", {
       chat_id: chatId, message_id: messageId, reply_markup: { inline_keyboard: [] },
       ...(document ? { caption: `${text}\n\n${status}` }
