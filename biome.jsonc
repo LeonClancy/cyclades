@@ -1,0 +1,38 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "files": {
+    "includes": [
+      "*.json",
+      "biome.jsonc",
+      "packages/**",
+      "apps/**",
+      "test/**",
+      "!!**/src/store/migrations"
+    ]
+  },
+  "formatter": { "indentStyle": "space" },
+  "linter": {
+    "rules": {
+      "correctness": {
+        // Implementation §1, rule 11.
+        "noUnusedImports": "error",
+        "noUnusedVariables": "error"
+      },
+      "nursery": {
+        // Implementation §4, rule 24.
+        "noFloatingPromises": "error",
+        "noMisusedPromises": "error"
+      },
+      "style": {
+        // Implementation §2, rules 14 and 16.
+        "noDefaultExport": "error",
+        "noEnum": "error",
+        "noNamespace": "error"
+      },
+      "suspicious": {
+        // Implementation §2, rule 12.
+        "noExplicitAny": "error"
+      }
+    }
+  }
+}

@@ -1,0 +1,215 @@
+import { z } from "zod";
+
+export const WorkIdSchema = z.uuid().brand<"WorkId">();
+export const MachineIdSchema = z.uuid().brand<"MachineId">();
+export const ApprovalIdSchema = z.uuid().brand<"ApprovalId">();
+export const DecisionIdSchema = z.uuid().brand<"DecisionId">();
+export const MachineNameSchema = z
+  .string()
+  .regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/);
+export const RepoNameSchema = MachineNameSchema;
+
+export type WorkId = z.infer<typeof WorkIdSchema>;
+export type MachineId = z.infer<typeof MachineIdSchema>;
+export type ApprovalId = z.infer<typeof ApprovalIdSchema>;
+export type DecisionId = z.infer<typeof DecisionIdSchema>;
+
+export const AgentSchema = z.enum(["claude", "codex", "gemini"]);
+export const CapabilitiesSchema = z.strictObject({
+  auditAllToolCalls: z.boolean(),
+  pausableApproval: z.boolean(),
+  steer: z.boolean(),
+  resume: z.boolean(),
+  fork: z.boolean(),
+  structuredOutput: z.boolean(),
+  contextInjection: z.boolean(),
+  usage: z.enum(["full", "partial", "none"]),
+  isolation: z.literal("builtin-sandbox"),
+});
+export const LimitsSchema = z.strictObject({
+  maxTurns: z.int().positive().optional(),
+  maxBudgetUsd: z.number().positive().optional(),
+});
+export const ApprovalAnswerSchema = z.enum(["allow", "deny", "stop"]);
+export const ApprovalActionSchema = z.strictObject({
+  kind: z.enum([
+    "shell",
+    "read",
+    "write",
+    "network",
+    "push",
+    "pullRequest",
+    "merge",
+  ]),
+  command: z.string().optional(),
+  path: z.string().optional(),
+  domain: z.string().optional(),
+  branch: z.string().optional(),
+});
+
+const workFields = { workId: WorkIdSchema };
+export const SendSchema = z.strictObject({
+  type: z.literal("send"),
+  ...workFields,
+  text: z.string().min(1),
+});
+export const StopSchema = z.strictObject({
+  type: z.literal("stop"),
+  ...workFields,
+});
+export const StatusSchema = z.strictObject({
+  type: z.literal("status"),
+  ...workFields,
+});
+export const AnswerApprovalSchema = z.strictObject({
+  type: z.literal("answerApproval"),
+  ...workFields,
+  approvalId: ApprovalIdSchema,
+  answer: ApprovalAnswerSchema,
+});
+export const StartWorkSchema = z.strictObject({
+  type: z.literal("start"),
+  ...workFields,
+  agent: AgentSchema,
+  prompt: z.string().min(1),
+  limits: LimitsSchema.optional(),
+});
+export const ExecutionCommandSchema = z.discriminatedUnion("type", [
+  StartWorkSchema.extend({
+    cwd: z.string().min(1),
+    machineContext: z.string(),
+    isolation: z.strictObject({
+      environment: z.record(z.string(), z.string()),
+      deniedPaths: z.array(z.string()),
+      allowedDomains: z.array(z.string()),
+      trustedRepo: z.boolean(),
+    }),
+  }),
+  SendSchema,
+  AnswerApprovalSchema,
+  StopSchema,
+  StatusSchema,
+]);
+
+export const NeedsDecisionSchema = z.strictObject({
+  type: z.literal("needsDecision"),
+  ...workFields,
+  question: z.string().min(1),
+  options: z.array(z.string().min(1)).min(2).optional(),
+  hint: z.string().optional(),
+});
+const otherEvents = [
+  z.strictObject({ type: z.literal("started"), ...workFields }),
+  z.strictObject({
+    type: z.literal("toolCall"),
+    ...workFields,
+    tool: z.string(),
+    summary: z.string(),
+  }),
+  z.strictObject({
+    type: z.literal("needsApproval"),
+    ...workFields,
+    approvalId: ApprovalIdSchema,
+    action: ApprovalActionSchema,
+    reason: z.string(),
+    pausable: z.boolean(),
+  }),
+  z.strictObject({
+    type: z.literal("approvalExpired"),
+    ...workFields,
+    approvalId: ApprovalIdSchema,
+    action: ApprovalActionSchema,
+  }),
+  z.strictObject({
+    type: z.literal("completed"),
+    ...workFields,
+    summary: z.string(),
+    output: z.strictObject({
+      branch: z.string().optional(),
+      commit: z.string().optional(),
+      pullRequest: z.string().optional(),
+    }),
+  }),
+  z.strictObject({
+    type: z.literal("failed"),
+    ...workFields,
+    reason: z.enum(["limitExceeded", "executionError", "interrupted"]),
+  }),
+  z.strictObject({ type: z.literal("stopped"), ...workFields }),
+  z.strictObject({
+    type: z.literal("usage"),
+    ...workFields,
+    inputTokens: z.int().nonnegative(),
+    outputTokens: z.int().nonnegative(),
+    costUsd: z.number().nonnegative().optional(),
+  }),
+] as const;
+
+export const ExecutionEventSchema = z.discriminatedUnion("type", [
+  NeedsDecisionSchema,
+  ...otherEvents,
+]);
+export const PublishedEventSchema = z.discriminatedUnion("type", [
+  NeedsDecisionSchema.extend({ decisionId: DecisionIdSchema }),
+  ...otherEvents,
+]);
+
+export const WorkStateSchema = z.enum([
+  "running",
+  "awaitingDecision",
+  "awaitingApproval",
+  "paused",
+  "idleWithTodo",
+  "completed",
+  "failed",
+  "stopped",
+]);
+
+export type WorkState = z.infer<typeof WorkStateSchema>;
+export const QuestionStateSchema = z.enum([
+  "pending",
+  "expired",
+  "closed",
+  "answered",
+]);
+export type QuestionState = z.infer<typeof QuestionStateSchema>;
+export type ExecutionCommand = z.infer<typeof ExecutionCommandSchema>;
+export type ExecutionEvent = z.infer<typeof ExecutionEventSchema>;
+export type PublishedEvent = z.infer<typeof PublishedEventSchema>;
+
+export function isTerminal(state: WorkState): boolean {
+  return state === "completed" || state === "failed" || state === "stopped";
+}
+
+export function transition(
+  state: WorkState,
+  event: ExecutionEvent,
+): WorkState | undefined {
+  switch (event.type) {
+    case "started":
+    case "toolCall":
+      return state === "running" ? state : undefined;
+    case "usage":
+      return state;
+    case "needsDecision":
+      return state === "running" ? "awaitingDecision" : undefined;
+    case "needsApproval":
+      return state === "running"
+        ? event.pausable
+          ? "paused"
+          : "awaitingApproval"
+        : undefined;
+    case "approvalExpired":
+      return state === "awaitingApproval" ? "idleWithTodo" : undefined;
+    case "completed":
+      return state === "running" ? "completed" : undefined;
+    case "failed":
+      return isTerminal(state) ? undefined : "failed";
+    case "stopped":
+      return isTerminal(state) ? undefined : "stopped";
+    default: {
+      const unreachable: never = event;
+      return unreachable;
+    }
+  }
+}

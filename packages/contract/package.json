@@ -1,0 +1,11 @@
+{
+  "name": "@cyclades/contract",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/main.ts"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
+  }
+}

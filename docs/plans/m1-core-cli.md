@@ -1,6 +1,15 @@
 # 開發計畫：里程碑 1，核心套件加 CLI 入口
 
-狀態：草稿，待使用者確認（2026-11-27）
+狀態：進行中（2026-11-28 使用者確認範圍與架構）
+
+## 分兩步實作
+
+| 步驟 | 範圍（對應下方各節） | 完成條件 |
+|---|---|---|
+| 1. 骨架與 delos | 第 1 到 5 節：monorepo 與工具鏈、依賴方向測試、contract、連線與憑證、delos 服務與 client、`token issue` 管理指令 | 用假的 motu 與 client（測試裡直接走 WebSocket）驗證 delos 的派工、事件、回答一次、斷線重連；`bun check`、`bunx biome check`、`bun test` 通過 |
+| 2. 執行層與 CLI | 第 6、7 節：motu、Claude adapter、代為 push、`cyc`；第 8、9 節的完整整合測試與手動驗收步驟 | 驗收情境整段跑通（假的 Claude SDK）；同上三項檢查通過 |
+
+第 2 步在第 1 步 review 通過後才開始。
 
 ## 目標
 
@@ -38,7 +47,7 @@ apps/cli/               @cyclades/cli（指令名稱 cyc）
 
 - 根目錄 scripts：`check`（`bun check`）、`lint`（`biome check`）、`delos`、`motu`、`cyc`。
 - **工具鏈**（2026-11-27 使用者決定）：
-  - 新增 `@biomejs/biome@2.6.9`（devDependency，精確版本）與根目錄 `biome.json`：負責排版與 lint，至少開啟 `noFloatingPromises`、`noMisusedPromises`、禁止 `any`、禁止 default export、禁止 `enum` 與 `namespace`、未使用的變數與 import。規則對應 `cyclades-implementation` skill，設定檔裡註明哪條規則對應哪一項。
+  - 新增 `@biomejs/biome@2.6.9`（devDependency，精確版本）與根目錄 `biome.jsonc`（Biome 2.6.9 的 `biome.json` 不接受註解，2026-11-28 改用 jsonc）：負責排版與 lint，至少開啟 `noFloatingPromises`、`noMisusedPromises`、禁止 `any`、禁止 default export、禁止 `enum` 與 `namespace`、未使用的變數與 import。規則對應 `cyclades-implementation` skill，設定檔裡註明哪條規則對應哪一項。
   - 新增根目錄 `tsconfig.base.json`，各套件的 `tsconfig.json` 繼承它。開啟 `strict`、`noUncheckedIndexedAccess`、`exactOptionalPropertyTypes`、`verbatimModuleSyntax`、`isolatedModules`、`erasableSyntaxOnly`、`noImplicitOverride`、`noFallthroughCasesInSwitch`。某個選項跟 Claude SDK 的型別衝突時，只在 `packages/motu` 調整，並在報告說明。
   - 型別檢查改用 Bun 內建的 `bun check`，移除 `typescript` devDependency。
 - 每個套件用 `exports` 明確列出公開入口。`@cyclades/delos` 至少分成兩個入口：`@cyclades/delos/client`（給入口用）與 `@cyclades/delos/server`（啟動服務用）。
@@ -79,18 +88,20 @@ apps/cli/               @cyclades/cli（指令名稱 cyc）
 - **機器與 repo**：motu 註冊時回報 repo 名稱清單。派工時只接受已註冊機器上存在的 repo 名稱，repo 的實際路徑只存在 motu 的設定檔裡，delos 不知道也不接受路徑。
 - **派工**：產生 `workId`，送 `start` 給 motu。只有一台機器時可以省略機器名稱。
 - **需求決策與核准只能回答一次**：同一題第二次回答一律拒絕，並告訴回答的一方已經有人回答過。
+  - client 用 `answerDecision`、`answerApproval` 回答；delos 在同一個 transaction 裡消耗 DecisionId 或 ApprovalId，成功後才對 motu 送契約的 `send` 或 `answerApproval`。work 在等需求決策時，client 的 `send` 回傳預期內的失敗，指示改用 `answerDecision`。契約本身不變，「只能回答一次」只存在 delos 與 client 之間（2026-11-28 回覆實作者的提問）。
 - **事件推送**：client 訂閱時可以帶「從哪個序號之後」，delos 先補送漏掉的事件，再即時推送新事件。
 - **motu 斷線與重連**：
   - 斷線期間，delos 記錄機器為離線，派到這台機器的新工作直接拒絕。
   - motu 重連並重新註冊時，回報它手上還在跑的工作。delos 紀錄中是執行中、但 motu 沒回報的工作，標記為 `failed`（原因：被中斷），不自動重跑（設計底線第 5 條）。
-  - motu 端在斷線期間把還沒送出的事件留在記憶體，重連後依序號補送；delos 依（`workId`, 序號）去重。motu 行程本身重啟時這些事件會遺失，這是已知限制，寫進報告。
+  - motu 端在斷線期間把還沒送出的事件留在記憶體，重連後補送。序號分兩種：motu 對每件 work 自己編 `motuSeq`，只用來去重（delos 依 `workId` 加 `motuSeq` 去重）；delos 寫入事件紀錄時另外給 `seq`，client 訂閱與補送只看 `seq`。delos 自己產生的事件（例如被中斷）只有 `seq`，不會跟 motu 的事件撞號。
+  - register 帶兩份清單：還在跑的 work，以及有事件待補送的 work（附目前最大的 `motuSeq`）。motu 補送完送 `replayDone`，delos 收到後才判斷中斷；等待 `replayDone` 有逾時（設定值），逾時視同補送結束並記錄 log（2026-11-28 回覆實作者的提問）。motu 行程本身重啟時這些事件會遺失，這是已知限制，寫進報告。
 
 ### 6. motu
 
 - **設定檔**（路徑由參數指定，附範例 `packages/motu/examples/motu.config.example.json`）：delos 位址、token 檔路徑、機器名稱、repo 清單（名稱對應本機路徑、是否信任）、額外環境變數、額外拒絕讀取路徑、shell 網路白名單、push 目的地、核准逾時（預設 30 分鐘）。
 - **主動外連 delos**，斷線後自動重連（指數退避，有上限）。
 - **隔離基準**：照 `isolation-baseline.md` 第 2、3、5 節產生環境變數白名單、拒絕讀取清單與 repo 信任判斷，寫成純函式並有單元測試。
-- **Claude adapter**（`packages/motu/src/adapters/claude/`）：照 `execution-contract.md` 與 `isolation-baseline.md`，行為與舊版相同：
+- **Claude adapter**（`packages/motu/src/io/adapters/claude/`，屬於 IO 層；每家 SDK 只能在自己的 provider 目錄）：照 `execution-contract.md` 與 `isolation-baseline.md`，行為與舊版相同：
   - 全量稽核（`PreToolUse` 送 `toolCall`）。
   - 需求決策用 `outputFormat` 的結束回合做法；停用 `AskUserQuestion`。
   - 動作核准優先用 `defer`，人回答後 resume。

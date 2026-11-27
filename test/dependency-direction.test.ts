@@ -1,0 +1,165 @@
+import { expect, test } from "bun:test";
+import { dirname, posix } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const transpiler = new Bun.Transpiler({ loader: "tsx" });
+const contract = "@cyclades/contract";
+const client = "@cyclades/delos/client";
+const providerDependencies: ReadonlyMap<string, string> = new Map([
+  ["@anthropic-ai/claude-agent-sdk", "claude"],
+  ["@anthropic-ai/sdk", "claude"],
+  ["@openai/codex", "codex"],
+  ["@openai/codex-sdk", "codex"],
+  ["openai", "codex"],
+  ["@agentclientprotocol/sdk", "gemini"],
+  ["@google/genai", "gemini"],
+  ["@google/generative-ai", "gemini"],
+]);
+
+function imports(source: string): Map<string, "runtime" | "type"> {
+  const imports = new Map<string, "runtime" | "type">();
+  // Bun's scanner omits type-only imports. Read their literal specifiers separately.
+  for (const match of source.matchAll(
+    /\b(?:(?:import|export)\s+(?:type\s+[^;"']*?|\{\s*type\s+[^}]*\})\s+from\s+|import\s*\(\s*)["']([^"']+)["']/g,
+  )) {
+    const specifier = match[1];
+    if (specifier !== undefined) imports.set(specifier, "type");
+  }
+  for (const { path } of transpiler.scanImports(source))
+    imports.set(path, "runtime");
+  return imports;
+}
+
+const layerTargets: ReadonlyMap<string, readonly string[]> = new Map([
+  ["io", ["io", "control"]],
+  ["control", ["control", "logic", "store"]],
+  ["logic", ["logic"]],
+  ["store", ["store"]],
+  ["main.ts", ["io", "control", "logic", "store"]],
+]);
+
+function violation(
+  source: string,
+  target: string,
+  kind: "runtime" | "type",
+): string | undefined {
+  const [group, name, , layer] = source.split("/");
+  if (target === "bun:test" && source.endsWith(".test.ts")) return undefined;
+  if (target.startsWith(".") || target.startsWith("/")) {
+    const resolved = posix.resolve("/", dirname(source), target).slice(1);
+    const [targetGroup, targetName, src, targetLayer] = resolved.split("/");
+    if (targetGroup !== group || targetName !== name || src !== "src") {
+      return "Cross-package imports must use a public export.";
+    }
+    if (
+      targetLayer === undefined ||
+      !layerTargets.get(layer ?? "")?.includes(targetLayer)
+    ) {
+      return "Import crosses a layer boundary.";
+    }
+    return undefined;
+  }
+
+  const dependency = target
+    .split("/")
+    .slice(0, target.startsWith("@") ? 2 : 1)
+    .join("/");
+  const provider = providerDependencies.get(dependency);
+  if (provider !== undefined) {
+    if (!source.startsWith(`packages/motu/src/io/adapters/${provider}/`)) {
+      return "Agent SDK imports belong in their motu provider adapter.";
+    }
+    return undefined;
+  }
+  if (
+    dependency === "drizzle-orm" ||
+    dependency === "drizzle-kit" ||
+    target === "bun:sqlite"
+  ) {
+    return group === "packages" && name === "delos" && layer === "store"
+      ? undefined
+      : "SQLite and Drizzle imports belong in the delos store.";
+  }
+  if (target.startsWith("@cyclades/")) {
+    if (group === "apps") {
+      return target === client || (target === contract && kind === "type")
+        ? undefined
+        : "Apps can import the delos client and contract types.";
+    }
+    return (name === "delos" || name === "motu") && target === contract
+      ? undefined
+      : "Packages can only import the public contract.";
+  }
+  if (name === "contract")
+    return target === "zod" ? undefined : "Contract only depends on zod.";
+  if (layer === "logic") return "Logic must be pure.";
+  if (layer === "control") return "Control cannot import IO dependencies.";
+  const builtin =
+    target === "bun" || target.startsWith("node:") || target.startsWith("bun:");
+  if (
+    name === "delos" &&
+    group === "packages" &&
+    target !== "zod" &&
+    !builtin
+  ) {
+    return "Delos only uses contract, zod, Drizzle and platform dependencies.";
+  }
+  return undefined;
+}
+
+test("workspace imports follow package and layer directions", async () => {
+  const root = fileURLToPath(new URL("..", import.meta.url));
+  const glob = new Bun.Glob(
+    "{packages,apps}/*/src/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}",
+  );
+  const violations: string[] = [];
+  for await (const source of glob.scan({ cwd: root })) {
+    const code = await Bun.file(posix.join(root, source)).text();
+    for (const [target, kind] of imports(code)) {
+      const reason = violation(source, target, kind);
+      if (reason !== undefined)
+        violations.push(`${source} → ${target}: ${reason}`);
+    }
+  }
+  expect(violations).toEqual([]);
+});
+
+test("direction rules cover app imports, aliases, provider adapters and type imports", () => {
+  const sdk = "@anthropic-ai/claude-agent-sdk";
+  const examples = [
+    ["apps/cli/src/io/main.ts", "@cyclades/delos/client", true],
+    ["apps/telegram/src/io/main.ts", "@cyclades/delos/server", false],
+    ["apps/cli/src/io/main.ts", "@cyclades/motu", false],
+    ["apps/cli/src/io/main.ts", contract, false],
+    ["packages/motu/src/control/session.ts", sdk, false],
+    ["packages/motu/src/io/adapters/gemini/run.ts", sdk, false],
+    ["packages/motu/src/io/adapters/claude/run.ts", sdk, true],
+    ["packages/motu/src/io/connection.ts", client, false],
+    ["packages/contract/src/logic/work.ts", sdk, false],
+    ["packages/contract/src/logic/work.ts", client, false],
+    ["packages/delos/src/io/server.ts", sdk, false],
+    ["packages/delos/src/logic/work.ts", "../store/store", false],
+    ["packages/delos/src/control/work.ts", "../io/server", false],
+    ["packages/delos/src/control/work.ts", "drizzle-orm", false],
+    ["packages/delos/src/store/store.ts", "drizzle-orm/bun-sqlite", true],
+    [
+      "apps/cli/src/io/main.ts",
+      "../../../../packages/delos/src/io/client",
+      false,
+    ],
+  ] as const;
+  for (const [source, target, allowed] of examples) {
+    expect(violation(source, target, "runtime") === undefined).toBe(allowed);
+  }
+  const typeImports = imports(
+    'import type { Work } from "@cyclades/contract"; export { type Server } from "@cyclades/delos/server";',
+  );
+  expect(typeImports.get(contract)).toBe("type");
+  expect(
+    violation("apps/cli/src/io/main.ts", contract, "type"),
+  ).toBeUndefined();
+  expect(
+    violation("apps/cli/src/io/main.ts", "@cyclades/delos/server", "type"),
+  ).toBeDefined();
+  expect(typeImports.get("@cyclades/delos/server")).toBe("type");
+});
