@@ -16,6 +16,7 @@ const configSchema = z.object({
   maxBudgetUsd: z.number().positive(),
   dataDir: absolutePath,
   isolationConfig: absolutePath,
+  persona: absolutePath.optional(),
 });
 
 function contains(parent: string, child: string): boolean {
@@ -28,7 +29,8 @@ export async function loadConfig(path: string, request: typeof fetch = fetch) {
   if (contains(await realpath(join(import.meta.dir, "../..")), filename)) throw new Error("herald 設定必須放在 Cyclades repo 外");
   const input = configSchema.safeParse(await Bun.file(filename).json());
   if (!input.success) throw new Error("herald 設定格式不正確");
-  const { telegram, repos, isolationConfig, machine, maxBudgetUsd, maxTurns, dataDir } = input.data;
+  const { telegram, repos, isolationConfig, machine, maxBudgetUsd, maxTurns, dataDir, persona } = input.data;
+  const personaText = persona ? await loadPersona(persona) : undefined;
   const paths = new Map<string, string>();
   const remotes = new Map<string, string>();
   const isolation = await loadIsolationConfig(isolationConfig);
@@ -54,5 +56,14 @@ export async function loadConfig(path: string, request: typeof fetch = fetch) {
     motuRemotes: remotes,
     dataDir: cwd,
     env,
+    persona: personaText,
   };
+}
+
+async function loadPersona(path: string): Promise<string> {
+  const file = Bun.file(await realpath(path));
+  if (file.size > 16_384) throw new Error("角色設定檔超過 16 KB");
+  const text = (await file.text()).trim();
+  if (!text || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)) throw new Error("角色設定檔是空的或含控制字元");
+  return text;
 }

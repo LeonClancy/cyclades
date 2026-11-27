@@ -21,8 +21,8 @@ async function main() {
   const config = await loadConfig(values.config);
   const motu = new LocalMotu(config.motuRemotes, undefined, config.env);
   const delos = new Delos(join(config.dataDir, "delos.sqlite"), motu, config.work);
-  const navarch = new Navarch(delos, config.dataDir, config.env);
-  const narrator = createNarrator(config.dataDir, config.env);
+  const navarch = new Navarch(delos, config.dataDir, config.env, undefined, undefined, config.persona);
+  const narrator = createNarrator(config.dataDir, config.env, config.persona);
   const herald = new Herald(config.telegram, config.userId, delos, navarch, narrator);
   const controller = new AbortController();
   const stop = () => {

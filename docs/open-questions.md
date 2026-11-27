@@ -15,6 +15,10 @@
 
 ## 之後
 
+- **多入口（2026-11-27 定下方向，分步實作）**：charter 第 1 條改為「一個控制面，多個入口」。實作順序：先把 Telegram 版用順，再加 CLI 入口（第一版只給本人在終端機互動使用），之後才做 Orca 入口。做到時要決定：
+  - **身分驗證移到 delos**：目前 herald 自己比對 Telegram user ID；多入口時改成每個入口向 delos 出示憑證，由 delos 統一判斷是否本人。herald 的管道、對話、事件呈現三件事也要在第二個入口動工時拆開，repo 清單改由 delos 或 motu 管理，Navarch 變成 delos 的選配客戶端。
+  - **AI 從入口進來算不算本人**：Orca 或 Claude Code 裡的 agent 拿著本人的憑證操作時，查詢、派工、傳話可以允許，但核准與回答需求決策是否要另外證明「本人在場」（Telegram 按鈕可以算一種，CLI 與 Orca 要另外設計）。做 Orca 入口前決定。
+
 - **Gemini adapter 實作前補測**：用 `--app-data-dir` 讓 motu 管理獨立的 agy 設定時登入是否沿用；`read_url` 白名單如何變成 sandbox 網路白名單；steer 與 `session/cancel` 的實際行為；`.agents/rules/`、skills 是否也在未信任時載入（見 `docs/reports/agy-acp-spike.md`）。
 
 - **第三方工具的 adapter**：Orca 等第三方工具排在三家原生 agent 之後。接入前先驗證 orca CLI 能不能被程式驅動、能不能把提問與完成事件往外送、能否攔截被自動放行的工具呼叫、能否延後核准、能否設定子程序環境與 sandbox。

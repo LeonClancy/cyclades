@@ -13,5 +13,6 @@
   "maxTurns": 15,
   "maxBudgetUsd": 1,
   "dataDir": "/absolute/path/to/cyclades-data",
-  "isolationConfig": "/absolute/path/to/motu.config.json"
+  "isolationConfig": "/absolute/path/to/motu.config.json",
+  "persona": "/absolute/path/to/navarch.md"
 }
