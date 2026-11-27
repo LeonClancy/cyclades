@@ -4,12 +4,31 @@
 
 ## 專案現況
 
-- 已有 Claude adapter 最小版本（`src/`），用 `bun run typecheck`、`bun test` 驗證；開發計畫與驗證報告在 `docs/plans/`、`docs/reports/`。
+- 2026-11-27 程式從零重寫。舊程式保留在 tag `archive/v0`，只當參考，不直接搬回來；新程式用 `bun run typecheck`、`bun test` 驗證。開發計畫與驗證報告在 `docs/plans/`、`docs/reports/`。
 - 文件分三層，用途不同：
   - `docs/charter.md`：核心思想。任何設計都不能違反；要改核心思想，先取得使用者同意。
   - `docs/scenarios.md`：使用情境，是驗收參考，不是規格。不要把情境裡的具體形式（例如副艦長、Telegram、Orca）當成必須實作的需求。
   - `docs/research/`、`docs/decisions/`：怎麼做。
 - 還沒決定的事在 `docs/open-questions.md`，不要自行拍板。實作偏離研究報告的建議時，先說明理由並取得使用者同意。
+
+## 套件結構
+
+- `packages/contract`、`packages/delos`、`packages/motu` 是套件，`apps/cli`、`apps/telegram` 是入口。依賴方向與理由見 `docs/decisions/packages.md`，違反時先停下來問使用者。
+- 入口只能用 `@cyclades/delos` 的 client；不能 import delos 服務內部或 motu。
+- 各家 SDK 只能出現在 `packages/motu` 的 adapter 內。
+- 身分驗證由 delos 服務判斷，不寫在入口。
+
+## 開發規則
+
+規則依角色分成兩份 skill，放在 `.agents/skills/`（`.claude/skills` 是指向它的 symlink）：
+
+| 角色 | skill | 什麼時候載入 |
+|---|---|---|
+| 規劃：寫開發計畫、切模組與套件、設計公開 API 與連線協定 | `cyclades-architecture` | 寫或 review 計畫之前 |
+| 實作：照計畫寫程式與測試 | `cyclades-implementation` | 寫、改或 review 程式碼之前 |
+
+- 實作的 agent 不自己改架構。計畫沒寫到、或照計畫做會違反規則時，停下來回報。
+- 這兩份 skill 是高權限的指令。修改要經使用者 review；不從外部下載或整包引入第三方 skill。
 
 ## 名稱
 

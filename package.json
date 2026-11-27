@@ -3,9 +3,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "cyclades": "bun --no-env-file src/cyclades.ts",
-    "demo": "bun src/demo/index.ts",
-    "demo:setup": "bash scripts/demo-setup.sh",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

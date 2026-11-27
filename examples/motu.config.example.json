@@ -1,7 +1,0 @@
-{
-  "extraEnv": [],
-  "extraDenyRead": [],
-  "allowedDomains": ["registry.npmjs.org", "pypi.org", "files.pythonhosted.org", "repo.packagist.org", "crates.io", "static.crates.io", "github.com"],
-  "trustedRepos": [],
-  "approvalTimeoutMs": 1800000
-}

@@ -1,0 +1,148 @@
+# 開發計畫：里程碑 1，核心套件加 CLI 入口
+
+狀態：草稿，待使用者確認（2026-11-27）
+
+## 目標
+
+從零重寫後的第一個可用版本：delos 服務、motu（只接 Claude）、CLI 入口，三個行程透過連線溝通。驗收情境：
+
+1. 啟動 delos 服務與 motu。
+2. 用 `cyc` 派一件工作給本機某個 repo 的 Claude。
+3. Claude 提出需求決策與動作核准，都在終端機回答。
+4. 完成後 motu 把工作 branch push 到本機 bare repo；用 `cyc` 查得到這件工作的完整事件紀錄。
+
+## 實作前必讀
+
+- `AGENTS.md`：名稱、設計底線、套件結構、開發規則。
+- `.agents/skills/cyclades-implementation/SKILL.md`：實作規則，寫程式前載入。
+- `docs/decisions/packages.md`：套件切法、delos 是服務、依賴方向。
+- `docs/decisions/tech-stack.md`：TypeScript 加 Bun 1.4.5，只支援 Bun。
+- `docs/decisions/execution-contract.md`：指令、事件、狀態、能力宣告、需求決策與核准的規則。
+- `docs/decisions/isolation-baseline.md`：環境變數、讀取限制、網路、repo 信任、push。
+- `docs/decisions/execution-adapters.md`：Claude 走行程內的 Claude Agent SDK。
+- tag `archive/v0` 的舊程式**只當參考**：Claude SDK 的實測細節（`defer` 後 resume 的行為、`env` 語意、sandbox 設定）可以查舊程式與 `archive/v0:docs/reports/claude-adapter-mvp.md`，但結構照本計畫重寫，不整段搬回。
+
+## 範圍
+
+### 1. monorepo 骨架
+
+```
+package.json            workspaces: ["packages/*", "apps/*"]
+packages/contract/      @cyclades/contract
+packages/delos/         @cyclades/delos
+packages/motu/          @cyclades/motu
+apps/cli/               @cyclades/cli（指令名稱 cyc）
+```
+
+- 根目錄 scripts：`typecheck`、`delos`、`motu`、`cyc`。
+- 每個套件用 `exports` 明確列出公開入口。`@cyclades/delos` 至少分成兩個入口：`@cyclades/delos/client`（給入口用）與 `@cyclades/delos/server`（啟動服務用）。
+- 依賴維持現有的 `@anthropic-ai/claude-agent-sdk`（只在 `packages/motu`）與 `zod`，鎖精確版本。不加其他執行期依賴；真的需要時先在報告說明理由。
+
+### 2. 依賴方向要有測試檢查
+
+新增一個測試，掃描各套件與 app 的 import，違反 `packages.md` 第 3 節的依賴表就失敗。至少要抓到：
+
+- `apps/*` import `@cyclades/motu` 或 `@cyclades/delos/server`。
+- `packages/delos`、`packages/contract` import 任何 agent SDK。
+- `packages/contract` import 其他 `@cyclades/*`。
+
+### 3. contract
+
+照 `execution-contract.md` 定義指令、事件、狀態、能力宣告與合法狀態轉換。另外定義這個里程碑需要的兩組連線訊息：
+
+- **delos ↔ motu**：motu 註冊（機器名稱、能力宣告、可用的 repo 名稱清單）、delos 下指令、motu 回報事件。
+- **delos ↔ client**：查詢、派工、傳話、回答需求決策、核准、停止、訂閱事件。
+
+每則訊息都有 zod schema。連線另一端送來的訊息一律先驗證，驗證失敗就丟棄並記錄，不讓連線行程崩潰。只放型別、schema 與純函式，不 import 任何 SDK。
+
+### 4. 連線與憑證
+
+- **連線方式**：WebSocket，用 Bun 內建的 server 與 client。delos 預設只綁 `127.0.0.1`，位址與埠由設定檔決定，不寫死。
+- **驗證**：連線後第一則訊息出示 token，不放在 URL 或 header 以外會被記錄的地方。驗證失敗、或幾秒內沒有出示就斷線。
+- **token**：
+  - 由 delos 的管理指令發給：`bun run delos -- token issue --role cli|motu --name <名稱> --out <路徑>`。token 寫到指定的檔案，權限 `0600`，不印在終端機。
+  - delos 的資料庫只存 token 的雜湊，不存原文。
+  - 角色 `cli`：本人的入口，能做 client 的所有操作。角色 `motu`：只能註冊機器、接收這台機器的指令、回報這台機器上的工作事件。
+- **身分驗證在 delos**：判斷連線是誰、能做什麼，全部在 delos 服務裡。入口與 motu 只負責出示 token。
+
+### 5. delos 服務
+
+- **資料**：`bun:sqlite`，資料目錄由設定檔指定。表格至少有：token 雜湊、機器、工作、事件紀錄（每件工作依序號遞增）、待回答的需求決策與核准。
+- **機器與 repo**：motu 註冊時回報 repo 名稱清單。派工時只接受已註冊機器上存在的 repo 名稱，repo 的實際路徑只存在 motu 的設定檔裡，delos 不知道也不接受路徑。
+- **派工**：產生 `workId`，送 `start` 給 motu。只有一台機器時可以省略機器名稱。
+- **需求決策與核准只能回答一次**：同一題第二次回答一律拒絕，並告訴回答的一方已經有人回答過。
+- **事件推送**：client 訂閱時可以帶「從哪個序號之後」，delos 先補送漏掉的事件，再即時推送新事件。
+- **motu 斷線與重連**：
+  - 斷線期間，delos 記錄機器為離線，派到這台機器的新工作直接拒絕。
+  - motu 重連並重新註冊時，回報它手上還在跑的工作。delos 紀錄中是執行中、但 motu 沒回報的工作，標記為 `failed`（原因：被中斷），不自動重跑（設計底線第 5 條）。
+  - motu 端在斷線期間把還沒送出的事件留在記憶體，重連後依序號補送；delos 依（`workId`, 序號）去重。motu 行程本身重啟時這些事件會遺失，這是已知限制，寫進報告。
+
+### 6. motu
+
+- **設定檔**（路徑由參數指定，附範例 `packages/motu/examples/motu.config.example.json`）：delos 位址、token 檔路徑、機器名稱、repo 清單（名稱對應本機路徑、是否信任）、額外環境變數、額外拒絕讀取路徑、shell 網路白名單、push 目的地、核准逾時（預設 30 分鐘）。
+- **主動外連 delos**，斷線後自動重連（指數退避，有上限）。
+- **隔離基準**：照 `isolation-baseline.md` 第 2、3、5 節產生環境變數白名單、拒絕讀取清單與 repo 信任判斷，寫成純函式並有單元測試。
+- **Claude adapter**（`packages/motu/src/adapters/claude/`）：照 `execution-contract.md` 與 `isolation-baseline.md`，行為與舊版相同：
+  - 全量稽核（`PreToolUse` 送 `toolCall`）。
+  - 需求決策用 `outputFormat` 的結束回合做法；停用 `AskUserQuestion`。
+  - 動作核准優先用 `defer`，人回答後 resume。
+  - 插話用 `streamInput`，回合結束後用 resume。
+  - 停止用 `interrupt()`；用量從 `modelUsage` 送 `usage`。
+  - Claude 的 session ID 只存在 adapter 裡，對外只用 `workId`。
+  - adapter 以外的 motu 程式不能 import Claude SDK。
+- **代為 push**：工作 branch 名稱固定為 `cyclades/<workId>`，嚴格驗證；用參數陣列執行 git，不經過 shell；用乾淨的 Git 設定，推到設定檔指定的目的地，不信任 repo 內的 remote 設定（照 `isolation-baseline.md` 第 6 節）。
+
+### 7. CLI 入口（`apps/cli`）
+
+設定檔指定 delos 位址與 token 檔路徑。只依賴 `@cyclades/delos/client` 與 `@cyclades/contract` 的型別。
+
+| 指令 | 行為 |
+|---|---|
+| `cyc machines` | 列出機器、是否在線、可用的 repo |
+| `cyc works` | 列出工作與狀態，等你回答的工作要標出來 |
+| `cyc start --repo <名稱> [--machine <名稱>] [--max-turns N] [--max-budget-usd X] "<prompt>"` | 派工，印出 `workId` |
+| `cyc show <workId>` | 印出這件工作的事件紀錄 |
+| `cyc watch [<workId>]` | 持續顯示事件；遇到需求決策與核准時，在終端機互動回答 |
+| `cyc send <workId> "<文字>"` | 傳話 |
+| `cyc stop <workId>` | 停止 |
+
+- 回答需求決策與核准只在 `cyc watch` 的互動模式裡做，而且只在 stdin 是 TTY 時才提供。AI agent 透過 CLI 操作時能不能核准，是 `open-questions.md` 的待決事項，這個里程碑不處理。
+- 事件裡來自 agent 的文字（摘要、提問、核准理由）是不可信內容，顯示前去掉控制字元，並標明來源。
+
+### 8. 測試
+
+- 用假的 Claude SDK，不呼叫真的 Claude。
+- 整合測試：在同一個測試裡啟動 delos 服務（暫存資料目錄、隨機埠）、motu 與 client，走真的 WebSocket，涵蓋：
+  - 派工、需求決策、核准、完成、push 到本機 bare repo 的完整流程。
+  - 錯誤的 token、角色越權（`motu` token 嘗試派工）、未驗證就送指令。
+  - 同一題回答兩次。
+  - motu 斷線重連後補送事件，以及重連時沒回報的工作被標記為中斷。
+  - 不合法的訊息不會讓 delos 或 motu 崩潰。
+- 隔離基準與 branch 名稱驗證的單元測試。
+- 第 2 節的依賴方向測試。
+- `bun run typecheck` 與 `bun test` 都要通過。
+
+### 9. 手動驗收（交給使用者）
+
+報告裡寫出一份從零開始的步驟：發 token、建 demo repo 與本機 bare repo、啟動 delos 與 motu、用 `cyc` 派工並回答。真的 Claude 呼叫由使用者自己執行，或由實作者在預算上限 1 美元內跑一次並在報告記錄費用。
+
+## 不做
+
+- Telegram 入口（里程碑 2）、對話 agent、Orca 入口。
+- 多台實體機器的部署、TLS、跨網路連線。這個里程碑只在本機 `127.0.0.1` 跑。
+- Codex、Gemini adapter。
+- durable 層：delos 重啟後，進行中的工作照「被中斷」處理。
+- 發布到 npm。
+
+## 限制
+
+- 不要讀取、印出或修改使用者的 `~/.config/cyclades/` 與任何 token；測試一律用暫存目錄。
+- 不要連任何遠端服務；push 只推本機 bare repo。
+- 不要 commit 或 push。
+- 偏離本計畫或任何 decision 時，先停下來回報，不要自行決定。
+
+## 交付
+
+- 程式與測試。
+- 驗證報告 `docs/reports/m1-core-cli.md`：完成項目、設計決策、實際執行的測試、沒有測試的項目、已知風險、手動驗收步驟。
+- README 更新成新的啟動方式。
