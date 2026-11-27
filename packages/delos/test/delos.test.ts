@@ -3,17 +3,29 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   ApprovalIdSchema,
+  AuthResultSchema,
   type ClientInput,
+  ClientMethods,
+  DomainErrorSchema,
   type EventRecord,
+  ExecCommandSchema,
   type MotuCommand,
+  MotuCommandSchema,
+  MotuRegisterResultSchema,
+  type MotuReportParamsSchema,
   type Register,
-  RequestIdSchema,
-  type ServerMessage,
-  ServerMessageSchema,
+  ResponseValueSchema,
+  type Result,
+  type RpcId,
+  RpcNotificationSchema,
+  RpcResponseSchema,
   TokenSchema,
 } from "@cyclades/contract";
 import { connectDelos } from "@cyclades/delos/client";
 import { startDelos } from "@cyclades/delos/server";
+
+const ServerFrameSchema = RpcResponseSchema.or(RpcNotificationSchema);
+type ServerFrame = ReturnType<typeof ServerFrameSchema.parse>;
 
 const root = resolve(import.meta.dir, "../../..");
 const registration: Register = {
@@ -106,7 +118,7 @@ async function fakePeer(url: string) {
   const socket = new WebSocket(url);
   const ready = Promise.withResolvers<void>();
   const disconnected = Promise.withResolvers<number>();
-  const inbox = new ReadableStream<ServerMessage>({
+  const inbox = new ReadableStream<ServerFrame>({
     start(controller) {
       socket.addEventListener("open", () => ready.resolve(), { once: true });
       socket.addEventListener(
@@ -124,7 +136,7 @@ async function fakePeer(url: string) {
       );
       socket.addEventListener("message", (event) => {
         const message: unknown = JSON.parse(event.data);
-        controller.enqueue(ServerMessageSchema.parse(message));
+        controller.enqueue(ServerFrameSchema.parse(message));
       });
     },
   }).getReader();
@@ -134,16 +146,18 @@ async function fakePeer(url: string) {
     socket.send(JSON.stringify(message));
   }
 
-  async function next(type: ServerMessage["type"]): Promise<ServerMessage> {
+  async function next(): Promise<ServerFrame> {
     const { value } = await inbox.read();
-    if (value?.type !== type)
-      throw new Error(`Expected ${type}, received ${value?.type}`);
+    if (value === undefined) throw new Error("Expected a JSON-RPC message.");
     return value;
   }
 
   return {
     send,
     next,
+    notify(method: string) {
+      send({ jsonrpc: "2.0", method });
+    },
     sendInvalid() {
       socket.send("{broken");
     },
@@ -158,46 +172,75 @@ async function fakePeer(url: string) {
 
 type FakePeer = Awaited<ReturnType<typeof fakePeer>>;
 
+async function call(
+  peer: FakePeer,
+  method: string,
+  params?: object,
+  id: RpcId = crypto.randomUUID(),
+) {
+  peer.send({ jsonrpc: "2.0", id, method, params });
+  const response = RpcResponseSchema.parse(await peer.next());
+  expect(response.id).toBe(id);
+  return response;
+}
+
 async function authenticate(
   peer: FakePeer,
   tokenFile: string,
   role: "cli" | "motu",
 ) {
-  peer.send({ type: "auth", token: await Bun.file(tokenFile).text() });
-  expect(await peer.next("authenticated")).toEqual({
-    type: "authenticated",
-    role,
+  const response = await call(peer, "auth.login", {
+    token: await Bun.file(tokenFile).text(),
+  });
+  if ("error" in response) throw new Error("Authentication failed.");
+  expect(AuthResultSchema.parse(response.result)).toEqual({ role });
+}
+
+async function fakeRequest(
+  peer: FakePeer,
+  command: ClientInput,
+): Promise<Result> {
+  const { type, ...params } = command;
+  const response = await call(peer, ClientMethods[type], params);
+  if ("error" in response) {
+    const data = DomainErrorSchema.pick({ code: true }).parse(
+      response.error.data,
+    );
+    return {
+      ok: false,
+      error: { code: data.code, message: response.error.message },
+    };
+  }
+  return { ok: true, value: ResponseValueSchema.parse(response.result) };
+}
+
+async function register(
+  peer: FakePeer,
+  { type: _type, ...params }: Register = registration,
+) {
+  const response = await call(peer, "motu.register", params);
+  if ("error" in response) throw new Error("Registration failed.");
+  MotuRegisterResultSchema.parse(response.result);
+}
+
+async function report(
+  peer: FakePeer,
+  params: ReturnType<typeof MotuReportParamsSchema.parse>,
+) {
+  expect(await call(peer, "motu.report", params)).toMatchObject({
+    result: { type: "ok" },
   });
 }
 
-async function fakeRequest(peer: FakePeer, command: ClientInput) {
-  const requestId = RequestIdSchema.parse(crypto.randomUUID());
-  peer.send({ type: "request", requestId, command });
-  const response = await peer.next("result");
-  if (response.type !== "result") throw new Error("Expected request result.");
-  expect(response.requestId).toBe(requestId);
-  return response.result;
-}
-
-async function register(peer: FakePeer, input: Register = registration) {
-  peer.send(input);
-  await peer.next("registered");
-}
-
 async function ready(peer: FakePeer) {
-  peer.send({ type: "replayDone" });
-  await peer.next("ready");
+  peer.notify("motu.replayDone");
+  expect(await peer.next()).toEqual({ jsonrpc: "2.0", method: "motu.ready" });
 }
 
-async function motuCommand<T extends MotuCommand["type"]>(
-  peer: FakePeer,
-  type: T,
-) {
-  const response = await peer.next("command");
-  if (response.type !== "command") throw new Error("Expected command message.");
-  const { command } = response;
-  if (command.type !== type) throw new Error(`Expected motu command ${type}`);
-  return command;
+async function motuCommand(peer: FakePeer, type: MotuCommand["type"]) {
+  const { method, params } = ExecCommandSchema.parse(await peer.next());
+  expect(method).toBe(`exec.${type}`);
+  return MotuCommandSchema.parse({ ...params, type });
 }
 
 async function until<T>(
@@ -241,9 +284,8 @@ test("dispatch, replay, live push, answering once and deduplication use real Web
     workId,
     agent: "claude",
   });
-  motu.send({ type: "report", motuSeq: 1, event: { type: "started", workId } });
-  motu.send({
-    type: "report",
+  await report(motu, { motuSeq: 1, event: { type: "started", workId } });
+  await report(motu, {
     motuSeq: 2,
     event: { type: "needsDecision", workId, question: "Continue?" },
   });
@@ -296,7 +338,6 @@ test("dispatch, replay, live push, answering once and deduplication use real Web
 
   const approvalId = ApprovalIdSchema.parse(crypto.randomUUID());
   const approval = {
-    type: "report",
     motuSeq: 3,
     event: {
       type: "needsApproval",
@@ -306,9 +347,9 @@ test("dispatch, replay, live push, answering once and deduplication use real Web
       reason: "Ready",
       pausable: true,
     },
-  };
-  motu.send(approval);
-  motu.send(approval);
+  } as const;
+  await report(motu, approval);
+  await report(motu, approval);
   await until(() => records[1]);
 
   const allow = {
@@ -323,8 +364,7 @@ test("dispatch, replay, live push, answering once and deduplication use real Web
     error: { code: "alreadyAnswered" },
   });
   expect(await motuCommand(motu, "answerApproval")).toEqual(allow);
-  motu.send({
-    type: "report",
+  await report(motu, {
     motuSeq: 4,
     event: { type: "completed", workId, summary: "Done", output: {} },
   });
@@ -348,7 +388,7 @@ test("dispatch, replay, live push, answering once and deduplication use real Web
   });
 });
 
-test("wrong token, role escalation, unauthenticated requests and malformed frames are rejected", async () => {
+test("wrong token, role escalation and unauthenticated requests are rejected", async () => {
   using temp = sandbox();
   const files = await credentials(temp.path);
   await using server = startDelos({
@@ -357,23 +397,17 @@ test("wrong token, role escalation, unauthenticated requests and malformed frame
     authTimeoutMs: 250,
   });
   await using wrong = await fakePeer(server.url);
-  wrong.send({ type: "auth", token: "0".repeat(64) });
-  expect(await wrong.next("error")).toEqual({
-    type: "error",
-    code: "authentication",
+  expect(
+    await call(wrong, "auth.login", { token: "0".repeat(64) }),
+  ).toMatchObject({
+    error: { code: -32000, data: { code: "forbidden" } },
   });
   expect(await wrong.closed).toBe(1008);
 
-  const request = {
-    type: "request",
-    requestId: crypto.randomUUID(),
-    command: dispatch,
-  };
+  const params = { repo: dispatch.repo, prompt: dispatch.prompt };
   await using unauthenticated = await fakePeer(server.url);
-  unauthenticated.send(request);
-  expect(await unauthenticated.next("error")).toEqual({
-    type: "error",
-    code: "authentication",
+  expect(await call(unauthenticated, "work.start", params)).toMatchObject({
+    error: { code: -32000, data: { code: "forbidden" } },
   });
   expect(await unauthenticated.closed).toBe(1008);
   await using silent = await fakePeer(server.url);
@@ -381,23 +415,58 @@ test("wrong token, role escalation, unauthenticated requests and malformed frame
 
   await using motu = await fakePeer(server.url);
   await authenticate(motu, files.motu, "motu");
-  motu.send(request);
-  expect(await motu.next("error")).toEqual({
-    type: "error",
-    code: "forbidden",
+  expect(await call(motu, "work.start", params)).toMatchObject({
+    error: { code: -32000, data: { code: "forbidden" } },
   });
-  motu.send({ ...registration, name: "different-machine" });
-  expect(await motu.next("error")).toEqual({ type: "error", code: "conflict" });
+  const { type: _type, ...registrationParams } = registration;
+  expect(
+    await call(motu, "motu.register", {
+      ...registrationParams,
+      name: "different-machine",
+    }),
+  ).toMatchObject({
+    error: { code: -32000, data: { code: "conflict" } },
+  });
+});
 
+test("JSON-RPC errors correlate with requests and notifications get no response", async () => {
+  using temp = sandbox();
+  const files = await credentials(temp.path);
+  await using server = startDelos({ dataDir: files.dataDir, port: 0 });
   await using cli = await fakePeer(server.url);
   await authenticate(cli, files.cli, "cli");
   cli.sendInvalid();
-  expect(await cli.next("error")).toEqual({ type: "error", code: "invalid" });
-  cli.send({ ...request, command: { ...dispatch, repo: "/private/project" } });
-  expect(await cli.next("error")).toEqual({ type: "error", code: "invalid" });
-  expect(await fakeRequest(cli, { type: "works" })).toEqual({
-    ok: true,
-    value: { type: "works", works: [] },
+  expect(await cli.next()).toEqual({
+    jsonrpc: "2.0",
+    id: null,
+    error: { code: -32700, message: "Parse error" },
+  });
+  cli.send({ jsonrpc: "1.0", id: 12, method: "works.list" });
+  expect(await cli.next()).toMatchObject({
+    jsonrpc: "2.0",
+    id: null,
+    error: { code: -32600 },
+  });
+  expect(await call(cli, "missing.method", {}, 13)).toMatchObject({
+    error: { code: -32601 },
+  });
+  expect(
+    await call(
+      cli,
+      "work.start",
+      { prompt: dispatch.prompt, repo: "/private/project" },
+      14,
+    ),
+  ).toMatchObject({
+    error: { code: -32602 },
+  });
+  cli.notify("missing.method");
+  cli.notify("works.list");
+  expect(await call(cli, "works.list", undefined, 0)).toMatchObject({
+    result: { type: "works", works: [] },
+  });
+  expect(await call(cli, "works.list", {}, null)).toMatchObject({
+    result: { type: "works", works: [] },
   });
 });
 
@@ -419,8 +488,7 @@ test("motu reconnect finishes replay before interrupting missing work", async ()
     active = await dispatchWork(cli, motu);
     interrupted = await dispatchWork(cli, motu);
     buffered = await dispatchWork(cli, motu);
-    motu.send({
-      type: "report",
+    await report(motu, {
       motuSeq: 1,
       event: { type: "started", workId: buffered },
     });
@@ -444,8 +512,10 @@ test("motu reconnect finishes replay before interrupting missing work", async ()
     activeWorkIds: [active],
     pendingReplay: [{ workId: buffered, motuSeq: 2 }],
   });
-  motu.send({ type: "replayDone" });
-  expect(await motu.next("error")).toEqual({ type: "error", code: "conflict" });
+  motu.notify("motu.replayDone");
+  expect(await call(motu, "motu.report", { motuSeq: 0 })).toMatchObject({
+    error: { code: -32602 },
+  });
   expect(
     await fakeRequest(cli, { type: "status", workId: interrupted }),
   ).toMatchObject({
@@ -453,13 +523,11 @@ test("motu reconnect finishes replay before interrupting missing work", async ()
     value: { work: { state: "running" } },
   });
 
-  motu.send({
-    type: "report",
+  await report(motu, {
     motuSeq: 1,
     event: { type: "started", workId: buffered },
   });
-  motu.send({
-    type: "report",
+  await report(motu, {
     motuSeq: 2,
     event: {
       type: "completed",
@@ -518,7 +586,7 @@ test("replay timeout reconciles missing work and enables dispatch", async () => 
     ...registration,
     pendingReplay: [{ workId, motuSeq: 1 }],
   });
-  await motu.next("ready");
+  expect(await motu.next()).toEqual({ jsonrpc: "2.0", method: "motu.ready" });
   expect(await fakeRequest(cli, { type: "status", workId })).toMatchObject({
     ok: true,
     value: { work: { state: "failed" } },

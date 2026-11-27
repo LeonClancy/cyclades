@@ -1,12 +1,20 @@
 import { readFile } from "node:fs/promises";
 import {
+  AuthResultSchema,
+  ClientCommandSchema,
   type ClientInput,
-  ClientMessageSchema,
+  ClientMethods,
+  DomainErrorSchema,
+  EventPushSchema,
   type EventRecord,
   type RequestId,
   RequestIdSchema,
+  ResponseValueSchema,
   type Result,
-  ServerMessageSchema,
+  RpcCode,
+  type RpcError,
+  type RpcId,
+  RpcResponseSchema,
   TokenSchema,
 } from "@cyclades/contract";
 import { z } from "zod";
@@ -44,6 +52,31 @@ function unavailable(message: string): Failure {
   return { ok: false, error: { code: "unavailable", message } };
 }
 
+const DomainErrorDataSchema = DomainErrorSchema.pick({ code: true });
+
+function rpcFailure(error: RpcError): Failure {
+  switch (error.code) {
+    case RpcCode.domain: {
+      const data = DomainErrorDataSchema.safeParse(error.data);
+      if (data.success)
+        return {
+          ok: false,
+          error: { code: data.data.code, message: error.message },
+        };
+      break;
+    }
+    case RpcCode.parseError:
+    case RpcCode.invalidRequest:
+    case RpcCode.methodNotFound:
+    case RpcCode.invalidParams:
+      return {
+        ok: false,
+        error: { code: "invalid", message: "Invalid delos command." },
+      };
+  }
+  return unavailable("Delos returned an unexpected error.");
+}
+
 export async function connectDelos(
   options: DelosConnectionOptions,
 ): Promise<Success<DelosClient> | Failure> {
@@ -73,10 +106,11 @@ export async function connectDelos(
   }
 
   const subscriptions = new Map<RequestId, EventListener>();
-  const pending = new Map<RequestId, (result: Result) => void>();
+  const pending = new Map<RpcId, (result: Result) => void>();
   const connected = Promise.withResolvers<Success<DelosClient> | Failure>();
   const closed = Promise.withResolvers<void>();
   const authHandlers = new AbortController();
+  const authId = RequestIdSchema.parse(crypto.randomUUID());
   socket.addEventListener("open", transmitToken, {
     signal: authHandlers.signal,
   });
@@ -104,58 +138,70 @@ export async function connectDelos(
     socket.close();
   });
   socket.addEventListener("message", (event) => {
-    const message = ServerMessageSchema.safeParse(decodeFrame(event.data));
-    if (!message.success) {
+    const decoded = decodeFrame(event.data);
+    const response = decoded.ok
+      ? RpcResponseSchema.safeParse(decoded.value)
+      : undefined;
+    if (response?.success) {
+      const message = response.data;
+      if (message.id === authId && !authHandlers.signal.aborted) {
+        authHandlers.abort();
+        if ("error" in message) {
+          connected.resolve(rpcFailure(message.error));
+          socket.close();
+          return;
+        }
+        const identity = AuthResultSchema.safeParse(message.result);
+        if (identity.success && identity.data.role === "cli") {
+          connected.resolve({ ok: true, value: client });
+          return;
+        }
+        connected.resolve({
+          ok: false,
+          error: { code: "forbidden", message: "A cli token is required." },
+        });
+        socket.close();
+        return;
+      }
+      const finish = pending.get(message.id);
+      if (finish === undefined) return;
+      if ("error" in message) {
+        finish(rpcFailure(message.error));
+        return;
+      }
+      const result = ResponseValueSchema.safeParse(message.result);
+      finish(
+        result.success
+          ? { ok: true, value: result.data }
+          : unavailable("Invalid delos response."),
+      );
+      return;
+    }
+    const push = decoded.ok
+      ? EventPushSchema.safeParse(decoded.value)
+      : undefined;
+    if (!push?.success) {
       console.warn("delos client: invalid message ignored");
       return;
     }
-    switch (message.data.type) {
-      case "authenticated":
-        if (message.data.role === "cli") {
-          authHandlers.abort();
-          connected.resolve({ ok: true, value: client });
-        } else {
-          connected.resolve({
-            ok: false,
-            error: { code: "forbidden", message: "A cli token is required." },
-          });
-          socket.close();
-        }
-        break;
-      case "result":
-        pending.get(message.data.requestId)?.(message.data.result);
-        break;
-      case "event":
-        try {
-          subscriptions.get(message.data.subscriptionId)?.(message.data.record);
-        } catch {
-          console.error("delos client: event listener failed");
-        }
-        break;
-      case "error":
-        if (message.data.code === "authentication") {
-          connected.resolve({
-            ok: false,
-            error: { code: "forbidden", message: "Delos rejected the token." },
-          });
-          socket.close();
-        }
-        break;
-      case "command":
-      case "registered":
-      case "ready":
-        console.warn("delos client: unexpected motu message ignored");
-        break;
-      default: {
-        const unreachable: never = message.data;
-        return unreachable;
-      }
+    const { subscriptionId, record } = push.data.params;
+    try {
+      subscriptions.get(subscriptionId)?.(record);
+    } catch {
+      console.error("delos client: event listener failed");
     }
   });
 
   function transmitToken() {
     try {
-      socket.send(JSON.stringify({ type: "auth", token }));
+      socket.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: authId,
+          method: "auth.login",
+          params: { token },
+        }),
+      );
     } catch {
       connected.resolve(unavailable("Could not authenticate to delos."));
       socket.close();
@@ -169,11 +215,7 @@ export async function connectDelos(
     command: ClientInput,
     signal?: AbortSignal,
   ): Promise<Result> {
-    const input = ClientMessageSchema.safeParse({
-      type: "request",
-      requestId,
-      command,
-    });
+    const input = ClientCommandSchema.safeParse(command);
     if (!input.success) {
       return Promise.resolve({
         ok: false,
@@ -201,7 +243,18 @@ export async function connectDelos(
         },
       );
       try {
-        socket.send(JSON.stringify(input.data));
+        const { type, ...params } = input.data;
+        socket.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: requestId,
+            method: ClientMethods[type],
+            params:
+              type === "subscribe"
+                ? { ...params, subscriptionId: requestId }
+                : params,
+          }),
+        );
       } catch {
         finish(unavailable("Could not send delos request."));
       }

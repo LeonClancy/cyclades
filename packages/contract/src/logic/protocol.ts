@@ -49,6 +49,17 @@ export type Machine = z.infer<typeof MachineSchema>;
 export type Work = z.infer<typeof WorkSchema>;
 export type EventRecord = z.infer<typeof EventRecordSchema>;
 
+const SubscribeSchema = z.strictObject({
+  type: z.literal("subscribe"),
+  workId: WorkIdSchema.optional(),
+  afterSeq: CursorSchema.default(0),
+});
+export const SubscribeParamsSchema = SubscribeSchema.omit({
+  type: true,
+}).extend({
+  subscriptionId: RequestIdSchema,
+});
+
 export const ClientCommandSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("machines") }),
   z.strictObject({ type: z.literal("works") }),
@@ -75,11 +86,7 @@ export const ClientCommandSchema = z.discriminatedUnion("type", [
     workId: WorkIdSchema,
     afterSeq: CursorSchema.default(0),
   }),
-  z.strictObject({
-    type: z.literal("subscribe"),
-    workId: WorkIdSchema.optional(),
-    afterSeq: CursorSchema.default(0),
-  }),
+  SubscribeSchema,
   z.strictObject({
     type: z.literal("unsubscribe"),
     subscriptionId: RequestIdSchema,
@@ -87,6 +94,20 @@ export const ClientCommandSchema = z.discriminatedUnion("type", [
 ]);
 export type ClientCommand = z.infer<typeof ClientCommandSchema>;
 export type ClientInput = z.input<typeof ClientCommandSchema>;
+
+export const ClientMethods = {
+  machines: "machines.list",
+  works: "works.list",
+  status: "work.status",
+  start: "work.start",
+  send: "work.send",
+  answerDecision: "work.answerDecision",
+  answerApproval: "work.answerApproval",
+  stop: "work.stop",
+  events: "events.list",
+  subscribe: "events.subscribe",
+  unsubscribe: "events.unsubscribe",
+} as const satisfies Record<ClientCommand["type"], string>;
 
 export const MotuCommandSchema = z.discriminatedUnion("type", [
   StartWorkSchema.extend({ repo: RepoNameSchema }),
@@ -108,26 +129,16 @@ export const RegisterSchema = z.strictObject({
 });
 export type Register = z.infer<typeof RegisterSchema>;
 
-export const MotuMessageSchema = z.discriminatedUnion("type", [
-  RegisterSchema,
-  z.strictObject({ type: z.literal("replayDone") }),
-  z.strictObject({
-    type: z.literal("report"),
-    motuSeq: SequenceSchema,
-    event: ExecutionEventSchema,
-  }),
-]);
-export const ClientMessageSchema = z.strictObject({
-  type: z.literal("request"),
-  requestId: RequestIdSchema,
-  command: ClientCommandSchema,
+export const MotuRegisterParamsSchema = RegisterSchema.omit({ type: true });
+export const MotuReportParamsSchema = z.strictObject({
+  motuSeq: SequenceSchema,
+  event: ExecutionEventSchema,
 });
-export const AuthSchema = z.strictObject({
-  type: z.literal("auth"),
+export const AuthParamsSchema = z.strictObject({
   token: TokenSchema,
 });
 
-const ResponseValueSchema = z.discriminatedUnion("type", [
+export const ResponseValueSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("ok") }),
   z.strictObject({
     type: z.literal("machines"),
@@ -140,45 +151,24 @@ const ResponseValueSchema = z.discriminatedUnion("type", [
     events: z.array(EventRecordSchema),
   }),
 ]);
-export const ResultSchema = z.discriminatedUnion("ok", [
+export const DomainErrorSchema = z.strictObject({
+  code: z.enum([
+    "forbidden",
+    "invalid",
+    "notFound",
+    "offline",
+    "conflict",
+    "alreadyAnswered",
+    "useAnswerDecision",
+    "unavailable",
+  ]),
+  message: z.string(),
+});
+const ResultSchema = z.discriminatedUnion("ok", [
   z.strictObject({ ok: z.literal(true), value: ResponseValueSchema }),
   z.strictObject({
     ok: z.literal(false),
-    error: z.strictObject({
-      code: z.enum([
-        "forbidden",
-        "invalid",
-        "notFound",
-        "offline",
-        "conflict",
-        "alreadyAnswered",
-        "useAnswerDecision",
-        "unavailable",
-      ]),
-      message: z.string(),
-    }),
+    error: DomainErrorSchema,
   }),
 ]);
 export type Result = z.infer<typeof ResultSchema>;
-
-export const ServerMessageSchema = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("authenticated"), role: RoleSchema }),
-  z.strictObject({
-    type: z.literal("result"),
-    requestId: RequestIdSchema,
-    result: ResultSchema,
-  }),
-  z.strictObject({
-    type: z.literal("event"),
-    subscriptionId: RequestIdSchema,
-    record: EventRecordSchema,
-  }),
-  z.strictObject({ type: z.literal("command"), command: MotuCommandSchema }),
-  z.strictObject({ type: z.literal("registered"), machineId: MachineIdSchema }),
-  z.strictObject({ type: z.literal("ready") }),
-  z.strictObject({
-    type: z.literal("error"),
-    code: z.enum(["authentication", "invalid", "forbidden", "conflict"]),
-  }),
-]);
-export type ServerMessage = z.infer<typeof ServerMessageSchema>;

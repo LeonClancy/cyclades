@@ -10,7 +10,6 @@ import {
   type Register,
   type RequestId,
   type Result,
-  type ServerMessage,
   transition,
   type Work,
   type WorkId,
@@ -27,7 +26,15 @@ import {
 import type { openStore } from "../store/store";
 
 type Store = ReturnType<typeof openStore>;
-type Peer = { send(message: ServerMessage): boolean };
+type Peer = {
+  sendEvent(subscriptionId: RequestId, record: EventRecord): boolean;
+  sendCommand(command: MotuCommand): boolean;
+};
+type Query =
+  | Exclude<ClientCommand, { type: "subscribe" }>
+  | (Extract<ClientCommand, { type: "subscribe" }> & {
+      subscriptionId: RequestId;
+    });
 type Registered = {
   peer: Peer;
   active: ReadonlySet<WorkId>;
@@ -52,7 +59,7 @@ export function createDelos(store: Store) {
         (subscription.workId === undefined ||
           subscription.workId === record.event.workId)
       ) {
-        subscription.peer.send({ type: "event", subscriptionId, record });
+        subscription.peer.sendEvent(subscriptionId, record);
       }
     }
   }
@@ -73,8 +80,7 @@ export function createDelos(store: Store) {
   }
 
   function sendCommand(work: Work, command: MotuCommand): Result {
-    if (motus.get(work.machineId)?.peer.send({ type: "command", command }))
-      return ok;
+    if (motus.get(work.machineId)?.peer.sendCommand(command)) return ok;
     interrupt(work);
     return failure("unavailable", "Could not deliver command to motu.");
   }
@@ -163,11 +169,7 @@ export function createDelos(store: Store) {
     return sendCommand(work, command);
   }
 
-  function query(
-    peer: Peer,
-    requestId: RequestId,
-    command: ClientCommand,
-  ): Result {
+  function query(peer: Peer, command: Query): Result {
     switch (command.type) {
       case "machines":
         return { ok: true, value: { type: "machines", machines: machines() } };
@@ -196,28 +198,28 @@ export function createDelos(store: Store) {
             events: store.events(command.workId, command.afterSeq),
           },
         };
-      case "subscribe":
+      case "subscribe": {
+        const { subscriptionId } = command;
         if (
           command.workId !== undefined &&
           store.work(command.workId) === undefined
         ) {
           return failure("notFound", "Work not found.");
         }
-        if (subscriptions.has(requestId))
+        if (subscriptions.has(subscriptionId))
           return failure("conflict", "Subscription ID is already in use.");
         for (const record of store.events(command.workId, command.afterSeq)) {
-          if (
-            !peer.send({ type: "event", subscriptionId: requestId, record })
-          ) {
+          if (!peer.sendEvent(subscriptionId, record)) {
             return failure("unavailable", "Could not deliver event replay.");
           }
         }
-        subscriptions.set(requestId, {
+        subscriptions.set(subscriptionId, {
           peer,
           workId: command.workId,
           afterSeq: command.afterSeq,
         });
         return ok;
+      }
       case "unsubscribe":
         if (subscriptions.get(command.subscriptionId)?.peer !== peer) {
           return failure("notFound", "Subscription not found.");

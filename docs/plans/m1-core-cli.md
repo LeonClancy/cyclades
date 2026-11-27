@@ -9,7 +9,7 @@
 | 1. 骨架與 delos | 第 1 到 5 節：monorepo 與工具鏈、依賴方向測試、contract、連線與憑證、delos 服務與 client、`token issue` 管理指令 | 用假的 motu 與 client（測試裡直接走 WebSocket）驗證 delos 的派工、事件、回答一次、斷線重連；`bun check`、`bunx biome check`、`bun test` 通過 |
 | 2. 執行層與 CLI | 第 6、7 節：motu、Claude adapter、代為 push、`cyc`；第 8、9 節的完整整合測試與手動驗收步驟 | 驗收情境整段跑通（假的 Claude SDK）；同上三項檢查通過 |
 
-第 2 步在第 1 步 review 通過後才開始。
+第 1 步完成後加一個第 1.5 步：訊息格式改成 JSON-RPC 2.0（見 `docs/decisions/protocol.md`），傳輸與行為不變。第 2 步在第 1.5 步 review 通過後才開始。
 
 ## 目標
 
@@ -100,6 +100,7 @@ apps/cli/               @cyclades/cli（指令名稱 cyc）
 
 - **設定檔**（路徑由參數指定，附範例 `packages/motu/examples/motu.config.example.json`）：delos 位址、token 檔路徑、機器名稱、repo 清單（名稱對應本機路徑、是否信任）、額外環境變數、額外拒絕讀取路徑、shell 網路白名單、push 目的地、核准逾時（預設 30 分鐘）。
 - **主動外連 delos**，斷線後自動重連（指數退避，有上限）。
+- **工作目錄**：每件工作在 motu 資料目錄底下開一個 git worktree（`worktrees/<workId>`），branch 為 `cyclades/<workId>`，agent 只在這個 worktree 裡工作，不動使用者原本的工作目錄（2026-11-28 使用者決定）。拒絕寫入的 `.git` 路徑要同時涵蓋 worktree 指向的主 repo `.git`。
 - **隔離基準**：照 `isolation-baseline.md` 第 2、3、5 節產生環境變數白名單、拒絕讀取清單與 repo 信任判斷，寫成純函式並有單元測試。
 - **Claude adapter**（`packages/motu/src/io/adapters/claude/`，屬於 IO 層；每家 SDK 只能在自己的 provider 目錄）：照 `execution-contract.md` 與 `isolation-baseline.md`，行為與舊版相同：
   - 全量稽核（`PreToolUse` 送 `toolCall`）。
@@ -109,7 +110,26 @@ apps/cli/               @cyclades/cli（指令名稱 cyc）
   - 停止用 `interrupt()`；用量從 `modelUsage` 送 `usage`。
   - Claude 的 session ID 只存在 adapter 裡，對外只用 `workId`。
   - adapter 以外的 motu 程式不能 import Claude SDK。
+  - 工具照 `isolation-baseline.md` 第 7 節：`tools` 白名單、hook 再檢查並設 `onFailure: "block"`、啟動時比對實際工具清單、`dangerouslyDisableSandbox` 一律拒絕、`StructuredOutput` 不當成一般 `toolCall` 事件。
+  - **實作前先實測兩件事**並寫進報告：設了 `tools` 白名單後 `outputFormat` 的結構化輸出是否仍可用；resume 同一個 session 時能不能換工具清單（用於執行中加入上網工具）。不能的話，停下來回報，不要自己改設計。
 - **代為 push**：工作 branch 名稱固定為 `cyclades/<workId>`，嚴格驗證；用參數陣列執行 git，不經過 shell；用乾淨的 Git 設定，推到設定檔指定的目的地，不信任 repo 內的 remote 設定（照 `isolation-baseline.md` 第 6 節）。
+
+### 6a. context 控管（2026-11-28 使用者同意）
+
+- **`toolCall` 的 summary**：由 motu 邏輯層的純函式依固定規則產生，只放工具名稱與目標（檔案路徑，或指令的程式名稱與子指令，例如 `git commit`、`bun test`）。不放檔案內容、工具輸出與完整指令參數；長度上限 200 字。
+- **`needsApproval`**：顯示完整指令，但先遮蔽秘密。遮蔽兩種一起用：常見格式（`Bearer`、`token=`、`password=`、`sk-`、`ghp_`、`AKIA`、PEM 私鑰、URL 帳密等），以及機器設定檔額外傳給 agent 的環境變數的實際值。遮蔽是邏輯層的純函式，有正向與負向單元測試。
+- **shell 指令的核准判斷**：照 `isolation-baseline.md` 第 7 節的策略，寫成邏輯層的純函式：先還原引號與反斜線、拆開管線與串接，再找出對外或不可逆的指令。有單元測試，涵蓋 `g"i"t push`、`/usr/bin/git push`、`bash -c` 包裝等寫法。
+- **上網工具**：`cyc start --web` 才放進白名單；agent 執行中可以在結構化輸出提出「需要上網」，motu 轉成類別為能力要求的 `needsApproval`，同意後帶著上網工具 resume（依上面的實測結果）。
+- **被 Git 追蹤的 `.env`**：建好 worktree 後掃描，把實際路徑加進拒絕讀取清單。
+- **長度與字元**：核准、提問與完成摘要上限約 4 KB，去掉控制字元與 ANSI escape 序列。
+- **agent 寫的文字**（提問、核准理由、完成摘要）：設長度上限並遮蔽秘密後才送給 delos。
+- **adapter 注入的 system prompt**：只放回合結束時的結構化輸出格式（需求決策怎麼問），以及機器脈絡（機器名稱、工作目錄、工作 branch）。不放其他機器的資訊與任何憑證位置。prompt 全文寫進報告供 review。
+- **停用 subagent**：第一版不提供 Claude 的 `Agent` 工具，等驗證 hook 對 subagent 也生效後再開。
+- **context window**：維持各家自己的 compaction；每件工作一定要設 `maxTurns` 與 `maxBudgetUsd`。
+- **為 kybernetes 預留接口**（2026-11-28 使用者同意，kybernetes 本身不在本里程碑）：
+  - 派工時帶一份工作設定（機器、agent、tool 組合、上限）。本里程碑由 `cyc start` 的參數或預設值填寫，例如 `--web` 把上網工具放進白名單；之後改由 kybernetes 填寫。
+  - 執行中 agent 提出的能力要求（例如要上網）走一般的核准流程，但事件標明類別：能力要求或不可逆動作。本里程碑一律由使用者回答；之後 kybernetes 只能依政策回答能力要求。
+- **motu 本機稽核紀錄**（2026-11-28 使用者決定）：motu 在自己的資料目錄下，為每件工作保留一份 JSONL 稽核檔，權限 `0600`。每次工具呼叫記錄時間、工具名稱、遮蔽秘密後的參數（長字串截斷，但每行仍是合法 JSON）、放行或擋下的判斷與理由，以及工作啟動時實際生效的工具清單。這份紀錄只留在本機，不送到 delos；保存期限與 delos 的事件紀錄相同（結束後 30 天）。
 
 ### 7. CLI 入口（`apps/cli`）
 
@@ -143,7 +163,7 @@ apps/cli/               @cyclades/cli（指令名稱 cyc）
 
 ### 9. 手動驗收（交給使用者）
 
-報告裡寫出一份從零開始的步驟：發 token、建 demo repo 與本機 bare repo、啟動 delos 與 motu、用 `cyc` 派工並回答。真的 Claude 呼叫由使用者自己執行，或由實作者在預算上限 1 美元內跑一次並在報告記錄費用。
+報告裡寫出一份從零開始的步驟：發 token、建 demo repo 與本機 bare repo、啟動 delos 與 motu、用 `cyc` 派工並回答。實作者用本機已登入的 Claude Code，對暫存的 demo repo 跑一次完整流程，預算上限 1 美元，費用記在報告裡（2026-11-28 使用者同意）。
 
 ## 不做
 

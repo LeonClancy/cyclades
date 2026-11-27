@@ -1,12 +1,20 @@
 import {
-  AuthSchema,
-  ClientMessageSchema,
+  AuthParamsSchema,
+  ClientCommandSchema,
+  ClientMethods,
+  type DomainErrorSchema,
   type MachineId,
-  MotuMessageSchema,
+  MotuRegisterParamsSchema,
+  MotuReportParamsSchema,
   type Role,
-  type ServerMessage,
+  type RpcCall,
+  RpcCallSchema,
+  RpcCode,
+  type RpcError,
+  SubscribeParamsSchema,
 } from "@cyclades/contract";
 import type { ServerWebSocket } from "bun";
+import { z } from "zod";
 import type { createDelos } from "../control/delos";
 import type { DelosConfigSchema } from "./config";
 import { tokenHash } from "./credentials";
@@ -21,6 +29,23 @@ type SocketData = {
   machineId: MachineId | undefined;
   peer: Peer | undefined;
 };
+
+const invalidParams = {
+  error: { code: RpcCode.invalidParams, message: "Invalid params" },
+};
+const wrongCallKind = {
+  error: { code: RpcCode.invalidRequest, message: "Invalid request" },
+};
+const ok = { result: { type: "ok" } };
+const NoParamsSchema = z.strictObject({});
+const ClientParamsSchema = z.looseObject({ type: z.never().optional() });
+
+function domainFailure(
+  code: z.infer<typeof DomainErrorSchema>["code"],
+  message: string,
+) {
+  return { error: { code: RpcCode.domain, message, data: { code } } };
+}
 
 export function listen(
   config: ReturnType<typeof DelosConfigSchema.parse>,
@@ -52,8 +77,15 @@ export function listen(
       closeOnBackpressureLimit: true,
       open(socket) {
         socket.data.peer = {
-          send(message: ServerMessage) {
-            return socket.send(JSON.stringify(message)) !== 0;
+          sendEvent(subscriptionId, record) {
+            return send(socket, {
+              method: "events.push",
+              params: { subscriptionId, record },
+            });
+          },
+          sendCommand(command) {
+            const { type, ...params } = command;
+            return send(socket, { method: `exec.${type}`, params });
           },
         };
         AbortSignal.timeout(config.authTimeoutMs).addEventListener(
@@ -66,7 +98,27 @@ export function listen(
       },
       message(socket, frame) {
         try {
-          handleMessage(socket, decodeFrame(frame));
+          const decoded = decodeFrame(frame);
+          const call = decoded.ok
+            ? RpcCallSchema.safeParse(decoded.value)
+            : undefined;
+          if (!decoded.ok) {
+            console.warn("delos: RPC parse error");
+            send(socket, {
+              id: null,
+              error: { code: RpcCode.parseError, message: "Parse error" },
+            });
+          } else if (!call?.success) {
+            console.warn("delos: invalid RPC request");
+            send(socket, { id: null, ...wrongCallKind });
+          } else {
+            const reply = handleCall(socket, call.data);
+            if ("error" in reply)
+              console.warn("delos: RPC rejected", reply.error.code);
+            if ("id" in call.data) send(socket, { id: call.data.id, ...reply });
+          }
+          if (socket.data.auth === undefined)
+            socket.close(1008, "Authentication required");
         } catch {
           console.error("delos: message handling failed");
           socket.close(1011, "Internal error");
@@ -81,94 +133,119 @@ export function listen(
     },
   });
 
-  function handleMessage(
+  function handleCall(
     socket: ServerWebSocket<SocketData>,
-    message: unknown,
-  ) {
-    const { auth, peer } = socket.data;
+    call: RpcCall,
+  ): { result: unknown } | { error: RpcError } {
+    const { auth, peer, machineId, replayDeadline } = socket.data;
     if (peer === undefined) throw new Error("Socket not initialized");
+    const { method } = call;
+    const params = call.params === undefined ? {} : call.params;
+    const request = "id" in call;
+
     if (auth === undefined) {
-      const input = AuthSchema.safeParse(message);
-      const identity =
-        input.success && delos.authenticate(tokenHash(input.data.token));
-      if (!identity) {
-        peer.send({ type: "error", code: "authentication" });
-        socket.close(1008, "Authentication required");
-        return;
-      }
+      if (method !== "auth.login" || !request)
+        return domainFailure("forbidden", "Authentication required.");
+      const input = AuthParamsSchema.safeParse(params);
+      if (!input.success) return invalidParams;
+      const identity = delos.authenticate(tokenHash(input.data.token));
+      if (identity === undefined)
+        return domainFailure("forbidden", "Delos rejected the token.");
       socket.data.auth = identity;
       socket.data.authDeadline.abort();
-      peer.send({ type: "authenticated", role: identity.role });
-      return;
+      return { result: { role: identity.role } };
     }
 
-    const client = ClientMessageSchema.safeParse(message);
-    if (client.success && delos.allows(auth.role, "client")) {
-      const { requestId, command } = client.data;
-      peer.send({
-        type: "result",
-        requestId,
-        result: delos.query(peer, requestId, command),
-      });
-      return;
-    }
-    const motu = MotuMessageSchema.safeParse(message);
-    if (motu.success && delos.allows(auth.role, "report")) {
-      if (!handleMotu(socket, peer, auth.name, motu.data))
-        peer.send({ type: "error", code: "conflict" });
-      return;
-    }
-    const forbidden = client.success || motu.success;
-    console.warn(
-      forbidden ? "delos: role rejected" : "delos: invalid message ignored",
-    );
-    peer.send({ type: "error", code: forbidden ? "forbidden" : "invalid" });
-  }
+    if (method === "auth.login")
+      return domainFailure("forbidden", "Connection is already authenticated.");
 
-  function handleMotu(
-    socket: ServerWebSocket<SocketData>,
-    peer: Peer,
-    name: string,
-    message: ReturnType<typeof MotuMessageSchema.parse>,
-  ): boolean {
-    const { machineId, replayDeadline } = socket.data;
-    switch (message.type) {
-      case "register": {
-        if (machineId !== undefined) return false;
-        const id = delos.register(peer, name, message);
-        if (id === undefined) return false;
-        socket.data.machineId = id;
-        peer.send({ type: "registered", machineId: id });
-        AbortSignal.timeout(config.replayTimeoutMs).addEventListener(
-          "abort",
-          () => {
-            try {
-              console.warn("delos: motu replay timed out");
-              if (delos.replayDone(id, true)) peer.send({ type: "ready" });
-            } catch {
-              console.error("delos: motu replay reconciliation failed");
-              socket.close(1011, "Internal error");
-            }
-          },
-          { signal: replayDeadline.signal },
-        );
-        return true;
+    if (
+      method === "motu.register" ||
+      method === "motu.report" ||
+      method === "motu.replayDone"
+    ) {
+      if (!delos.allows(auth.role, "report"))
+        return domainFailure("forbidden", "Role cannot call this method.");
+      if (method === "motu.report") {
+        if (!request) return wrongCallKind;
+        const input = MotuReportParamsSchema.safeParse(params);
+        if (!input.success) return invalidParams;
+        const { motuSeq, event } = input.data;
+        return machineId !== undefined &&
+          delos.report(machineId, motuSeq, event)
+          ? ok
+          : domainFailure("conflict", "Work event rejected.");
       }
-      case "replayDone":
+
+      if (method === "motu.replayDone") {
+        if (request) return wrongCallKind;
+        if (!NoParamsSchema.safeParse(params).success) return invalidParams;
         if (machineId === undefined || !delos.replayDone(machineId, false))
-          return false;
+          return domainFailure("conflict", "Replay is incomplete.");
         replayDeadline.abort();
-        peer.send({ type: "ready" });
-        return true;
-      case "report":
-        return (
-          machineId !== undefined &&
-          delos.report(machineId, message.motuSeq, message.event)
-        );
-      default: {
-        const unreachable: never = message;
-        return unreachable;
+        send(socket, { method: "motu.ready" });
+        return ok;
       }
+
+      if (!request) return wrongCallKind;
+      const input = MotuRegisterParamsSchema.safeParse(params);
+      if (!input.success) return invalidParams;
+      const id =
+        machineId === undefined &&
+        delos.register(peer, auth.name, { type: "register", ...input.data });
+      if (!id)
+        return domainFailure("conflict", "Machine registration rejected.");
+      socket.data.machineId = id;
+      AbortSignal.timeout(config.replayTimeoutMs).addEventListener(
+        "abort",
+        () => onReplayTimeout(socket, id),
+        { signal: replayDeadline.signal },
+      );
+      return { result: { machineId: id } };
+    }
+
+    const entry = Object.entries(ClientMethods).find(
+      ([, candidate]) => candidate === method,
+    );
+    if (entry === undefined)
+      return {
+        error: { code: RpcCode.methodNotFound, message: "Method not found" },
+      };
+    if (!request) return wrongCallKind;
+    if (!delos.allows(auth.role, "client"))
+      return domainFailure("forbidden", "Role cannot call this method.");
+
+    const [type] = entry;
+    const input = ClientParamsSchema.safeParse(params);
+    if (!input.success) return invalidParams;
+    const command =
+      type === "subscribe"
+        ? SubscribeParamsSchema.safeParse(input.data)
+        : ClientCommandSchema.safeParse({ ...input.data, type });
+    if (!command.success) return invalidParams;
+    const query =
+      "type" in command.data
+        ? command.data
+        : ({ type: "subscribe", ...command.data } as const);
+    if (query.type === "subscribe" && !("subscriptionId" in query))
+      return invalidParams;
+    const result = delos.query(peer, query);
+    return result.ok
+      ? { result: result.value }
+      : domainFailure(result.error.code, result.error.message);
+  }
+
+  function onReplayTimeout(socket: ServerWebSocket<SocketData>, id: MachineId) {
+    try {
+      console.warn("delos: motu replay timed out");
+      if (delos.replayDone(id, true)) send(socket, { method: "motu.ready" });
+    } catch {
+      console.error("delos: motu replay reconciliation failed");
+      socket.close(1011, "Internal error");
     }
   }
+}
+
+function send(socket: ServerWebSocket<SocketData>, message: object): boolean {
+  return socket.send(JSON.stringify({ jsonrpc: "2.0", ...message })) !== 0;
 }
