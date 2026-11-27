@@ -16,6 +16,8 @@
 - `AGENTS.md`：名稱、設計底線、套件結構、開發規則。
 - `.agents/skills/cyclades-implementation/SKILL.md`：實作規則，寫程式前載入。
 - `docs/decisions/packages.md`：套件切法、delos 是服務、依賴方向。
+- `docs/decisions/layers.md`：套件內的 IO、控制、邏輯、儲存四層與依賴方向。
+- `docs/decisions/storage.md`：SQLite 加 Drizzle ORM、migration 的做法。
 - `docs/decisions/tech-stack.md`：TypeScript 加 Bun 1.4.5，只支援 Bun。
 - `docs/decisions/execution-contract.md`：指令、事件、狀態、能力宣告、需求決策與核准的規則。
 - `docs/decisions/isolation-baseline.md`：環境變數、讀取限制、網路、repo 信任、push。
@@ -34,9 +36,14 @@ packages/motu/          @cyclades/motu
 apps/cli/               @cyclades/cli（指令名稱 cyc）
 ```
 
-- 根目錄 scripts：`typecheck`、`delos`、`motu`、`cyc`。
+- 根目錄 scripts：`check`（`bun check`）、`lint`（`biome check`）、`delos`、`motu`、`cyc`。
+- **工具鏈**（2026-11-27 使用者決定）：
+  - 新增 `@biomejs/biome@2.6.9`（devDependency，精確版本）與根目錄 `biome.json`：負責排版與 lint，至少開啟 `noFloatingPromises`、`noMisusedPromises`、禁止 `any`、禁止 default export、禁止 `enum` 與 `namespace`、未使用的變數與 import。規則對應 `cyclades-implementation` skill，設定檔裡註明哪條規則對應哪一項。
+  - 新增根目錄 `tsconfig.base.json`，各套件的 `tsconfig.json` 繼承它。開啟 `strict`、`noUncheckedIndexedAccess`、`exactOptionalPropertyTypes`、`verbatimModuleSyntax`、`isolatedModules`、`erasableSyntaxOnly`、`noImplicitOverride`、`noFallthroughCasesInSwitch`。某個選項跟 Claude SDK 的型別衝突時，只在 `packages/motu` 調整，並在報告說明。
+  - 型別檢查改用 Bun 內建的 `bun check`，移除 `typescript` devDependency。
 - 每個套件用 `exports` 明確列出公開入口。`@cyclades/delos` 至少分成兩個入口：`@cyclades/delos/client`（給入口用）與 `@cyclades/delos/server`（啟動服務用）。
-- 依賴維持現有的 `@anthropic-ai/claude-agent-sdk`（只在 `packages/motu`）與 `zod`，鎖精確版本。不加其他執行期依賴；真的需要時先在報告說明理由。
+- 執行期依賴：`zod`（所有套件）、`@anthropic-ai/claude-agent-sdk`（只在 `packages/motu` 的 IO 層）、`drizzle-orm@0.45.4`（只在 `packages/delos` 的儲存層）。開發依賴：`drizzle-kit@0.31.11`、`@biomejs/biome@2.6.9`、`@types/bun`。全部鎖精確版本，不加其他依賴；真的需要時先在報告說明理由。
+- 每個套件與 app 的 `src/` 照 `layers.md` 分成 `io/`、`control/`、`logic/`、`store/` 與 `main.ts`，沒有內容的層不建。
 
 ### 2. 依賴方向要有測試檢查
 
@@ -45,6 +52,7 @@ apps/cli/               @cyclades/cli（指令名稱 cyc）
 - `apps/*` import `@cyclades/motu` 或 `@cyclades/delos/server`。
 - `packages/delos`、`packages/contract` import 任何 agent SDK。
 - `packages/contract` import 其他 `@cyclades/*`。
+- 套件內違反 `layers.md` 第 2 節的跨層 import，例如邏輯層 import 儲存層、控制層 import IO 層或 Drizzle、Drizzle 出現在儲存層以外。
 
 ### 3. contract
 
@@ -67,7 +75,7 @@ apps/cli/               @cyclades/cli（指令名稱 cyc）
 
 ### 5. delos 服務
 
-- **資料**：`bun:sqlite`，資料目錄由設定檔指定。表格至少有：token 雜湊、機器、工作、事件紀錄（每件工作依序號遞增）、待回答的需求決策與核准。
+- **資料**：SQLite 加 Drizzle，照 `storage.md`：schema 寫在儲存層，migration 由 `drizzle-kit` 產生並納入 Git，啟動時用 migrator 套用。資料目錄由設定檔指定。表格至少有：token 雜湊、機器、工作、事件紀錄（每件工作依序號遞增）、待回答的需求決策與核准。
 - **機器與 repo**：motu 註冊時回報 repo 名稱清單。派工時只接受已註冊機器上存在的 repo 名稱，repo 的實際路徑只存在 motu 的設定檔裡，delos 不知道也不接受路徑。
 - **派工**：產生 `workId`，送 `start` 給 motu。只有一台機器時可以省略機器名稱。
 - **需求決策與核准只能回答一次**：同一題第二次回答一律拒絕，並告訴回答的一方已經有人回答過。
@@ -120,7 +128,7 @@ apps/cli/               @cyclades/cli（指令名稱 cyc）
   - 不合法的訊息不會讓 delos 或 motu 崩潰。
 - 隔離基準與 branch 名稱驗證的單元測試。
 - 第 2 節的依賴方向測試。
-- `bun run typecheck` 與 `bun test` 都要通過。
+- `bun check`、`bunx biome check`、`bun test` 都要通過。
 
 ### 9. 手動驗收（交給使用者）
 

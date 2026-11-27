@@ -4,7 +4,7 @@
 
 ## 專案現況
 
-- 2026-11-27 程式從零重寫。舊程式保留在 tag `archive/v0`，只當參考，不直接搬回來；新程式用 `bun run typecheck`、`bun test` 驗證。開發計畫與驗證報告在 `docs/plans/`、`docs/reports/`。
+- 2026-11-27 程式從零重寫。舊程式保留在 tag `archive/v0`，只當參考，不直接搬回來；新程式用 `bun check`、`bunx biome check`、`bun test` 驗證。開發計畫與驗證報告在 `docs/plans/`、`docs/reports/`。
 - 文件分三層，用途不同：
   - `docs/charter.md`：核心思想。任何設計都不能違反；要改核心思想，先取得使用者同意。
   - `docs/scenarios.md`：使用情境，是驗收參考，不是規格。不要把情境裡的具體形式（例如副艦長、Telegram、Orca）當成必須實作的需求。
@@ -17,6 +17,7 @@
 - 入口只能用 `@cyclades/delos` 的 client；不能 import delos 服務內部或 motu。
 - 各家 SDK 只能出現在 `packages/motu` 的 adapter 內。
 - 身分驗證由 delos 服務判斷，不寫在入口。
+- 套件內分成 IO、控制、邏輯、儲存四層（`src/io`、`src/control`、`src/logic`、`src/store`），依賴方向見 `docs/decisions/layers.md`。資料庫用 SQLite 加 Drizzle，只寫在儲存層（`docs/decisions/storage.md`）。外部資料一律用 zod 驗證。
 
 ## 開發規則
 

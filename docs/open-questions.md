@@ -19,6 +19,8 @@
   - **各入口出示什麼憑證**：2026-11-27 已決定身分驗證由 delos 服務判斷、入口只是 client（見 `decisions/packages.md`）；Telegram、CLI、Orca 各自出示什麼憑證、delos 怎麼驗，在第一個里程碑的計畫裡決定。
   - **AI 從入口進來算不算本人**：Orca 或 Claude Code 裡的 agent 拿著本人的憑證操作時，查詢、派工、傳話可以允許，但核准與回答需求決策是否要另外證明「本人在場」（Telegram 按鈕可以算一種，CLI 與 Orca 要另外設計）。做 Orca 入口前決定。
 
+- **記憶模組的短期記憶用 Redis（2026-11-27 使用者提出）**：使用者想在記憶功能模組裡用 Redis 管理短期記憶，跟 delos 的儲存（SQLite 加 Drizzle）是兩回事。設計記憶模組時要決定：短期記憶存什麼、保留多久；記憶模組是 Mouseion 還是 Cyclades 裡的模組，以及 Cyclades 怎麼接它（見本檔「記憶專案的介面」）；Redis 跑在哪台機器。
+
 - **Gemini adapter 實作前補測**：用 `--app-data-dir` 讓 motu 管理獨立的 agy 設定時登入是否沿用；`read_url` 白名單如何變成 sandbox 網路白名單；steer 與 `session/cancel` 的實際行為；`.agents/rules/`、skills 是否也在未信任時載入（見 `docs/reports/agy-acp-spike.md`）。
 
 - **第三方工具的 adapter**：Orca 等第三方工具排在三家原生 agent 之後。接入前先驗證 orca CLI 能不能被程式驅動、能不能把提問與完成事件往外送、能否攔截被自動放行的工具呼叫、能否延後核准、能否設定子程序環境與 sandbox。
