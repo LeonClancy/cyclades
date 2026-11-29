@@ -48,12 +48,13 @@ bun run delos -- --config "$run_dir/private/delos.json"
 ANTHROPIC_MODEL=haiku bun run motu -- --config "$run_dir/private/motu.json"
 ```
 
-在第三個終端機使用 `cyc` 查看機器、派工與互動（`watch` 在 stdin 是 TTY 時可回答提問與核准；需要上網工具時可在 `start` 加上 `--web`）：
+在第三個終端機使用 `cyc` 查看機器、派工與互動（`watch` 在 stdin 是 TTY 時可回答提問與核准；需要上網工具時可在 `start` 加上 `--web`）。`cyc` 設定檔查詢順序為 `-c` / `--config` → `CYCLADES_CONFIG` 環境變數 → `~/.config/cyclades/cyc.json`，且 `show`、`watch`、`send`、`stop` 皆接受 8 碼以上工作 ID 前綴；可用 `cyc --help` 查看完整用法：
 
 ```sh
-bun run cyc -- --config "$run_dir/private/cyc.json" machines
-work_id=$(bun run cyc -- --config "$run_dir/private/cyc.json" start --repo demo "編輯 README，並提交 commit")
-bun run cyc -- --config "$run_dir/private/cyc.json" watch "$work_id"
+export CYCLADES_CONFIG="$run_dir/private/cyc.json"
+bun run cyc -- machines
+work_id=$(bun run cyc -- start --repo demo "編輯 README，並提交 commit")
+bun run cyc -- watch "$work_id"
 ```
 
 用 `bun check`、`bunx biome check`、`bun test` 驗證修改。測試以暫存 SQLite、本機 WebSocket、假的 Claude SDK 和 Codex／Gemini stdio 子程序執行。

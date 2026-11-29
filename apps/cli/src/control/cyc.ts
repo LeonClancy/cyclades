@@ -22,10 +22,46 @@ type Question = Extract<
   { type: "needsDecision" | "needsApproval" }
 >;
 type Request = Parameters<DelosClient["request"]>[0];
+export type WorkRef =
+  | { kind: "id"; workId: WorkId }
+  | { kind: "prefix"; prefix: string };
 export type Command =
-  | Request
-  | { type: "show"; workId: WorkId }
-  | { type: "watch"; workId: WorkId | undefined };
+  | Exclude<Request, { type: "stop" | "send" }>
+  | { type: "show"; work: WorkRef }
+  | { type: "stop"; work: WorkRef }
+  | { type: "send"; work: WorkRef; text: string }
+  | { type: "watch"; work: WorkRef | undefined };
+
+async function resolveWorkRef(
+  client: DelosClient,
+  ref: WorkRef,
+  ports: CliPorts,
+  signal: AbortSignal,
+): Promise<WorkId | undefined> {
+  if (ref.kind === "id") return ref.workId;
+  const result = await client.request({ type: "works" }, signal);
+  if (!result.ok) {
+    ports.error(result.error.message);
+    return undefined;
+  }
+  if (result.value.type !== "works") {
+    ports.error("Unexpected delos work list.");
+    return undefined;
+  }
+  const matches = result.value.works.filter((work) =>
+    work.id.startsWith(ref.prefix),
+  );
+  if (matches.length === 0) {
+    ports.error("Work not found.");
+    return undefined;
+  }
+  const [match] = matches;
+  if (matches.length > 1 || match === undefined) {
+    ports.error("Multiple works match that prefix; specify the full work ID.");
+    return undefined;
+  }
+  return match.id;
+}
 
 function workSummary(work: Work) {
   return `${work.id} ${work.repo} ${work.state} agent=${work.agent} model=${work.model ?? "default"} effort=${work.effort ?? "default"}`;
@@ -101,15 +137,31 @@ export async function runCyc(
     }
     using client = connected.value;
     if (command.type === "show") {
-      const status = { type: "status", workId: command.workId } as const;
+      const workId = await resolveWorkRef(client, command.work, ports, signal);
+      if (workId === undefined) return false;
+      const status = { type: "status", workId } as const;
       if (!printResult(await client.request(status, signal), status, ports))
         return false;
-      const history = { type: "events", workId: command.workId } as const;
+      const history = { type: "events", workId } as const;
       return printResult(await client.request(history, signal), history, ports);
+    }
+    if (command.type === "stop") {
+      const workId = await resolveWorkRef(client, command.work, ports, signal);
+      if (workId === undefined) return false;
+      const request = { type: "stop", workId } as const;
+      return printResult(await client.request(request, signal), request, ports);
+    }
+    if (command.type === "send") {
+      const workId = await resolveWorkRef(client, command.work, ports, signal);
+      if (workId === undefined) return false;
+      const request = { type: "send", workId, text: command.text } as const;
+      return printResult(await client.request(request, signal), request, ports);
     }
     return printResult(await client.request(command, signal), command, ports);
   }
 
+  let watchWorkId: WorkId | undefined =
+    command.work?.kind === "id" ? command.work.workId : undefined;
   let seq = 0;
   let delay = 100;
   const questions: (EventRecord & { event: Question })[] = [];
@@ -121,6 +173,10 @@ export async function runCyc(
     }
     if (connected.ok) {
       using client = connected.value;
+      if (command.work !== undefined && watchWorkId === undefined) {
+        watchWorkId = await resolveWorkRef(client, command.work, ports, signal);
+        if (watchWorkId === undefined) return false;
+      }
       const disconnected = new AbortController();
       const sessionSignal = AbortSignal.any([signal, disconnected.signal]);
       const ended = client.closed.then(() => disconnected.abort());
@@ -142,7 +198,7 @@ export async function runCyc(
           });
       };
       const subscription = await client.subscribe(
-        { workId: command.workId, afterSeq: seq },
+        { workId: watchWorkId, afterSeq: seq },
         (record) => {
           if (record.seq <= seq) return;
           seq = record.seq;
