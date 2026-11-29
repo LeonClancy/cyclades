@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   type EventRecord,
+  type ExecutionEvent,
   MotuRegisterParamsSchema,
   MotuReportParamsSchema,
   RpcNotificationSchema,
@@ -12,10 +13,36 @@ import {
 import { connectDelos } from "../../delos/src/io/client";
 import { startDelos } from "../../delos/src/main";
 import { createMotu } from "../src/control/motu";
-import type { MotuSettings } from "../src/control/ports";
-import { createClaudeSession } from "../src/io/adapters/claude/session";
+import type {
+  AdapterFactory,
+  MotuPorts,
+  MotuSettings,
+} from "../src/control/ports";
+import {
+  claudeCapabilities,
+  createClaudeSession,
+} from "../src/io/adapters/claude/session";
+import {
+  codexCapabilities,
+  createCodexSession,
+} from "../src/io/adapters/codex/session";
+import {
+  createGeminiSession,
+  geminiCapabilities,
+} from "../src/io/adapters/gemini/session";
+import { readMotuConfig } from "../src/io/config";
 import { linkDelos } from "../src/io/delos";
+import { parseGeminiOutput } from "../src/logic/gemini";
+import {
+  claudeEffortOptions,
+  codexEffort,
+  isSecretEnvName,
+  untrustedAgentFiles,
+} from "../src/logic/isolation";
+import { shellPathWords } from "../src/logic/shell";
 import { startMotu } from "../src/main";
+
+const claudeSession = createClaudeSession.bind(undefined, claudeEffortOptions);
 
 const root = resolve(import.meta.dir, "../../..");
 
@@ -127,6 +154,14 @@ function config(path: string): MotuSettings {
   };
 }
 
+function mockClaude(create: AdapterFactory): MotuPorts["adapters"] {
+  return {
+    claude: { capabilities: claudeCapabilities, create },
+    codex: undefined,
+    gemini: undefined,
+  };
+}
+
 test("motu reports failed for unknown repos and unknown work using the delos cursor", async () => {
   await using motu = createMotu(config("/temporary"), {
     async prepare() {
@@ -136,9 +171,7 @@ test("motu reports failed for unknown repos and unknown work using the delos cur
       throw new Error("Must not publish.");
     },
     async audit() {},
-    session() {
-      throw new Error("Must not start a session.");
-    },
+    adapters: { claude: undefined, codex: undefined, gemini: undefined },
   });
   const workId = WorkIdSchema.parse(crypto.randomUUID());
   motu.command({
@@ -192,7 +225,7 @@ test("motu resumes with a message received while the prior completion is publish
       return { branch: worktree.branch };
     },
     async audit() {},
-    session() {
+    adapters: mockClaude(() => {
       return {
         async run({ onTools, text }) {
           messages.push(text);
@@ -205,7 +238,7 @@ test("motu resumes with a message received while the prior completion is publish
         async interrupt() {},
         [Symbol.dispose]() {},
       };
-    },
+    }),
   });
   motu.command({
     jsonrpc: "2.0",
@@ -237,6 +270,207 @@ test("motu resumes with a message received while the prior completion is publish
   expect(messages).toEqual(["First request", "Second request"]);
 });
 
+test.each(["allow", "deny", "exit", "stop", "answer-stop", "dispose"] as const)(
+  "a live approval remains pending until %s",
+  async (ending) => {
+    const workId = WorkIdSchema.parse(crypto.randomUUID());
+    const exited = Promise.withResolvers<void>();
+    const returned = Promise.withResolvers<void>();
+    const events: ExecutionEvent[] = [];
+    let runs = 0;
+    let interrupts = 0;
+    let disposals = 0;
+    let answer: string | undefined;
+    await using motu = createMotu(
+      {
+        ...config("/temporary"),
+        agents: {
+          codex: { enabled: true, model: "vendor/default", effort: "low" },
+        },
+      },
+      {
+        async prepare() {
+          return {
+            path: "/temporary/work",
+            branch: `cyclades/${workId}`,
+            base: "fixture",
+            gitMetadata: [],
+            gitWritable: [],
+            tracked: [],
+          };
+        },
+        async publish(_repo, worktree) {
+          return { branch: worktree.branch };
+        },
+        async audit() {},
+        adapters: {
+          claude: {
+            capabilities: claudeCapabilities,
+            create() {
+              throw new Error("Wrong adapter.");
+            },
+          },
+          gemini: undefined,
+          codex: {
+            capabilities: { ...claudeCapabilities, pausableApproval: false },
+            create(settings) {
+              expect(settings.model).toBe("vendor/selected");
+              expect(settings.effort).toBe("low");
+              return {
+                exited: exited.promise,
+                async run(turn) {
+                  runs++;
+                  expect(turn.model).toBe(settings.model);
+                  expect(turn.effort).toBe(settings.effort);
+                  await turn.onTools(turn.tools);
+                  try {
+                    answer = await turn.onApproval(
+                      { kind: "network", domain: "example.test" },
+                      "Fixture approval",
+                    );
+                    return { type: "completed", summary: "Fixture finished." };
+                  } finally {
+                    returned.resolve();
+                  }
+                },
+                steer() {
+                  return false;
+                },
+                async interrupt() {
+                  interrupts++;
+                },
+                [Symbol.dispose]() {
+                  disposals++;
+                },
+              };
+            },
+          },
+        },
+      },
+    );
+    motu.onReport(() => {
+      const report = motu.peek();
+      if (report === undefined) return;
+      events.push(report.event);
+      motu.acknowledge(report, true);
+    });
+    expect(motu.registration().capabilities).toMatchObject({
+      claude: { pausableApproval: true },
+      codex: { pausableApproval: false },
+    });
+    motu.command({
+      jsonrpc: "2.0",
+      method: "exec.start",
+      params: {
+        workId,
+        agent: "codex",
+        model: "vendor/selected",
+        motuSeq: 0,
+        repo: "demo",
+        prompt: "fixture",
+      },
+    });
+    const approval = await until(() =>
+      events.find((event) => event.type === "needsApproval"),
+    );
+    expect(approval).toMatchObject({
+      pausable: false,
+      action: { kind: "network", domain: "example.test" },
+    });
+    await Bun.sleep(30);
+    expect(events.map((event) => event.type)).toEqual([
+      "started",
+      "needsApproval",
+    ]);
+    expect(motu.registration().activeWorkIds).toEqual([workId]);
+    expect(answer).toBeUndefined();
+    if (ending === "exit") {
+      exited.resolve();
+    } else if (ending === "stop") {
+      motu.command({
+        jsonrpc: "2.0",
+        method: "exec.stop",
+        params: { workId, motuSeq: 2 },
+      });
+    } else if (ending === "dispose") {
+      await motu[Symbol.asyncDispose]();
+    } else {
+      motu.command({
+        jsonrpc: "2.0",
+        method: "exec.answerApproval",
+        params: {
+          workId,
+          motuSeq: 2,
+          approvalId: approval.approvalId,
+          answer: ending === "answer-stop" ? "stop" : ending,
+        },
+      });
+    }
+    await returned.promise;
+    expect(runs).toBe(1);
+    if (ending === "allow" || ending === "deny") {
+      expect(answer).toBe(ending);
+      await until(() => events.find((event) => event.type === "completed"));
+      expect(disposals).toBe(0);
+    } else {
+      expect(answer).toBeUndefined();
+      if (ending === "exit") {
+        expect(
+          await until(() => events.find((event) => event.type === "failed")),
+        ).toMatchObject({
+          reason: "interrupted",
+        });
+      } else if (ending !== "dispose") {
+        expect(events.at(-1)?.type).toBe("stopped");
+      }
+      await until(() => (disposals === 1 ? true : undefined));
+      expect(disposals).toBe(1);
+      expect(interrupts).toBe(ending === "exit" ? 0 : 1);
+    }
+    expect(motu.registration().activeWorkIds).toEqual([]);
+  },
+);
+
+test("Motu config defaults to Claude and accepts validated per-agent settings", async () => {
+  using temp = fixture();
+  const file = join(temp.path, "config", "motu.json");
+  const token = join(temp.path, "config", "motu.token");
+  const configDir = join(temp.path, "config");
+  await Bun.write(token, "0".repeat(64));
+  const raw = {
+    delosUrl: "ws://127.0.0.1/",
+    tokenFile: token,
+    name: "desk",
+    dataDir: join(temp.path, "data"),
+    repos: {},
+  };
+  const args = ["--config", file];
+  await Bun.write(file, JSON.stringify({ ...raw, approvalTimeoutMs: 100 }));
+  const legacy = await readMotuConfig(args);
+  expect(legacy.settings.agents).toEqual({ claude: { enabled: true } });
+  expect(legacy).not.toHaveProperty("approvalTimeoutMs");
+  await Bun.write(
+    file,
+    JSON.stringify({
+      ...raw,
+      agents: {
+        claude: { enabled: false },
+        codex: { model: "vendor/model", effort: "high", configDir },
+      },
+    }),
+  );
+  const updated = await readMotuConfig(args);
+  expect(updated.settings.agents).toEqual({
+    claude: { enabled: false },
+    codex: { enabled: true, model: "vendor/model", effort: "high", configDir },
+  });
+  await Bun.write(
+    file,
+    JSON.stringify({ ...raw, agents: { claude: { effort: "max" } } }),
+  );
+  await expect(readMotuConfig(args)).rejects.toThrow();
+});
+
 test("motu ignores malformed frames and replays the same event after a lost acknowledgement", async () => {
   await using motu = createMotu(config("/temporary"), {
     async prepare() {
@@ -246,9 +480,7 @@ test("motu ignores malformed frames and replays the same event after a lost ackn
       throw new Error("Must not publish.");
     },
     async audit() {},
-    session() {
-      throw new Error("Must not start a session.");
-    },
+    adapters: { claude: undefined, codex: undefined, gemini: undefined },
   });
   const workId = WorkIdSchema.parse(crypto.randomUUID());
   const machineId = crypto.randomUUID();
@@ -376,12 +608,15 @@ test("delos, motu and client drive fake Claude through decision, web approval, d
       expect(session.deniedPaths).toContain(
         join(session.worktree.path, ".env"),
       );
-      return createClaudeSession(session, ({ options }) => {
+      return claudeSession(session, ({ options }) => {
         const turn = ++round;
         return {
           async interrupt() {},
           close() {},
           async *[Symbol.asyncIterator]() {
+            expect(options?.model).toBe("claude-test");
+            expect(options?.thinking).toEqual({ type: "disabled" });
+            expect(options?.effort).toBeUndefined();
             const tools = options?.tools;
             if (!Array.isArray(tools))
               throw new Error("Missing tool allowlist.");
@@ -515,14 +750,21 @@ test("delos, motu and client drive fake Claude through decision, web approval, d
     type: "start",
     repo: "demo",
     prompt: "fixture",
+    effort: "off",
     profile: {
       agent: "claude",
+      model: "claude-test",
+      effort: "low",
       tools: { web: false },
       limits: { maxTurns: 10, maxBudgetUsd: 0.25 },
     },
   });
   if (!result.ok || result.value.type !== "work")
     throw new Error("Dispatch failed.");
+  expect(result.value.work).toMatchObject({
+    model: "claude-test",
+    effort: "off",
+  });
   const workId = result.value.work.id;
   const records: EventRecord[] = [];
   expect(
@@ -628,3 +870,591 @@ test("delos, motu and client drive fake Claude through decision, web approval, d
   expect(log).toContain('"decision":"approval"');
   expect(log).toContain('"decision":"deny"');
 });
+
+async function codexSettings(
+  path: string,
+  mode: string,
+): Promise<MotuSettings> {
+  const binaryPath = join(path, "codex-fixture");
+  await Bun.write(
+    binaryPath,
+    `#!${process.execPath}\nimport ${JSON.stringify(join(import.meta.dir, "fake-codex.ts"))};\n`,
+  );
+  chmodSync(binaryPath, 0o700);
+  return {
+    ...config(path),
+    agents: { codex: { enabled: true, binaryPath, configDir: path } },
+    extraEnv: ["CYC_CODEX_FIXTURE", "CYC_CODEX_MODE", "OPENAI_API_KEY"],
+    deniedPaths: ["/fixture/protected"],
+    environment: {
+      HOME: path,
+      PATH: process.env.PATH,
+      CYC_CODEX_FIXTURE: path,
+      CYC_CODEX_MODE: mode,
+      OPENAI_API_KEY: "fixture-api-key",
+      CYC_ENV_NOT_WHITELISTED: "do not pass",
+    },
+  };
+}
+
+async function deadChild(path: string) {
+  const pid = Number(await Bun.file(path).text());
+  expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
+  await until(() => {
+    try {
+      process.kill(pid, 0);
+      return undefined;
+    } catch (error) {
+      if (
+        !(error instanceof Error && "code" in error && error.code === "ESRCH")
+      )
+        throw error;
+      return true;
+    }
+  });
+}
+
+test("Codex stdio resumes one thread, handles live approval and steering, and publishes locally", async () => {
+  using temp = fixture();
+  const settings = await codexSettings(temp.path, "flow");
+  const repo = settings.repos.demo;
+  if (repo === undefined) throw new Error("Fixture repo is required.");
+  const dataDir = join(temp.path, "delos");
+  const cliPath = await token(temp.path, dataDir, "cli", "operator");
+  const motuPath = await token(temp.path, dataDir, "motu", "desk");
+  git(temp.path, "init", "--template=", "--quiet", repo.path);
+  git(
+    temp.path,
+    "init",
+    "--bare",
+    "--template=",
+    "--quiet",
+    repo.pushDestination,
+  );
+  await Bun.write(join(repo.path, "README.md"), "# Fixture\n");
+  git(repo.path, "add", ".");
+  git(repo.path, "commit", "-m", "Initial");
+  const original = git(repo.path, "rev-parse", "HEAD");
+
+  await using server = startDelos({ dataDir, port: 0 });
+  await using motu = await startMotu(
+    settings,
+    server.url,
+    (await Bun.file(motuPath).text()).trim(),
+  );
+  const connected = await connectDelos({ url: server.url, tokenFile: cliPath });
+  if (!connected.ok) throw new Error("Client authentication failed.");
+  using cli = connected.value;
+  const machine = await until(async () => {
+    const result = await cli.request({ type: "machines" });
+    if (result.ok && result.value.type === "machines")
+      return result.value.machines.find((machine) => machine.online);
+  });
+  expect(machine.capabilities).toEqual({ codex: codexCapabilities });
+  const started = await cli.request({
+    type: "start",
+    repo: "demo",
+    prompt: "fixture",
+    agent: "codex",
+    model: "fixture-model",
+    effort: "off",
+  });
+  if (!started.ok || started.value.type !== "work")
+    throw new Error("Fixture dispatch failed.");
+  const workId = started.value.work.id;
+  const records: EventRecord[] = [];
+  expect(
+    (
+      await cli.subscribe({ workId }, (record) => {
+        records.push(record);
+      })
+    ).ok,
+  ).toBe(true);
+  const decision = await until(
+    () => records.find(({ event }) => event.type === "needsDecision")?.event,
+  );
+  if (decision.type !== "needsDecision") throw new Error("Missing decision.");
+  expect(decision.question).toBe("Tone?");
+  expect(
+    await cli.request({
+      type: "answerDecision",
+      workId,
+      decisionId: decision.decisionId,
+      text: "Formal",
+    }),
+  ).toMatchObject({ ok: true });
+  for (const [index, answer] of (["allow", "deny"] as const).entries()) {
+    const approval = await until(
+      () =>
+        records.filter(({ event }) => event.type === "needsApproval")[index]
+          ?.event,
+    );
+    if (approval.type !== "needsApproval") throw new Error("Missing approval.");
+    expect(approval.pausable).toBe(false);
+    expect(approval.action.kind).toBe(index === 0 ? "shell" : "network");
+    expect(
+      await cli.request({
+        type: "answerApproval",
+        workId,
+        approvalId: approval.approvalId,
+        answer,
+      }),
+    ).toMatchObject({ ok: true });
+  }
+  await until(async () =>
+    (await Bun.file(join(temp.path, "ready")).exists()) ? true : undefined,
+  );
+  expect(
+    await cli.request({ type: "send", workId, text: "final steer" }),
+  ).toMatchObject({ ok: true });
+  const completed = await until(
+    () => records.find(({ event }) => event.type === "completed")?.event,
+  );
+  if (completed.type !== "completed") throw new Error("Missing completion.");
+  const branch = `refs/heads/cyclades/${workId}`;
+  const commit = git(
+    temp.path,
+    "--git-dir",
+    repo.pushDestination,
+    "rev-parse",
+    branch,
+  );
+  expect(completed.output.commit).toBe(commit);
+  expect(commit).not.toBe(original);
+  expect(git(repo.path, "rev-parse", "HEAD")).toBe(original);
+  expect(records.filter(({ event }) => event.type === "started")).toHaveLength(
+    1,
+  );
+  expect(
+    records
+      .filter(({ event }) => event.type === "toolCall")
+      .map(({ event }) => event),
+  ).toContainEqual({
+    type: "toolCall",
+    workId,
+    tool: "Bash",
+    summary: "git status",
+  });
+  expect(
+    records
+      .filter(({ event }) => event.type === "usage")
+      .map(({ event }) => event),
+  ).toContainEqual({ type: "usage", workId, inputTokens: 10, outputTokens: 2 });
+  const log = await Bun.file(
+    join(settings.dataDir, "audit", `${workId}.jsonl`),
+  ).text();
+  expect(log).toContain('"decision":"approval"');
+  expect(log).not.toContain('"fixture-api-key"');
+  await motu[Symbol.asyncDispose]();
+  await deadChild(join(temp.path, "pid"));
+});
+
+test.each([
+  "exit",
+  "stop",
+  "dispose",
+  "kill",
+  "bad-json",
+  "bad-event",
+  "bad-approval",
+] as const)("Codex stdio cleans up after %s", async (mode) => {
+  using temp = fixture();
+  const settings = await codexSettings(temp.path, mode);
+  const workId = WorkIdSchema.parse(crypto.randomUUID());
+  const events: ExecutionEvent[] = [];
+  await using motu = createMotu(settings, {
+    async prepare() {
+      return {
+        path: temp.path,
+        branch: `cyclades/${workId}`,
+        base: "fixture",
+        gitMetadata: [],
+        gitWritable: [],
+        tracked: [],
+      };
+    },
+    async publish() {
+      throw new Error("Interrupted work must never publish.");
+    },
+    async audit() {},
+    adapters: {
+      claude: undefined,
+      gemini: undefined,
+      codex: {
+        capabilities: codexCapabilities,
+        create: createCodexSession.bind(undefined, codexEffort),
+      },
+    },
+  });
+  motu.onReport(() => {
+    const report = motu.peek();
+    if (report === undefined) return;
+    events.push(report.event);
+    motu.acknowledge(report, true);
+  });
+  motu.command({
+    jsonrpc: "2.0",
+    method: "exec.start",
+    params: {
+      workId,
+      agent: "codex",
+      model: "fixture-model",
+      effort: "off",
+      repo: "demo",
+      prompt: "fixture",
+      motuSeq: 0,
+    },
+  });
+  if (mode.startsWith("bad-")) {
+    expect(
+      await until(() => events.find((event) => event.type === "failed")),
+    ).toMatchObject({
+      reason: "executionError",
+    });
+  } else {
+    expect(
+      await until(() => events.find((event) => event.type === "needsApproval")),
+    ).toMatchObject({ pausable: false });
+    if (mode === "exit") {
+      await Bun.write(join(temp.path, "exit"), "exit");
+      expect(
+        await until(() => events.find((event) => event.type === "failed")),
+      ).toMatchObject({
+        reason: "interrupted",
+      });
+    } else {
+      if (mode === "dispose") await motu[Symbol.asyncDispose]();
+      else {
+        motu.command({
+          jsonrpc: "2.0",
+          method: "exec.stop",
+          params: { workId, motuSeq: 2 },
+        });
+        expect(events.at(-1)?.type).toBe("stopped");
+      }
+    }
+  }
+  await deadChild(join(temp.path, "pid"));
+  if (mode === "stop" || mode === "dispose" || mode === "kill")
+    expect(await Bun.file(join(temp.path, "interrupt")).text()).toBe(
+      "fixture-turn-1",
+    );
+  if (mode === "kill")
+    expect(await Bun.file(join(temp.path, "term")).text()).toBe("seen");
+});
+
+async function geminiSettings(
+  path: string,
+  mode: string,
+): Promise<MotuSettings> {
+  const binaryPath = join(path, "gemini-fixture");
+  await Bun.write(
+    binaryPath,
+    `#!${process.execPath}\nimport ${JSON.stringify(join(import.meta.dir, "fake-gemini.ts"))};\n`,
+  );
+  chmodSync(binaryPath, 0o700);
+  return {
+    ...config(path),
+    agents: {
+      gemini: {
+        enabled: true,
+        binaryPath,
+        configDir: join(path, ".gemini", "fixture"),
+      },
+    },
+    extraEnv: ["CYC_GEMINI_FIXTURE", "CYC_GEMINI_MODE", "GEMINI_API_KEY"],
+    environment: {
+      HOME: path,
+      PATH: process.env.PATH,
+      CYC_GEMINI_FIXTURE: path,
+      CYC_GEMINI_MODE: mode,
+      GEMINI_API_KEY: "synthetic-key",
+      CYC_OUTSIDE_ENV: "exclude",
+    },
+  };
+}
+
+test("Gemini ACP resumes one session, handles live approvals, queues steering, and publishes locally", async () => {
+  using temp = fixture();
+  const settings = await geminiSettings(temp.path, "flow");
+  const repo = settings.repos.demo;
+  if (repo === undefined) throw new Error("Fixture repo is required.");
+  const dataDir = join(temp.path, "delos");
+  const cliPath = await token(temp.path, dataDir, "cli", "operator");
+  const motuPath = await token(temp.path, dataDir, "motu", "desk");
+  git(temp.path, "init", "--template=", "--quiet", repo.path);
+  git(
+    temp.path,
+    "init",
+    "--bare",
+    "--template=",
+    "--quiet",
+    repo.pushDestination,
+  );
+  await Bun.write(join(repo.path, "README.md"), "# Fixture\n");
+  await Bun.write(join(repo.path, ".env"), "secret=fixture\n");
+  git(repo.path, "add", ".");
+  git(repo.path, "commit", "-m", "Initial");
+  const original = git(repo.path, "rev-parse", "HEAD");
+
+  await using server = startDelos({ dataDir, port: 0 });
+  await using motu = await startMotu(
+    settings,
+    server.url,
+    (await Bun.file(motuPath).text()).trim(),
+  );
+  const connected = await connectDelos({ url: server.url, tokenFile: cliPath });
+  if (!connected.ok) throw new Error("Client authentication failed.");
+  using cli = connected.value;
+  expect(
+    (
+      await until(async () => {
+        const result = await cli.request({ type: "machines" });
+        if (result.ok && result.value.type === "machines")
+          return result.value.machines.find((machine) => machine.online);
+      })
+    ).capabilities,
+  ).toEqual({ gemini: geminiCapabilities });
+  const dispatch = {
+    type: "start",
+    agent: "gemini",
+    repo: "demo",
+    prompt: "fixture",
+  } as const;
+  expect(await cli.request({ ...dispatch, effort: "high" })).toMatchObject({
+    ok: false,
+    error: { code: "invalid" },
+  });
+  expect(await cli.request({ ...dispatch, model: "fixture" })).toMatchObject({
+    ok: false,
+    error: { code: "invalid" },
+  });
+  const started = await cli.request(dispatch);
+  if (!started.ok || started.value.type !== "work")
+    throw new Error("Fixture dispatch failed.");
+  const workId = started.value.work.id;
+  const events: EventRecord["event"][] = [];
+  expect(
+    (
+      await cli.subscribe({ workId }, ({ event }) => {
+        events.push(event);
+      })
+    ).ok,
+  ).toBe(true);
+  for (const [index, [question, text]] of (
+    [
+      ["First choice?", "A"],
+      ["How should I continue?", "go"],
+    ] as const
+  ).entries()) {
+    const decision = await until(
+      () => events.filter((event) => event.type === "needsDecision")[index],
+    );
+    if (decision.type !== "needsDecision")
+      throw new Error("Missing Gemini decision.");
+    expect(decision.question).toBe(question);
+    expect(
+      await cli.request({
+        type: "answerDecision",
+        workId,
+        decisionId: decision.decisionId,
+        text,
+      }),
+    ).toMatchObject({ ok: true });
+  }
+  for (const [index, answer] of (["allow", "deny"] as const).entries()) {
+    const approval = await until(
+      () => events.filter((event) => event.type === "needsApproval")[index],
+    );
+    if (approval.type !== "needsApproval")
+      throw new Error("Missing Gemini approval.");
+    expect(approval).toMatchObject({
+      pausable: false,
+      action: { kind: "shell", command: expect.stringContaining("curl") },
+    });
+    expect(
+      await cli.request({
+        type: "answerApproval",
+        workId,
+        approvalId: approval.approvalId,
+        answer,
+      }),
+    ).toMatchObject({ ok: true });
+  }
+  await until(async () =>
+    (await Bun.file(join(temp.path, "gemini-ready")).exists())
+      ? true
+      : undefined,
+  );
+  expect(
+    await cli.request({ type: "send", workId, text: "queued steer" }),
+  ).toMatchObject({ ok: true });
+  await Bun.write(join(temp.path, "gemini-steer"), "go");
+  const completed = await until(() =>
+    events.find((event) => event.type === "completed"),
+  );
+  if (completed.type !== "completed")
+    throw new Error("Missing Gemini completion.");
+  const commit = git(
+    temp.path,
+    "--git-dir",
+    repo.pushDestination,
+    "rev-parse",
+    `refs/heads/cyclades/${workId}`,
+  );
+  expect(completed.output.commit).toBe(commit);
+  expect(commit).not.toBe(original);
+  expect(git(repo.path, "rev-parse", "HEAD")).toBe(original);
+  expect(events.filter((event) => event.type === "needsApproval")).toHaveLength(
+    2,
+  );
+  expect(events).toContainEqual({
+    type: "toolCall",
+    workId,
+    tool: "Read",
+    summary: "Read README.md",
+  });
+  expect(events).toContainEqual({
+    type: "usage",
+    workId,
+    inputTokens: 7,
+    outputTokens: 4,
+  });
+  expect(events.filter((event) => event.type === "started")).toHaveLength(1);
+  await motu[Symbol.asyncDispose]();
+  await deadChild(join(temp.path, "gemini-pid"));
+});
+
+test.each([
+  "pre-hook",
+  "pre-mcp",
+  "pre-plugins",
+  "mutate",
+  "exit",
+  "stop",
+  "dispose",
+  "kill",
+  "bad-json",
+  "bad-frame",
+  "bad-tool",
+] as const)(
+  "Gemini ACP handles %s without publishing or leaking its child",
+  async (mode) => {
+    using temp = fixture();
+    const settings = await geminiSettings(temp.path, mode);
+    const workId = WorkIdSchema.parse(crypto.randomUUID());
+    const events: ExecutionEvent[] = [];
+    const preflight = mode.startsWith("pre-");
+    const blocked =
+      mode === "pre-hook"
+        ? "hooks.json"
+        : mode === "pre-mcp"
+          ? "mcp_config.json"
+          : "plugins/fixture";
+    if (preflight) await Bun.write(join(temp.path, ".agents", blocked), "{}");
+    let attemptedPublish = false;
+    const reasons: (string | undefined)[] = [];
+    await using motu = createMotu(settings, {
+      async prepare() {
+        return {
+          path: temp.path,
+          branch: `cyclades/${workId}`,
+          base: "fixture",
+          gitMetadata: [],
+          gitWritable: [],
+          tracked: [],
+        };
+      },
+      async publish() {
+        attemptedPublish = true;
+        throw new Error("Blocked work must never publish.");
+      },
+      async audit(_workId, entry) {
+        reasons.push(entry.reason);
+      },
+      adapters: {
+        claude: undefined,
+        codex: undefined,
+        gemini: {
+          capabilities: geminiCapabilities,
+          create: createGeminiSession.bind(undefined, {
+            untrustedAgentFiles,
+            isSecretEnvName,
+            shellPathWords,
+            parseOutput: parseGeminiOutput,
+          }),
+        },
+      },
+    });
+    motu.onReport(() => {
+      const report = motu.peek();
+      if (report === undefined) return;
+      events.push(report.event);
+      motu.acknowledge(report, true);
+    });
+    motu.command({
+      jsonrpc: "2.0",
+      method: "exec.start",
+      params: {
+        workId,
+        agent: "gemini",
+        repo: "demo",
+        prompt: "fixture",
+        motuSeq: 0,
+      },
+    });
+    if (preflight || mode === "mutate" || mode.startsWith("bad-")) {
+      expect(
+        await until(() => events.find((event) => event.type === "failed")),
+      ).toMatchObject({ reason: "executionError" });
+      expect(events.every((event) => event.type !== "needsApproval")).toBe(
+        true,
+      );
+      if (preflight || mode === "mutate")
+        expect(reasons).toContain(
+          "Untrusted Gemini workspace contains executable agent configuration.",
+        );
+      if (preflight) {
+        expect(await Bun.file(join(temp.path, "gemini-pid")).exists()).toBe(
+          false,
+        );
+        expect(events.every((event) => event.type !== "started")).toBe(true);
+      } else await deadChild(join(temp.path, "gemini-pid"));
+    } else {
+      expect(
+        await until(() =>
+          events.find((event) => event.type === "needsApproval"),
+        ),
+      ).toMatchObject({ pausable: false });
+      if (mode === "exit") {
+        await Bun.write(join(temp.path, "gemini-exit"), "go");
+        expect(
+          await until(() => events.find((event) => event.type === "failed")),
+        ).toMatchObject({ reason: "interrupted" });
+      } else if (mode === "dispose") {
+        await motu[Symbol.asyncDispose]();
+      } else {
+        motu.command({
+          jsonrpc: "2.0",
+          method: "exec.stop",
+          params: { workId, motuSeq: 2 },
+        });
+        expect(events.at(-1)?.type).toBe("stopped");
+      }
+      await deadChild(join(temp.path, "gemini-pid"));
+      if (mode !== "exit") {
+        expect(await Bun.file(join(temp.path, "gemini-cancel")).text()).toBe(
+          "seen",
+        );
+        expect(
+          await Bun.file(join(temp.path, "gemini-cancelled-approval")).text(),
+        ).toBe("seen");
+      }
+      if (mode === "kill")
+        expect(await Bun.file(join(temp.path, "gemini-term")).text()).toBe(
+          "seen",
+        );
+    }
+    expect(attemptedPublish).toBe(false);
+  },
+);

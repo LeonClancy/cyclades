@@ -114,6 +114,21 @@ function words(command: string) {
   return { sections, dynamic, incomplete: quote !== undefined || escaped };
 }
 
+export function shellPathWords(command: string): string[] {
+  return words(command).sections.flatMap((section) =>
+    section.flatMap((token, index) => {
+      const value = token.replace(/^(?:--?[\w-]+=|[<>]+)/, "");
+      if (value.startsWith("file://")) return [value.slice("file://".length)];
+      if (index === 0 && /^\/(?:usr\/)?bin\/[\w.-]+$/.test(value)) return [];
+      return value === ".." ||
+        /^\.(?:\*|(?:git|env)(?:[.*?[]|$))/i.test(value) ||
+        (value.includes("/") && !value.includes("://"))
+        ? [value]
+        : [];
+    }),
+  );
+}
+
 function head(section: string[]) {
   let offset = 0;
   for (const token of section) {

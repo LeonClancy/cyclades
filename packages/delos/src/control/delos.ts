@@ -108,21 +108,25 @@ export function createDelos(store: Store) {
     command: Extract<ClientCommand, { type: "start" }>,
     origin: WorkOrigin,
   ): Result {
-    const target = dispatchTarget(
-      machines(),
-      command.profile?.machine ?? command.machine,
-      command.repo,
-    );
-    if (!target.ok) return target;
     const { repo, prompt, limits, profile } = command;
     const agent = profile?.agent ?? command.agent;
-    if (target.value.capabilities[agent] === undefined) {
-      return failure("invalid", "Agent is unavailable on this machine.");
-    }
+    const model = command.model ?? profile?.model;
+    const effort = command.effort ?? profile?.effort;
+    const target = dispatchTarget(
+      machines(),
+      profile?.machine ?? command.machine,
+      repo,
+      agent,
+      model,
+      effort,
+    );
+    if (!target.ok) return target;
     const work: Work = {
       id: WorkIdSchema.parse(crypto.randomUUID()),
       machineId: target.value.id,
       agent,
+      model: model ?? null,
+      effort: effort ?? null,
       repo,
       state: "running",
       origin,
@@ -132,6 +136,8 @@ export function createDelos(store: Store) {
       type: "start",
       workId: work.id,
       agent,
+      model,
+      effort,
       repo,
       prompt,
       limits,

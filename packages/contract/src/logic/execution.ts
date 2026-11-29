@@ -15,6 +15,14 @@ export type ApprovalId = z.infer<typeof ApprovalIdSchema>;
 export type DecisionId = z.infer<typeof DecisionIdSchema>;
 
 export const AgentSchema = z.enum(["claude", "codex", "gemini"]);
+export type Agent = z.infer<typeof AgentSchema>;
+export const EffortSchema = z.enum(["off", "low", "medium", "high"]);
+export type Effort = z.infer<typeof EffortSchema>;
+export const ModelNameSchema = z
+  .string()
+  .regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$/);
+export type ModelName = z.infer<typeof ModelNameSchema>;
+
 export const CapabilitiesSchema = z.strictObject({
   auditAllToolCalls: z.boolean(),
   pausableApproval: z.boolean(),
@@ -26,6 +34,8 @@ export const CapabilitiesSchema = z.strictObject({
   usage: z.enum(["full", "partial", "none"]),
   isolation: z.literal("builtin-sandbox"),
   web: z.boolean().optional(),
+  effort: z.boolean().optional(),
+  models: z.array(ModelNameSchema).optional(),
 });
 export const LimitsSchema = z.strictObject({
   maxTurns: z.int().positive().optional(),
@@ -35,6 +45,8 @@ export const DefaultLimits = { maxTurns: 15, maxBudgetUsd: 0.5 } as const;
 export const WorkProfileSchema = z.strictObject({
   machine: MachineNameSchema.optional(),
   agent: AgentSchema,
+  model: ModelNameSchema.optional(),
+  effort: EffortSchema.optional(),
   tools: z.strictObject({ web: z.boolean() }),
   limits: LimitsSchema.required(),
 });
@@ -81,6 +93,8 @@ export const StartWorkSchema = z.strictObject({
   type: z.literal("start"),
   ...workFields,
   agent: AgentSchema,
+  model: ModelNameSchema.optional(),
+  effort: EffortSchema.optional(),
   prompt: z.string().min(1),
   limits: LimitsSchema.optional(),
   profile: WorkProfileSchema.optional(),

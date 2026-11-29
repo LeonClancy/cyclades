@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { runCyc } from "../apps/cli/src/control/cyc";
+import { readOptions } from "../apps/cli/src/io/options";
 import { showEvent } from "../apps/cli/src/io/terminal";
 import {
   DecisionIdSchema,
@@ -8,6 +9,27 @@ import {
   WorkIdSchema,
 } from "../packages/contract/src/main";
 import type { DelosClient } from "../packages/delos/src/io/client";
+
+test("cyc rejects malformed agent, model and effort flags before connecting", async () => {
+  for (const [flag, value] of [
+    ["--agent", "other"],
+    ["--model", "invalid model"],
+    ["--effort", "max"],
+  ] as const) {
+    await expect(
+      readOptions([
+        "--config",
+        "/unused",
+        "start",
+        "--repo",
+        "demo",
+        "prompt",
+        flag,
+        value,
+      ]),
+    ).rejects.toThrow("Invalid");
+  }
+});
 
 test("cyc strips terminal controls from agent event text when printing", () => {
   const output = spyOn(process.stdout, "write").mockReturnValue(true);

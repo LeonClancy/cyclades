@@ -15,5 +15,9 @@
   "deniedPaths": [],
   "allowedDomains": ["registry.npmjs.org", "pypi.org"],
   "allowWeb": true,
-  "approvalTimeoutMs": 1800000
+  "agents": {
+    "claude": { "enabled": true },
+    "codex": { "enabled": false },
+    "gemini": { "enabled": false }
+  }
 }

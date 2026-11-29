@@ -20,6 +20,18 @@
         "zod": "4.6.7",
       },
     },
+    "apps/telegram": {
+      "name": "@cyclades/telegram",
+      "dependencies": {
+        "@cyclades/contract": "workspace:*",
+        "@cyclades/delos": "workspace:*",
+        "drizzle-orm": "0.45.4",
+        "zod": "4.6.7",
+      },
+      "devDependencies": {
+        "drizzle-kit": "0.31.11",
+      },
+    },
     "packages/contract": {
       "name": "@cyclades/contract",
       "dependencies": {
@@ -98,6 +110,8 @@
     "@cyclades/delos": ["@cyclades/delos@workspace:packages/delos"],
 
     "@cyclades/motu": ["@cyclades/motu@workspace:packages/motu"],
+
+    "@cyclades/telegram": ["@cyclades/telegram@workspace:apps/telegram"],
 
     "@drizzle-team/brocli": ["@drizzle-team/brocli@0.10.2", "", {}, "sha512-z33Il7l5dKjUgGULTqBsQBQwckHh5AbIuxhdsIxDDiZAzBOrZO6q9ogcWC65kU382AfynTfgNumVcNIjuIua6w=="],
 

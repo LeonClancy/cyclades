@@ -2,6 +2,7 @@ import type {
   ClientInput,
   EventRecord,
   Result,
+  Work,
   WorkId,
 } from "@cyclades/contract";
 import type { connectDelos, DelosClient } from "@cyclades/delos/client";
@@ -21,7 +22,14 @@ type Question = Extract<
   { type: "needsDecision" | "needsApproval" }
 >;
 type Request = Parameters<DelosClient["request"]>[0];
-export type Command = Request | { type: "watch"; workId: WorkId | undefined };
+export type Command =
+  | Request
+  | { type: "show"; workId: WorkId }
+  | { type: "watch"; workId: WorkId | undefined };
+
+function workSummary(work: Work) {
+  return `${work.id} ${work.repo} ${work.state} agent=${work.agent} model=${work.model ?? "default"} effort=${work.effort ?? "default"}`;
+}
 
 function printResult(
   result: Result,
@@ -35,21 +43,22 @@ function printResult(
   const value = result.value;
   switch (value.type) {
     case "machines":
-      for (const machine of value.machines)
+      for (const machine of value.machines) {
         ports.print(
           machine.name +
             (machine.online ? " online " : " offline ") +
             machine.repos.join(", "),
         );
+        for (const [agent, capabilities] of Object.entries(
+          machine.capabilities,
+        ))
+          ports.print(`  ${agent} ${JSON.stringify(capabilities)}`);
+      }
       break;
     case "works":
       for (const work of value.works)
         ports.print(
-          work.id +
-            " " +
-            work.repo +
-            " " +
-            work.state +
+          workSummary(work) +
             (["awaitingDecision", "awaitingApproval", "paused"].includes(
               work.state,
             )
@@ -59,9 +68,7 @@ function printResult(
       break;
     case "work":
       ports.print(
-        command.type === "start"
-          ? value.work.id
-          : `${value.work.id} ${value.work.state}`,
+        command.type === "start" ? value.work.id : workSummary(value.work),
       );
       break;
     case "events":
@@ -93,6 +100,13 @@ export async function runCyc(
       return false;
     }
     using client = connected.value;
+    if (command.type === "show") {
+      const status = { type: "status", workId: command.workId } as const;
+      if (!printResult(await client.request(status, signal), status, ports))
+        return false;
+      const history = { type: "events", workId: command.workId } as const;
+      return printResult(await client.request(history, signal), history, ports);
+    }
     return printResult(await client.request(command, signal), command, ports);
   }
 

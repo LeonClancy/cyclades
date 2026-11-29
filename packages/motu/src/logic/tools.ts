@@ -15,7 +15,7 @@ export type ToolDecision = {
   reason: string;
 };
 export function decideTool(
-  call: ToolCall,
+  call: Omit<ToolCall, "id">,
   tools: string[],
   cwd: string,
 ): ToolDecision {
@@ -47,7 +47,7 @@ export function decideTool(
 }
 
 export function toolSummary(
-  call: ToolCall,
+  call: Omit<ToolCall, "id">,
   tools: string[],
   secrets: string[],
 ): string {

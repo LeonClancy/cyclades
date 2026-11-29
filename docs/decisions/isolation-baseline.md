@@ -4,7 +4,7 @@
 
 ## 背景
 
-核心思想第 5、6 條要求內容與憑證留在原地。[agent-loop-and-capabilities.md](../research/agent-loop-and-capabilities.md) 查到，各家在預設設定下都做不到：sandbox 只包 shell，子程序繼承環境變數，家目錄可讀，repo 內會執行的設定可能在信任前就生效。這份決策定出 motu 啟動 agent 時一律套用的基準。內容依 2026-11-27 與使用者逐題確認的六個選擇。
+核心思想第 5、6 條要求內容與憑證留在原地。前期查證顯示，各家在預設設定下都做不到：sandbox 只包 shell，子程序繼承環境變數，家目錄可讀，repo 內會執行的設定可能在信任前就生效。這份決策定出 motu 啟動 agent 時一律套用的基準。內容依 2026-11-27 與使用者逐題確認的六個選擇。
 
 原則：**先把能給的東西限制住，需要時再一項一項放寬**，放寬的設定寫在每台機器自己的設定檔，不寫在 repo 裡。
 
@@ -61,7 +61,7 @@
 
 - Claude：`settingSources` 不含 `project`；白名單內的 repo 才加回。
 - Codex：專案維持未信任，專案層 config、hooks、rules 不生效。
-- Gemini：**未信任資料夾的 `.agents/hooks.json` 與 `.agents/mcp_config.json` 會直接執行**，`--include-default-customizations=false` 擋不住（2026-11-27 spike，見 `docs/reports/agy-acp-spike.md`）。對策（2026-11-27 與使用者確認）：Gemini 多半是其他 agent 派出的子 agent，由 motu 在派發時用程式掃描，不交給派發的 agent 判斷：
+- Gemini：**未信任資料夾的 `.agents/hooks.json` 與 `.agents/mcp_config.json` 會直接執行**，`--include-default-customizations=false` 擋不住（2026-11-27 實測確認）。對策（2026-11-27 與使用者確認）：由 motu 在派發時用程式掃描，不交給派發的 agent 判斷：
   - 派發前：repo 不在信任白名單時，只要有 `.agents/hooks.json`、`.agents/mcp_config.json` 或 `.agents/plugins/`，就拒絕啟動 Gemini，並把原因回報給派發的一方，由它改派其他 agent。
   - 每回合結束後：重新掃描；發現新出現的上述設定（agent 自己寫入），停止工作並送出 `failed`，不再 resume。
   - 派發的 agent 可以參考掃描結果，但安全判斷以 motu 的掃描為準，因為派發的 agent 本身也會讀到 repo 內容，可能被 prompt injection 影響。
@@ -80,9 +80,9 @@
 
 ### 7. 工具：白名單、核准策略與流出內容（2026-11-28 補充）
 
-依據 `docs/research/agent-loop-and-capabilities.md` 與 2026-11-28 的兩份工具設計調查（公開 repo 與規格），與使用者逐題確認。
+依據各家 SDK 行為查證與 2026-11-28 工具設計調查，與使用者逐題確認。
 
-- **執行工作的 agent 只用各家內建工具**，Cyclades 不替它們做自訂工具。需求決策用回合結束的結構化輸出，核准用 hook，push 由 motu 代為執行。自訂工具只留給之後的對話 agent 與 kybernetes，而且工具清單裡不放核准工具，delos 也依 token 角色拒絕。
+- **執行工作的 agent 使用各家內建工具**；自製的跨廠家工具統一放在獨立 repo（`cyclades-tools`），以獨立行程的 MCP server 掛載給 SDK，工具所需的外部憑證（例如社群平台 cookie、API key）留在工具箱行程內，不進入 agent 環境。需求決策用回合結束的結構化輸出，核准用 hook，push 由 motu 代為執行。自訂控制面工具只留給之後的對話與 kybernetes 角色，且工具清單不放核准工具，delos 也依 token 角色拒絕。
 - **工具用白名單開放**：Claude 用 `tools` 選項明確列出，預設 `Read`、`Edit`、`Write`、`Glob`、`Grep`、`Bash`（2026-11-28 實測 SDK 0.3.332 不會提供明確傳入的 `TodoWrite`，先從預設移除）。有設結構化輸出時，SDK 會多提供 `StructuredOutput`，啟動比對時只允許多出這一個。SDK 改版新增的工具預設不開。`PreToolUse` hook 再檢查一次，不在白名單上的工具一律拒絕；hook 設 `onFailure: "block"`，hook 出錯時不放行。工作啟動時比對 SDK 回報的實際工具清單，跟白名單不一致就不啟動，回報 `failed`。
 - **上網工具**（`WebFetch`、`WebSearch`）預設不放進白名單，任務需要時才放：派工時明確指定（之後由 kybernetes 判斷），或 agent 執行中提出能力要求、經同意後加入。機器設定檔可以整台或針對單一 repo 關掉。
 - **工具開關只寫在每台機器的設定檔**，可針對單一 repo 調整；repo 自己不能放寬。

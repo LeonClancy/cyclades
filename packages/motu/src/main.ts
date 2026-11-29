@@ -1,21 +1,71 @@
 import { createMotu } from "./control/motu";
-import type { MotuPorts, MotuSettings } from "./control/ports";
-import { createClaudeSession } from "./io/adapters/claude/session";
+import type { AdapterFactory, MotuPorts, MotuSettings } from "./control/ports";
+import {
+  claudeCapabilities,
+  createClaudeSession,
+} from "./io/adapters/claude/session";
+import {
+  codexCapabilities,
+  createCodexSession,
+} from "./io/adapters/codex/session";
+import {
+  createGeminiSession,
+  geminiCapabilities,
+} from "./io/adapters/gemini/session";
 import { openAudit } from "./io/audit";
 import { readMotuConfig } from "./io/config";
 import { linkDelos } from "./io/delos";
 import { prepareWorktree, pushWorktree } from "./io/git";
+import { parseGeminiOutput } from "./logic/gemini";
+import {
+  claudeEffortOptions,
+  codexEffort,
+  isSecretEnvName,
+  untrustedAgentFiles,
+} from "./logic/isolation";
+import { shellPathWords } from "./logic/shell";
 
 export async function startMotu(
   settings: MotuSettings,
   url: string,
   token: string,
-  session: MotuPorts["session"] = createClaudeSession,
+  adapters?: AdapterFactory | Partial<MotuPorts["adapters"]>,
 ) {
   const stop = new AbortController();
   const audit = await openAudit(settings.dataDir);
   const motu = createMotu(settings, {
-    session,
+    adapters: {
+      claude:
+        settings.agents === undefined || settings.agents.claude?.enabled
+          ? {
+              create:
+                typeof adapters === "function"
+                  ? adapters
+                  : createClaudeSession.bind(undefined, claudeEffortOptions),
+              capabilities: claudeCapabilities,
+            }
+          : undefined,
+      codex:
+        settings.agents?.codex?.enabled === true
+          ? {
+              create: createCodexSession.bind(undefined, codexEffort),
+              capabilities: codexCapabilities,
+            }
+          : undefined,
+      gemini:
+        settings.agents?.gemini?.enabled === true
+          ? {
+              create: createGeminiSession.bind(undefined, {
+                untrustedAgentFiles,
+                isSecretEnvName,
+                shellPathWords,
+                parseOutput: parseGeminiOutput,
+              }),
+              capabilities: geminiCapabilities,
+            }
+          : undefined,
+      ...(typeof adapters === "function" ? undefined : adapters),
+    },
     audit: audit.write,
     prepare: (repo, workId, signal) =>
       prepareWorktree(settings.dataDir, repo, workId, signal),

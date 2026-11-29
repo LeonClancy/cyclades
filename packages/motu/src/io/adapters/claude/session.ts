@@ -6,14 +6,32 @@ import {
   query,
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
+import type { Effort } from "@cyclades/contract";
 import { z } from "zod";
 import type {
+  MotuPorts,
   Session,
   SessionSettings,
   ToolCall,
   Turn,
   TurnResult,
 } from "../../../control/ports";
+
+export const claudeCapabilities = {
+  auditAllToolCalls: true,
+  pausableApproval: true,
+  steer: true,
+  resume: true,
+  fork: false,
+  structuredOutput: true,
+  contextInjection: true,
+  usage: "full",
+  isolation: "builtin-sandbox",
+  web: true,
+  effort: true,
+} as const satisfies NonNullable<
+  MotuPorts["adapters"]["claude"]
+>["capabilities"];
 
 const StructuredOutput = z.discriminatedUnion("status", [
   z.object({ status: z.literal("done"), summary: z.string().min(1) }),
@@ -115,6 +133,9 @@ function userMessage(text: string): SDKUserMessage {
 }
 
 export function createClaudeSession(
+  effortOptions: (
+    effort: Effort | undefined,
+  ) => Pick<Options, "effort" | "thinking">,
   settings: SessionSettings,
   sdk: Sdk = query,
 ): Session {
@@ -203,13 +224,25 @@ export function createClaudeSession(
         `${tool}(/${path}/**)`,
       ]),
     );
+    const model = turn.model ?? settings.model;
     const options: Options = {
+      ...(model === undefined ? {} : { model }),
+      ...effortOptions(turn.effort ?? settings.effort),
+      ...(settings.binaryPath === undefined
+        ? {}
+        : { pathToClaudeCodeExecutable: settings.binaryPath }),
       cwd: worktree.path,
       ...(sessionId === undefined ? {} : { resume: sessionId }),
       tools,
       settingSources: trusted ? ["project"] : [],
       strictMcpConfig: true,
-      env: { ...environment, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1" },
+      env: {
+        ...environment,
+        ...(settings.configDir === undefined
+          ? {}
+          : { CLAUDE_CONFIG_DIR: settings.configDir }),
+        CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
+      },
       abortController: sdkAbort,
       permissionMode: "dontAsk",
       allowedTools: tools.filter((tool) => tool !== "Bash"),

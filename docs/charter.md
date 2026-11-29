@@ -2,7 +2,7 @@
 
 狀態：立項中（2026-11-25）
 
-本文件只寫核心思想：這個工具存在的理由，以及它不管長成什麼樣子都不能違反的原則。具體的使用情境放在 [scenarios.md](scenarios.md)，怎麼做放在 [research/](research/) 與 [decisions/](decisions/)，還沒決定的事放在 [open-questions.md](open-questions.md)。這些文件可以隨時改寫，本文件只在核心思想改變時才改。
+本文件只寫核心思想：這個工具存在的理由，以及它不管長成什麼樣子都不能違反的原則。架構與設計決定放在 [decisions/](decisions/)，開發計畫放在 [plans/](plans/)，還沒決定的事放在 [open-questions.md](open-questions.md)。這些文件可以隨時改寫，本文件只在核心思想改變時才改。
 
 ## 一句話
 
@@ -53,5 +53,3 @@ Cyclades 要把機器之間的這道邊界拿掉。
 | 朋友的兩個專案 | 只當設計參考，見 [decisions/friend-projects-as-references.md](decisions/friend-projects-as-references.md) |
 | 各家 SDK 與 ACP | 驅動 agent 的官方介面 |
 | CI runner（GitHub Actions、Buildkite、Nomad） | 節點主動外連、能力宣告、心跳與租約 |
-
-詳細比較見 [research/multi-machine-agent-control-plane.md](research/multi-machine-agent-control-plane.md)。

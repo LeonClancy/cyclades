@@ -21,11 +21,36 @@ test("dispatch checks machine ambiguity, online state and repo registration", ()
   const machine: Machine = {
     id: MachineIdSchema.parse(crypto.randomUUID()),
     name: "desk",
-    capabilities: {},
+    capabilities: {
+      claude: {
+        auditAllToolCalls: true,
+        pausableApproval: true,
+        steer: true,
+        resume: true,
+        fork: false,
+        structuredOutput: true,
+        contextInjection: true,
+        usage: "full",
+        isolation: "builtin-sandbox",
+      },
+      codex: {
+        auditAllToolCalls: true,
+        pausableApproval: false,
+        steer: true,
+        resume: true,
+        fork: false,
+        structuredOutput: true,
+        contextInjection: true,
+        usage: "full",
+        isolation: "builtin-sandbox",
+        effort: false,
+        models: ["vendor/model"],
+      },
+    },
     online: true,
     repos: ["project"],
   };
-  expect(dispatchTarget([machine], undefined, "project")).toEqual({
+  expect(dispatchTarget([machine], undefined, "project", "claude")).toEqual({
     ok: true,
     value: machine,
   });
@@ -34,12 +59,52 @@ test("dispatch checks machine ambiguity, online state and repo registration", ()
       [machine, { ...machine, name: "other" }],
       undefined,
       "project",
+      "claude",
     ).ok,
   ).toBe(false);
   expect(
-    dispatchTarget([{ ...machine, online: false }], "desk", "project").ok,
+    dispatchTarget([{ ...machine, online: false }], "desk", "project", "claude")
+      .ok,
   ).toBe(false);
-  expect(dispatchTarget([machine], "desk", "other").ok).toBe(false);
+  expect(dispatchTarget([machine], "desk", "other", "claude").ok).toBe(false);
+  expect(
+    dispatchTarget([machine], undefined, "project", "gemini"),
+  ).toMatchObject({
+    ok: false,
+    error: { code: "invalid", message: expect.stringContaining("Agent") },
+  });
+  expect(
+    dispatchTarget(
+      [machine],
+      undefined,
+      "project",
+      "claude",
+      "new-model",
+      "off",
+    ).ok,
+  ).toBe(true);
+  expect(
+    dispatchTarget([machine], undefined, "project", "codex", "vendor/model").ok,
+  ).toBe(true);
+  expect(
+    dispatchTarget(
+      [machine],
+      undefined,
+      "project",
+      "codex",
+      "vendor/model",
+      "off",
+    ),
+  ).toMatchObject({
+    ok: false,
+    error: { code: "invalid", message: expect.stringContaining("effort") },
+  });
+  expect(
+    dispatchTarget([machine], undefined, "project", "codex", "other"),
+  ).toMatchObject({
+    ok: false,
+    error: { code: "invalid", message: expect.stringContaining("Model") },
+  });
 });
 
 test("roles can only call their own methods", () => {
@@ -93,6 +158,8 @@ test("continuation and recovery enforce the work rules", () => {
     repo: "project",
     agent: "claude",
     state: "completed",
+    model: null,
+    effort: null,
     origin: null,
   };
   const active: Work = {

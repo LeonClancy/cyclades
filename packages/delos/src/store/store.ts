@@ -6,6 +6,7 @@ import {
   type DecisionId,
   type EventRecord,
   EventRecordSchema,
+  isTerminal,
   type Machine,
   type MachineId,
   MachineSchema,
@@ -124,18 +125,25 @@ export function openStore(path: string) {
       bot: string,
       account: Actor["account"] | undefined,
     ) {
-      database
-        .delete(identityBindings)
-        .where(
-          and(
-            eq(identityBindings.channel, channel),
-            eq(identityBindings.bot, bot),
-            account === undefined
-              ? undefined
-              : eq(identityBindings.account, account),
-          ),
-        )
-        .run();
+      database.transaction((transaction) => {
+        // Pairing codes are exclusively for the Telegram channel.
+        transaction
+          .delete(pairingCodes)
+          .where(and(eq(pairingCodes.bot, bot), eq(pairingCodes.used, false)))
+          .run();
+        transaction
+          .delete(identityBindings)
+          .where(
+            and(
+              eq(identityBindings.channel, channel),
+              eq(identityBindings.bot, bot),
+              account === undefined
+                ? undefined
+                : eq(identityBindings.account, account),
+            ),
+          )
+          .run();
+      });
     },
     register(machine: Machine): Machine {
       const { id, name, capabilities, repos } = machine;
@@ -250,11 +258,7 @@ export function openStore(path: string) {
             )
             .run();
         }
-        if (
-          event.type === "completed" ||
-          event.type === "failed" ||
-          event.type === "stopped"
-        ) {
+        if (isTerminal(state)) {
           transaction
             .update(questions)
             .set({ state: "closed" })

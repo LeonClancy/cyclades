@@ -1,4 +1,5 @@
 import {
+  AgentSchema,
   type ApprovalId,
   ApprovalIdSchema,
   DefaultLimits,
@@ -19,13 +20,14 @@ import {
 import { nextReport, pendingReplay, type Report } from "../logic/outbox";
 import { auditValue, cleanText } from "../logic/redaction";
 import { validWorkBranch } from "../logic/shell";
-import { decideTool, type ToolCall, toolSummary } from "../logic/tools";
+import { decideTool, toolSummary } from "../logic/tools";
 import type {
   Audit,
   MotuPorts,
   MotuSettings,
   Repo,
   Session,
+  Turn,
   TurnResult,
   Worktree,
 } from "./ports";
@@ -37,7 +39,11 @@ type Stage =
   | "approval"
   | "completed"
   | "terminal";
-type Pending = { id: ApprovalId; type: "tool" | "web" };
+type PendingApproval =
+  | { type: "tool" | "web" }
+  | { type: "live"; reply: PromiseWithResolvers<"allow" | "deny"> };
+type ApprovalAction = Parameters<Turn["onApproval"]>[0];
+type FinalEvent = Extract<ExecutionEvent, { type: "completed" | "failed" }>;
 type Work = {
   id: WorkId;
   repo: Repo;
@@ -47,7 +53,10 @@ type Work = {
   limits: WorkProfile["limits"];
   worktree: Worktree | undefined;
   session: Session | undefined;
-  approval: Pending | undefined;
+  options: Pick<WorkProfile, "model" | "effort">;
+  pausableApproval: boolean;
+  supportsWeb: boolean;
+  approval: (PendingApproval & { id: ApprovalId }) | undefined;
   pendingText: string[];
   abort: AbortController;
   task: Promise<void>;
@@ -56,18 +65,6 @@ type Work = {
 function isActive(work: Work) {
   return work.stage !== "terminal" && !work.abort.signal.aborted;
 }
-
-const capability = {
-  auditAllToolCalls: true,
-  pausableApproval: true,
-  steer: true,
-  resume: true,
-  fork: false,
-  structuredOutput: true,
-  contextInjection: true,
-  usage: "full",
-  isolation: "builtin-sandbox",
-} as const;
 
 export function createMotu(settings: MotuSettings, ports: MotuPorts) {
   const works = new Map<WorkId, Work>();
@@ -98,16 +95,42 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
     emit({ type: "failed", workId: id, reason: "executionError" }, confirmed);
   }
 
+  async function close(work: Work, interrupt = false) {
+    work.stage = "terminal";
+    work.abort.abort();
+    const pending = work.approval;
+    work.approval = undefined;
+    if (pending?.type === "live")
+      pending.reply.reject(work.abort.signal.reason);
+    const session = work.session;
+    work.session = undefined;
+    if (session === undefined) return;
+    try {
+      if (interrupt) {
+        await session
+          .interrupt()
+          .catch(() => console.warn("motu: session interrupt failed"));
+      }
+    } finally {
+      try {
+        const dispose = session[Symbol.asyncDispose];
+        if (dispose === undefined) session[Symbol.dispose]();
+        else await dispose.call(session);
+      } catch {
+        console.warn("motu: session disposal failed");
+      }
+    }
+  }
+
   function launch(work: Work, action: () => Promise<void>) {
     work.task = action().catch(async () => {
       if (!isActive(work)) return;
       console.error("motu: work failed");
-      work.stage = "terminal";
-      work.session?.[Symbol.dispose]();
-      emit({ type: "failed", workId: work.id, reason: "executionError" });
-      await audit(work.id, { kind: "finished" }).catch(() =>
-        console.error("motu: audit write failed"),
-      );
+      await finish(work, {
+        type: "failed",
+        workId: work.id,
+        reason: "executionError",
+      });
     });
   }
 
@@ -130,12 +153,19 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
     }
     work.stage = "running";
     const tools = enabledTools(work.web, work.repo.disabledTools);
+    function markStarted() {
+      if (!isActive(work) || work.started) return;
+      work.started = true;
+      emit({ type: "started", workId: id });
+    }
     const running = session.run({
       text,
+      ...work.options,
       tools,
       limits,
       ...(answer === undefined ? {} : { answer }),
       signal: work.abort.signal,
+      onStarted: markStarted,
       async onTools(actual) {
         await audit(id, {
           kind: "tools",
@@ -144,10 +174,7 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
           ),
         });
         if (!isActive(work) || !toolsMatch(tools, actual, true)) return false;
-        if (!work.started) {
-          work.started = true;
-          emit({ type: "started", workId: id });
-        }
+        markStarted();
         return true;
       },
       async onTool(call, replay, denyReason) {
@@ -177,6 +204,7 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
         });
         if (
           isActive(work) &&
+          work.stage === "running" &&
           work.started &&
           call.tool !== "StructuredOutput"
         ) {
@@ -191,6 +219,17 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
           ? { kind: "deny", reason: "Work stopped." }
           : outcome;
       },
+      onApproval(action, reason) {
+        if (
+          !isActive(work) ||
+          work.stage !== "running" ||
+          work.pausableApproval
+        )
+          return Promise.reject(new Error("Live approval is unavailable."));
+        const reply = Promise.withResolvers<"allow" | "deny">();
+        askApproval(work, { type: "live", reply }, action, reason);
+        return reply.promise;
+      },
       onUsage(usage, turns) {
         limits.maxTurns -= turns;
         limits.maxBudgetUsd -= usage.costUsd ?? 0;
@@ -198,52 +237,78 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
       },
     });
     for (const pending of work.pendingText.splice(0)) session.steer(pending);
-    const result = await running;
-    if (isActive(work)) await handleTurn(work, result);
+    const interrupted = { type: "failed", reason: "interrupted" } as const;
+    let result: TurnResult;
+    try {
+      const exited = session.exited;
+      result = await (exited === undefined
+        ? running
+        : Promise.race([
+            running,
+            exited.then(() => {
+              // Prevent an unhandled rejection if close() later rejects pending live approval.
+              void running.catch(() => {});
+              return interrupted;
+            }),
+          ]));
+    } catch (error) {
+      if (work.approval?.type !== "live") throw error;
+      result = interrupted;
+    }
+    if (isActive(work))
+      await handleTurn(
+        work,
+        work.approval?.type === "live" ? interrupted : result,
+      );
   }
 
-  async function finish(work: Work, event: ExecutionEvent) {
+  async function finish(work: Work, event: FinalEvent) {
+    if (event.type === "failed") {
+      if (!isActive(work)) return;
+      await close(work);
+      emit(event);
+      await audit(work.id, { kind: "finished" }).catch(() =>
+        console.error("motu: audit write failed"),
+      );
+      return;
+    }
     await audit(work.id, { kind: "finished" });
     if (!isActive(work)) return;
-    if (event.type === "completed") {
-      const text = work.pendingText.shift();
-      if (text !== undefined) {
-        await run(work, text);
-        return;
-      }
+    const text = work.pendingText.shift();
+    if (text !== undefined) {
+      await run(work, text);
+      return;
     }
-    work.stage = event.type === "completed" ? "completed" : "terminal";
-    if (work.stage === "terminal") work.session?.[Symbol.dispose]();
+    work.stage = "completed";
     emit(event);
   }
 
   function askApproval(
     work: Work,
-    type: Pending["type"],
-    call?: ToolCall,
-    reason?: string,
+    pending: PendingApproval,
+    action: ApprovalAction,
+    reason: string,
   ) {
     const approvalId = ApprovalIdSchema.parse(crypto.randomUUID());
-    const action =
-      type === "web"
-        ? ({ kind: "webAccess" } as const)
-        : ({
-            kind: "shell",
-            command: cleanText(call?.command ?? "", secrets),
-          } as const);
+    const { kind, command, path, domain, branch } = action;
+    const clean = (value: string | undefined) =>
+      value === undefined ? undefined : cleanText(value, secrets);
     work.stage = "approval";
-    work.approval = { id: approvalId, type };
+    work.approval = { ...pending, id: approvalId };
     emit({
       type: "needsApproval",
       workId: work.id,
       approvalId,
-      action,
-      pausable: true,
-      category: type === "web" ? "capability" : "irreversible",
-      reason: cleanText(
-        reason ?? call?.description ?? "External or irreversible shell action.",
-        secrets,
-      ),
+      action: {
+        kind,
+        command: clean(command),
+        path: clean(path),
+        domain: clean(domain),
+        branch: clean(branch),
+      },
+      pausable: pending.type !== "live",
+      category: kind === "webAccess" ? "capability" : "irreversible",
+      reason: cleanText(reason, secrets),
     });
   }
 
@@ -291,6 +356,7 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
       case "web":
         if (
           work.web ||
+          !work.supportsWeb ||
           !settings.allowWeb ||
           !work.repo.allowWeb ||
           !enabledTools(true, work.repo.disabledTools).some(
@@ -304,10 +370,28 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
           });
           return;
         }
-        askApproval(work, "web", undefined, result.reason);
+        askApproval(
+          work,
+          { type: "web" },
+          { kind: "webAccess" },
+          result.reason,
+        );
         return;
       case "deferred":
-        askApproval(work, "tool", result.call);
+        if (!work.pausableApproval) {
+          await finish(work, {
+            type: "failed",
+            workId,
+            reason: "executionError",
+          });
+          return;
+        }
+        askApproval(
+          work,
+          { type: "tool" },
+          { kind: "shell", command: result.call.command ?? "" },
+          result.call.description ?? "External or irreversible shell action.",
+        );
         return;
       case "failed":
         await finish(work, { ...result, workId });
@@ -328,16 +412,29 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
       const selected = Object.hasOwn(settings.repos, repo)
         ? settings.repos[repo]
         : undefined;
-      if (work !== undefined || selected === undefined || agent !== "claude") {
+      const adapter = ports.adapters[agent];
+      if (
+        work !== undefined ||
+        selected === undefined ||
+        adapter === undefined
+      ) {
         fail(workId, motuSeq);
         return;
       }
+      const agentConfig = settings.agents?.[agent];
+      const options = {
+        model: command.params.model ?? profile?.model ?? agentConfig?.model,
+        effort: command.params.effort ?? profile?.effort ?? agentConfig?.effort,
+      };
       const next: Work = {
         id: workId,
         repo: selected,
         stage: "preparing",
         started: false,
         approval: undefined,
+        pausableApproval: adapter.capabilities.pausableApproval,
+        supportsWeb: adapter.capabilities.web !== false,
+        options,
         web:
           profile?.tools.web === true && settings.allowWeb && selected.allowWeb,
         limits: {
@@ -367,7 +464,10 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
         if (!validWorkBranch(worktree.branch))
           throw new Error("Invalid work branch.");
         next.worktree = worktree;
-        next.session = ports.session({
+        next.session = adapter.create({
+          ...options,
+          binaryPath: agentConfig?.binaryPath,
+          configDir: agentConfig?.configDir,
           workId,
           worktree,
           environment,
@@ -379,6 +479,9 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
             [
               ...settings.deniedPaths,
               ...settings.privatePaths,
+              ...(agentConfig?.configDir === undefined
+                ? []
+                : [agentConfig.configDir]),
               `${settings.dataDir}/audit`,
             ],
             trackedEnvFiles(worktree.tracked),
@@ -410,17 +513,17 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
         return;
       case "exec.answerApproval": {
         const { approvalId, answer } = command.params;
-        if (work.stage !== "approval" || work.approval?.id !== approvalId) {
-          fail(workId, motuSeq);
-          return;
-        }
         const pending = work.approval;
-        work.approval = undefined;
+        if (work.stage !== "approval" || pending?.id !== approvalId) return;
         if (answer === "stop") {
           stop(work);
           return;
         }
-        if (pending.type === "web") {
+        work.approval = undefined;
+        if (pending.type === "live") {
+          work.stage = "running";
+          pending.reply.resolve(answer);
+        } else if (pending.type === "web") {
           if (answer === "allow") work.web = true;
           launch(work, () =>
             run(
@@ -443,33 +546,31 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
   }
 
   function stop(work: Work) {
-    work.stage = "terminal";
-    emit({ type: "stopped", workId: work.id });
     const previous = work.task;
+    const closed = close(work, true);
+    emit({ type: "stopped", workId: work.id });
     work.task = (async () => {
-      try {
-        await work.session
-          ?.interrupt()
-          .catch(() => console.warn("motu: session interrupt failed"));
-      } finally {
-        work.abort.abort();
-        work.session?.[Symbol.dispose]();
-        await previous;
-        await audit(work.id, { kind: "finished" }).catch(() =>
-          console.error("motu: audit write failed"),
-        );
-      }
+      await Promise.all([closed, previous]);
+      await audit(work.id, { kind: "finished" }).catch(() =>
+        console.error("motu: audit write failed"),
+      );
     })();
   }
 
-  const capabilities: Machine["capabilities"] = {
-    claude: {
-      ...capability,
-      web:
-        settings.allowWeb &&
-        Object.values(settings.repos).some((repo) => repo.allowWeb),
-    },
-  };
+  const capabilities: Machine["capabilities"] = {};
+  const web =
+    settings.allowWeb &&
+    Object.values(settings.repos).some((repo) => repo.allowWeb);
+  for (const agent of AgentSchema.options) {
+    const adapter = ports.adapters[agent];
+    if (adapter === undefined) continue;
+    capabilities[agent] = {
+      ...adapter.capabilities,
+      ...(adapter.capabilities.web === undefined
+        ? {}
+        : { web: adapter.capabilities.web && web }),
+    };
+  }
 
   return {
     command: handle,
@@ -500,11 +601,9 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
       wake = listener;
     },
     async [Symbol.asyncDispose]() {
-      for (const work of works.values()) {
-        work.abort.abort();
-        work.session?.[Symbol.dispose]();
-      }
-      await Promise.all([...works.values()].map((work) => work.task));
+      await Promise.all(
+        [...works.values()].flatMap((work) => [close(work, true), work.task]),
+      );
     },
   };
 }

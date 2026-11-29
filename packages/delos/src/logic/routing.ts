@@ -1,7 +1,10 @@
 import {
+  type Agent,
   type ClientCommand,
+  type Effort,
   isTerminal,
   type Machine,
+  type ModelName,
   type QuestionState,
   type Result,
   type Role,
@@ -41,6 +44,9 @@ export function dispatchTarget(
   machines: Machine[],
   name: string | undefined,
   repo: string,
+  agent: Agent,
+  model?: ModelName,
+  effort?: Effort,
 ) {
   const machine =
     name === undefined && machines.length === 1
@@ -52,6 +58,16 @@ export function dispatchTarget(
   if (!machine.online) return failure("offline", "Machine is offline.");
   if (!machine.repos.includes(repo))
     return failure("notFound", "Repo is not registered on this machine.");
+  const capability = machine.capabilities[agent];
+  if (capability === undefined)
+    return failure("invalid", "Agent is unavailable on this machine.");
+  if (effort !== undefined && capability.effort === false)
+    return failure("invalid", "Agent does not support effort on this machine.");
+  if (model !== undefined && capability.models?.includes(model) === false)
+    return failure(
+      "invalid",
+      "Model is unavailable for this agent on this machine.",
+    );
   return { ok: true, value: machine } as const;
 }
 

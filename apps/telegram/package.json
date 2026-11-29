@@ -1,0 +1,17 @@
+{
+  "name": "@cyclades/telegram",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "generate": "drizzle-kit generate --dialect sqlite --schema ./src/store/schema.ts --out ./src/store/migrations --breakpoints"
+  },
+  "dependencies": {
+    "@cyclades/contract": "workspace:*",
+    "@cyclades/delos": "workspace:*",
+    "drizzle-orm": "0.45.4",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "drizzle-kit": "0.31.11"
+  }
+}

@@ -4,7 +4,7 @@
 
 ## 背景
 
-motu 要透過 adapter 驅動各家 agent（核心思想第 7 條：外部工具只透過可替換的 adapter 接入）。[agent-loop-and-capabilities.md](../research/agent-loop-and-capabilities.md) 的查證顯示，adapter 離 loop 越近，能控制與觀察的越多；離得越遠，能力越不確定。原本的規劃是先做 Orca adapter，再用 Claude Agent SDK 做第二個 adapter 驗證契約。
+motu 要透過 adapter 驅動各家 agent（核心思想第 7 條：外部工具只透過可替換的 adapter 接入）。前期查證顯示，adapter 離 loop 越近，能控制與觀察的越多；離得越遠，能力越不確定。原本的規劃是先做 Orca adapter，再用 Claude Agent SDK 做第二個 adapter 驗證契約。2026-11-29 確認現階段先沿用三家訂閱制 SDK 自帶的 agent loop，將工程重心放在統一管理 SDK 生命週期、隔離邊界與參數控制。
 
 ## 決定
 
@@ -37,7 +37,7 @@ motu 要透過 adapter 驅動各家 agent（核心思想第 7 條：外部工具
 ## 要接受的風險
 
 - **app-server 官方標示 experimental、不支援 production workload。** 對策：鎖定 Codex 版本；協定相關程式碼全部集中在 Codex adapter 內，不外漏到契約。
-- **Codex 的核准要求行程存活**，沒有 `defer`。逾時策略（維持行程，或逾時 `decline` 後記成待辦）在執行層契約中決定。
+- **Codex 的核准要求行程存活**，沒有 `defer`。採無限等待直到本人回應，若行程異常結束或 motu 重啟則回報中斷（見 [execution-contract.md](execution-contract.md) 第 4 節）。
 - **`agy acp` 的能力尚未逐項驗證**，例如是否支援 ACP 的 `systemPrompt`、權限請求的形狀、sandbox 與環境變數的設定方式。本機 `agy` 1.5.15 已確認有 `acp` 子指令，並有 `--sandbox`、`--add-dir`、`--process-per-session` 等參數。實作 Gemini adapter 前要先做一次 spike。
 
 ## 被否決的選項

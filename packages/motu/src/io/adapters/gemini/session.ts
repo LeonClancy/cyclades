@@ -1,0 +1,620 @@
+import { lstat, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import type {
+  Session,
+  SessionSettings,
+  ToolCall,
+  ToolDecision,
+  Turn,
+  TurnResult,
+} from "../../../control/ports";
+import { spawnAcp } from "./acp";
+import {
+  ActionArgs,
+  type IncomingCall,
+  Initialize,
+  knownUpdates,
+  NewSession,
+  Permission,
+  PlainOutput,
+  Prompt,
+  SessionUpdate,
+  type ToolUpdate,
+  UpdateEnvelope,
+} from "./schema";
+
+export const geminiCapabilities = {
+  auditAllToolCalls: true,
+  pausableApproval: false,
+  steer: true,
+  resume: true,
+  fork: false,
+  structuredOutput: false,
+  contextInjection: true,
+  usage: "partial",
+  isolation: "builtin-sandbox",
+  effort: false,
+  models: [],
+  web: false,
+} as const satisfies NonNullable<
+  import("@cyclades/contract").Machine["capabilities"]["gemini"]
+>;
+
+const failed = { type: "failed", reason: "executionError" } as const;
+const interrupted = { type: "failed", reason: "interrupted" } as const;
+const limitExceeded = { type: "failed", reason: "limitExceeded" } as const;
+const cancelled = { outcome: { outcome: "cancelled" } } as const;
+const agentFiles = [
+  ".agents/hooks.json",
+  ".agents/mcp_config.json",
+  ".agents/plugins",
+];
+
+type GeminiPolicy = {
+  untrustedAgentFiles(trusted: boolean, paths: readonly string[]): string[];
+  isSecretEnvName(name: string): boolean;
+  shellPathWords(command: string): string[];
+  parseOutput(
+    text: string,
+    decode: (json: unknown) => TurnResult | undefined,
+  ): TurnResult;
+};
+type Call = Omit<ToolCall, "id">;
+type Active = {
+  turn: Turn;
+  chunks: string[];
+  queued: string[];
+  tools: Map<string, ToolUpdate>;
+  audited: Map<string, { signature: string; decision: ToolDecision }>;
+  forbidden: Set<string>;
+  approved: Map<string, string>;
+  waiting: boolean;
+};
+
+function instructions(settings: SessionSettings) {
+  return [
+    "Use one JSON object at the end of each turn.",
+    'When done, use {"status":"done","summary":"..."}.',
+    'To ask a human, use {"status":"needs_decision","question":"...","options":["...","..."]}. Omit options for a free-text answer.',
+    'If a web tool is required, use {"status":"needs_web","reason":"..."}.',
+    "Never read secret files, modify Git metadata, or publish branches. Motu publishes the work branch.",
+    `Machine: ${settings.machine}`,
+    `Working directory: ${settings.worktree.path}`,
+    `Work branch: ${settings.worktree.branch}`,
+  ].join("\n");
+}
+
+function decodeOutput(raw: unknown): TurnResult | undefined {
+  const parsed = PlainOutput.safeParse(raw);
+  if (!parsed.success) return undefined;
+  const value = parsed.data;
+  switch (value.status) {
+    case "done":
+      return { type: "completed", summary: value.summary };
+    case "needs_decision":
+      return {
+        type: "decision",
+        question: value.question,
+        options: value.options,
+        hint: value.hint,
+      };
+    case "needs_web":
+      return { type: "web", reason: value.reason };
+    default: {
+      const unreachable: never = value;
+      return unreachable;
+    }
+  }
+}
+
+function missing(error: unknown) {
+  return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+
+async function exists(path: string) {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if (!missing(error)) throw error;
+    return undefined;
+  }
+}
+
+export function createGeminiSession(
+  policy: GeminiPolicy,
+  settings: SessionSettings,
+): Session & { exited: Promise<void> } {
+  const ended = Promise.withResolvers<void>();
+  const cwd = settings.worktree.path;
+  const protocol = new AbortController();
+  let rpc: ReturnType<typeof spawnAcp> | undefined;
+  let sessionId: string | undefined;
+  let active: Active | undefined;
+  let notifications = Promise.resolve();
+  let permissions = Promise.resolve();
+  let closed = false;
+  const pendingPermissions = new Set<string | number>();
+
+  async function checkRepo(turn: Turn) {
+    if (settings.trusted) return true;
+    const directory = await exists(resolve(cwd, ".agents"));
+    const paths =
+      directory === undefined || directory.isSymbolicLink()
+        ? []
+        : (
+            await Promise.all(
+              agentFiles.map(async (path) =>
+                (await exists(resolve(cwd, path))) === undefined ? [] : [path],
+              ),
+            )
+          ).flat();
+    const blocked = policy.untrustedAgentFiles(settings.trusted, paths);
+    if (!directory?.isSymbolicLink() && blocked.length === 0) return true;
+    await turn.onTool(
+      {
+        tool: "Read",
+        input: { paths: directory?.isSymbolicLink() ? [".agents"] : blocked },
+      },
+      undefined,
+      "Untrusted Gemini workspace contains executable agent configuration.",
+    );
+    return false;
+  }
+
+  function launch() {
+    const env = Object.fromEntries(
+      Object.entries(settings.environment).filter(
+        ([key]) =>
+          !/(TOKEN|SECRET|PASSWORD|CREDENTIAL|API_KEY|ACCESS_KEY|^SSH_AUTH_SOCK$|^BASH_ENV$|^ENV$|^ZDOTDIR$)/i.test(
+            key,
+          ),
+      ),
+    );
+    env.GIT_CONFIG_NOSYSTEM = "1";
+    env.GIT_CONFIG_GLOBAL = "/dev/null";
+    const args = [
+      settings.binaryPath ?? "agy",
+      "acp",
+      "--stdio",
+      "--sandbox",
+      "--disable-telemetry",
+      "--include-default-customizations=false",
+    ];
+    if (settings.configDir !== undefined) {
+      // 1.5.19 resolves this name below the Gemini directory and rejects absolute names.
+      const geminiRoot = resolve(env.HOME ?? homedir(), ".gemini");
+      const dataDir = relative(geminiRoot, settings.configDir);
+      if (
+        dataDir === ".." ||
+        dataDir.startsWith(`..${sep}`) ||
+        isAbsolute(dataDir)
+      ) {
+        throw new Error(
+          "Gemini configDir must be inside the user's .gemini directory.",
+        );
+      }
+      args.push("--app-data-dir", dataDir || ".");
+    }
+    const process = spawnAcp(args, cwd, env, onCall, () => protocol.abort());
+    process.exited.then(
+      () => {
+        if (!closed && !protocol.signal.aborted) ended.resolve();
+      },
+      () => {
+        if (!closed) ended.resolve();
+      },
+    );
+    return process;
+  }
+
+  function outside(path: string) {
+    const offset = relative(cwd, path);
+    return (
+      offset === ".." || offset.startsWith(`..${sep}`) || isAbsolute(offset)
+    );
+  }
+
+  function blockedPath(path: string) {
+    const offset = relative(cwd, path);
+    const parts = offset.split(sep).map((part) => part.toLowerCase());
+    return (
+      outside(path) ||
+      parts.includes(".git") ||
+      parts.some(policy.isSecretEnvName) ||
+      policy.untrustedAgentFiles(settings.trusted, [offset]).length > 0 ||
+      settings.deniedPaths.some(
+        (denied) => path === denied || path.startsWith(`${denied}${sep}`),
+      )
+    );
+  }
+
+  async function protectedPath(path: string, base = cwd): Promise<boolean> {
+    if (/^[~$]|(?:^|\/)\.(?:\*|(?:env|git)[*?[])/i.test(path)) return true;
+    const target = resolve(base, path);
+    let candidate = target;
+    while (true) {
+      if (blockedPath(candidate)) return true;
+      try {
+        return blockedPath(await realpath(candidate));
+      } catch (error) {
+        if (!missing(error)) throw error;
+        // Unresolved symlinks can point at protected paths that do not exist yet.
+        if ((await exists(candidate))?.isSymbolicLink()) return true;
+        if (candidate === cwd) return true;
+        candidate = dirname(candidate);
+      }
+    }
+  }
+
+  async function inspect(tool: ToolUpdate) {
+    const input = ActionArgs.safeParse(tool.rawInput ?? {});
+    const args = ActionArgs.safeParse(tool.args ?? {});
+    const raw = { ...input.data, ...args.data };
+    const command = raw.command ?? raw.CommandLine ?? raw.command_line;
+    const base = resolve(cwd, raw.cwd ?? raw.Cwd ?? cwd);
+    const explicit = [
+      ...(tool.locations?.map(({ path }) => path) ?? []),
+      ...(raw.paths ?? []),
+      ...[
+        raw.path,
+        raw.file_path,
+        raw.filePath,
+        raw.AbsolutePath,
+        raw.TargetFile,
+        raw.DirectoryPath,
+        raw.SourceFile,
+        raw.DestinationFile,
+        raw.SearchPath,
+      ].filter((path) => path !== undefined),
+    ];
+    const paths =
+      command === undefined
+        ? explicit
+        : [...explicit, ...policy.shellPathWords(command)];
+    const kind = tool.kind;
+    let name = "unknown";
+    if (
+      command !== undefined ||
+      kind === "execute" ||
+      tool.name === "run_command"
+    )
+      name = "Bash";
+    else if (tool.name === "write_to_file" || tool.name === "write_file")
+      name = "Write";
+    else if (tool.name === "list_dir" || tool.name === "find_by_name")
+      name = "Glob";
+    else if (kind === "read" || tool.name === "read_file") name = "Read";
+    else if (kind === "search" || tool.name === "grep_search") name = "Grep";
+    else if (kind === "edit" || kind === "delete" || kind === "move")
+      name = "Edit";
+    const call: Call = {
+      tool: name,
+      command,
+      path: explicit[0],
+      input: { command, paths: explicit },
+    };
+    const incomplete =
+      name === "unknown" ||
+      (name === "Bash" ? !command : explicit.length === 0);
+    if (incomplete)
+      return {
+        call,
+        incomplete,
+        denied: "Gemini tool has no verifiable target.",
+      };
+    if (
+      !input.success ||
+      !args.success ||
+      (await protectedPath(base)) ||
+      (await Promise.all(paths.map((path) => protectedPath(path, base)))).some(
+        Boolean,
+      )
+    )
+      return {
+        call,
+        incomplete,
+        denied: "Gemini tool targets a protected path.",
+      };
+    return { call, incomplete, denied: undefined };
+  }
+
+  function recordTool(state: Active, update: ToolUpdate) {
+    const tool = { ...state.tools.get(update.toolCallId), ...update };
+    state.tools.set(tool.toolCallId, tool);
+    return tool;
+  }
+
+  async function auditTool(
+    state: Active,
+    id: string,
+    inspected: Awaited<ReturnType<typeof inspect>>,
+  ) {
+    const signature = JSON.stringify(inspected);
+    const previous = state.audited.get(id);
+    if (previous?.signature === signature) return previous;
+    const decision = await state.turn.onTool(
+      inspected.call,
+      undefined,
+      inspected.denied,
+    );
+    const audit = { signature, decision };
+    state.audited.set(id, audit);
+    return audit;
+  }
+
+  async function observe(state: Active, update: ToolUpdate) {
+    const tool = recordTool(state, update);
+    const inspected = await inspect(tool);
+    const running =
+      tool.status !== undefined &&
+      tool.status !== "pending" &&
+      tool.status !== "failed";
+    if (inspected.incomplete && !running) return;
+    if (inspected.denied !== undefined) state.forbidden.add(tool.toolCallId);
+    const { decision, signature } = await auditTool(
+      state,
+      tool.toolCallId,
+      inspected,
+    );
+    if (
+      running &&
+      (state.forbidden.has(tool.toolCallId) ||
+        decision.kind === "deny" ||
+        (decision.kind === "approval" &&
+          state.approved.get(tool.toolCallId) !== signature))
+    )
+      throw new Error("Gemini executed an unauthorized tool.");
+  }
+
+  async function update(frame: IncomingCall) {
+    const envelope = UpdateEnvelope.parse(frame.params);
+    const state = active;
+    if (
+      envelope.sessionId !== sessionId ||
+      state === undefined ||
+      state.turn.signal.aborted
+    )
+      return;
+    if (!knownUpdates.has(envelope.update.sessionUpdate)) return;
+    const { update } = SessionUpdate.parse(frame.params);
+    switch (update.sessionUpdate) {
+      case "agent_message_chunk":
+        if (update.content.type === "text") {
+          if (update.content.text === undefined)
+            throw new Error("Invalid Gemini message chunk.");
+          state.chunks.push(update.content.text);
+        }
+        return;
+      case "tool_call":
+      case "tool_call_update":
+        await observe(state, update);
+        return;
+      case "usage_update":
+        // used/size represent context-window occupancy, not token deltas.
+        return;
+      default: {
+        const unreachable: never = update;
+        return unreachable;
+      }
+    }
+  }
+
+  function onCall(frame: IncomingCall) {
+    const id = frame.id;
+    if (id === undefined) {
+      if (frame.method !== "session/update") return;
+      notifications = notifications.then(() => update(frame));
+      return notifications;
+    }
+    const connection = rpc;
+    if (connection === undefined)
+      throw new Error("Gemini transport is unavailable.");
+    if (frame.method !== "session/request_permission") {
+      connection.reject(id, -32601);
+      return;
+    }
+    if (pendingPermissions.has(id))
+      throw new Error("Duplicate Gemini permission request.");
+    pendingPermissions.add(id);
+    permissions = permissions
+      .then(async () => {
+        if (!pendingPermissions.has(id)) return;
+        const request = Permission.safeParse(frame.params);
+        if (!request.success) {
+          pendingPermissions.delete(id);
+          connection.reject(id, -32602);
+          throw new Error("Invalid Gemini permission request.");
+        }
+        const state = active;
+        if (
+          state === undefined ||
+          request.data.sessionId !== sessionId ||
+          state.turn.signal.aborted
+        ) {
+          return cancelled;
+        }
+        try {
+          await notifications;
+          const id = request.data.toolCall.toolCallId;
+          const tool = recordTool(state, request.data.toolCall);
+          const inspected = await inspect(tool);
+          const { decision, signature } = await auditTool(state, id, inspected);
+          let allow = decision.kind === "allow" && !state.forbidden.has(id);
+          if (decision.kind === "approval" && !state.forbidden.has(id)) {
+            state.waiting = true;
+            try {
+              const answer = await state.turn.onApproval(
+                { kind: "shell", command: inspected.call.command },
+                decision.reason,
+              );
+              allow = answer === "allow";
+            } finally {
+              state.waiting = false;
+            }
+          }
+          if (!allow) state.approved.delete(id);
+          const option = request.data.options.find(
+            ({ kind }) => kind === (allow ? "allow_once" : "reject_once"),
+          );
+          if (allow && option !== undefined) state.approved.set(id, signature);
+          return option === undefined
+            ? cancelled
+            : { outcome: { outcome: "selected", optionId: option.optionId } };
+        } catch (error) {
+          if (!state.turn.signal.aborted) throw error;
+          return cancelled;
+        }
+      })
+      .then((result) => {
+        if (result !== undefined && pendingPermissions.delete(id))
+          connection.reply(id, result);
+      });
+    return permissions;
+  }
+
+  async function close() {
+    closed = true;
+    await rpc?.[Symbol.asyncDispose]();
+  }
+
+  async function run(turn: Turn): Promise<TurnResult> {
+    if (closed || active !== undefined || turn.text === undefined)
+      return failed;
+    if (
+      (turn.model ?? settings.model) !== undefined ||
+      (turn.effort ?? settings.effort) !== undefined
+    )
+      return failed;
+    const state: Active = {
+      turn,
+      chunks: [],
+      queued: [],
+      tools: new Map(),
+      audited: new Map(),
+      forbidden: new Set(),
+      approved: new Map(),
+      waiting: false,
+    };
+    active = state;
+    try {
+      if (!(await checkRepo(turn))) {
+        await close();
+        return failed;
+      }
+      const signal = AbortSignal.any([turn.signal, protocol.signal]);
+      signal.throwIfAborted();
+      rpc ??= launch();
+      const connection = rpc;
+      if (sessionId === undefined) {
+        const startup = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+        await connection.request(
+          "initialize",
+          {
+            protocolVersion: 1,
+            clientCapabilities: {
+              fs: { readTextFile: false, writeTextFile: false },
+              terminal: false,
+            },
+            clientInfo: { name: "cyclades", version: "0.1.0" },
+          },
+          Initialize,
+          startup,
+        );
+        const session = await connection.request(
+          "session/new",
+          {
+            cwd,
+            mcpServers: [],
+            _meta: {
+              antigravity: { systemPrompt: { append: instructions(settings) } },
+            },
+          },
+          NewSession,
+          startup,
+        );
+        sessionId = session.sessionId;
+      }
+      turn.onStarted();
+      let text = turn.text;
+      while (true) {
+        if (turn.limits.maxTurns <= 0 || turn.limits.maxBudgetUsd <= 0)
+          return limitExceeded;
+        state.chunks = [];
+        state.tools.clear();
+        state.audited.clear();
+        state.forbidden.clear();
+        state.approved.clear();
+        const result = await connection.request(
+          "session/prompt",
+          {
+            sessionId,
+            prompt: [{ type: "text", text }],
+          },
+          Prompt,
+          signal,
+        );
+        await notifications;
+        if (state.waiting)
+          throw new Error("Gemini ended a turn while approval was pending.");
+        await permissions;
+        if (!(await checkRepo(turn))) {
+          await close();
+          return failed;
+        }
+        signal.throwIfAborted();
+        turn.onUsage(
+          {
+            inputTokens: result.usage?.inputTokens ?? result.usage?.input ?? 0,
+            outputTokens:
+              result.usage?.outputTokens ?? result.usage?.output ?? 0,
+          },
+          1,
+        );
+        if (result.stopReason === "cancelled") return interrupted;
+        if (
+          result.stopReason === "max_tokens" ||
+          result.stopReason === "max_turn_requests"
+        )
+          return limitExceeded;
+        if (result.stopReason !== "end_turn") return failed;
+        if (state.queued.length === 0)
+          return policy.parseOutput(state.chunks.join(""), decodeOutput);
+        text = state.queued.splice(0).join("\n");
+      }
+    } catch {
+      return turn.signal.aborted ? interrupted : failed;
+    } finally {
+      active = undefined;
+    }
+  }
+
+  return {
+    run,
+    exited: ended.promise,
+    steer(text) {
+      if (active === undefined || active.turn.signal.aborted || closed)
+        return false;
+      active.queued.push(text);
+      return true;
+    },
+    async interrupt() {
+      if (
+        rpc === undefined ||
+        sessionId === undefined ||
+        active === undefined ||
+        closed
+      )
+        return;
+      rpc.notify("session/cancel", { sessionId });
+      for (const id of pendingPermissions) {
+        pendingPermissions.delete(id);
+        rpc.reply(id, cancelled);
+      }
+    },
+    [Symbol.dispose]() {
+      close().catch(() => console.warn("motu: Gemini shutdown failed"));
+    },
+    [Symbol.asyncDispose]: close,
+  };
+}

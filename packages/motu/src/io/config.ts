@@ -3,7 +3,10 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
+  AgentSchema,
+  EffortSchema,
   MachineNameSchema,
+  ModelNameSchema,
   RepoNameSchema,
   TokenSchema,
 } from "@cyclades/contract";
@@ -31,36 +34,49 @@ const repo = z.strictObject({
     .default([]),
   pushDestination: absolute,
 });
-const ConfigSchema = z.strictObject({
-  delosUrl: z.url({ protocol: /^ws$/ }).refine((value) => {
-    const url = new URL(value);
-    return (
-      ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname) &&
-      !url.username &&
-      !url.password &&
-      !url.search &&
-      !url.hash
-    );
-  }),
-  tokenFile: absolute,
-  name: MachineNameSchema,
-  dataDir: absolute,
-  repos: z.record(RepoNameSchema, repo),
-  extraEnv: z.array(z.string().regex(/^[A-Za-z_]\w*$/)).default([]),
-  deniedPaths: z.array(absolute).default([]),
-  allowedDomains: z
-    .array(z.string().regex(/^(?:\*\.)?[\w.-]+$/))
-    .default([
-      "registry.npmjs.org",
-      "pypi.org",
-      "files.pythonhosted.org",
-      "packagist.org",
-      "crates.io",
-      "github.com",
-    ]),
-  allowWeb: z.boolean().default(true),
-  approvalTimeoutMs: z.int().positive().default(1_800_000),
+const agent = z.strictObject({
+  enabled: z.boolean().default(true),
+  model: ModelNameSchema.optional(),
+  effort: EffortSchema.optional(),
+  binaryPath: absolute.optional(),
+  configDir: absolute.optional(),
 });
+const ConfigSchema = z
+  .strictObject({
+    agents: z
+      .partialRecord(AgentSchema, agent)
+      .default({ claude: { enabled: true } }),
+    delosUrl: z.url({ protocol: /^ws$/ }).refine((value) => {
+      const url = new URL(value);
+      return (
+        ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname) &&
+        !url.username &&
+        !url.password &&
+        !url.search &&
+        !url.hash
+      );
+    }),
+    tokenFile: absolute,
+    name: MachineNameSchema,
+    dataDir: absolute,
+    repos: z.record(RepoNameSchema, repo),
+    extraEnv: z.array(z.string().regex(/^[A-Za-z_]\w*$/)).default([]),
+    deniedPaths: z.array(absolute).default([]),
+    allowedDomains: z
+      .array(z.string().regex(/^(?:\*\.)?[\w.-]+$/))
+      .default([
+        "registry.npmjs.org",
+        "pypi.org",
+        "files.pythonhosted.org",
+        "packagist.org",
+        "crates.io",
+        "github.com",
+      ]),
+    allowWeb: z.boolean().default(true),
+  })
+  // Older files can still contain the retired setting.
+  .extend({ approvalTimeoutMs: z.unknown().optional() })
+  .transform(({ approvalTimeoutMs: _retired, ...config }) => config);
 
 export async function readMotuConfig(args: string[]) {
   const { values } = parseArgs({
@@ -69,10 +85,13 @@ export async function readMotuConfig(args: string[]) {
   });
   const path = resolve(z.string().min(1).parse(values.config));
   const input: unknown = await Bun.file(path).json();
-  const { delosUrl, tokenFile, approvalTimeoutMs, ...config } =
-    ConfigSchema.parse(input);
+  const { delosUrl, tokenFile, ...config } = ConfigSchema.parse(input);
   const realConfig = await realpath(path);
   const realToken = await realpath(tokenFile);
+  const agentConfigDirs = Object.values(config.agents).flatMap(
+    ({ enabled, configDir }) =>
+      enabled && configDir !== undefined ? [configDir] : [],
+  );
   const privatePaths = [
     path,
     realConfig,
@@ -82,6 +101,10 @@ export async function readMotuConfig(args: string[]) {
     realToken,
     dirname(tokenFile),
     dirname(realToken),
+    ...agentConfigDirs,
+    ...(await Promise.all(
+      agentConfigDirs.map((directory) => realpath(directory)),
+    )),
   ];
   await mkdir(config.dataDir, { recursive: true, mode: 0o700 });
   const dataDir = await realpath(config.dataDir);
@@ -101,5 +124,5 @@ export async function readMotuConfig(args: string[]) {
     privatePaths,
   };
   const token = TokenSchema.parse((await Bun.file(tokenFile).text()).trim());
-  return { settings, url: delosUrl, token, approvalTimeoutMs };
+  return { settings, url: delosUrl, token };
 }

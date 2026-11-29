@@ -1,46 +1,36 @@
-# 待決事項
+# 待決事項與後續路線
 
-還沒決定的事。決定後寫成 `decisions/<主題>.md`，並從這裡移除。
+還沒決定的事。決定後寫成 `decisions/<主題>.md`，並從這裡移除。已決定的架構與規範見 [decisions/](decisions/)。
 
-已決定的事見 [decisions/](decisions/)。各項補充的依據見 [research/agent-loop-and-capabilities.md](research/agent-loop-and-capabilities.md) 的「對 Cyclades 的意涵」。
+## 後續路線（2026-11-29 調整）
 
-## 動工前
+現階段先沿用 Claude、Codex、Antigravity（agy）三家訂閱制 SDK 自帶的 agent loop，把工程重心放在統一管理 SDK、隔離邊界與跨廠家切換；開發期 delos 與 motu 都在本機執行，之後再先上單一台常駐 VM。
 
-動工前的決策都已完成。
+1. **M2／M3 真機驗收**：照 [README.md](../README.md) 步驟完成 Telegram 手機驗收與本機三家（Claude、Codex、Gemini）實機驗收。
+2. **M3：多廠家訂閱 SDK 管理與參數控制**（實作完成，見 [plans/m3-multi-sdk.md](plans/m3-multi-sdk.md)）：已接入 Claude、Codex（`codex app-server`）與 Gemini（`agy acp` 薄 JSON-RPC stdio client，無新增依賴），並補齊 `model`、`effort`、不可暫停核准的無限等待與子程序清理。
+3. **M4：聊天 Session、跨廠家交接與群組閒聊**：在 delos 與 motu 加上不綁 repo、關閉本機檔案與 shell 工具的聊天模式，保存中立對話紀錄以支援 `/provider`、`/model`、`/effort`、`/new` 與跨廠家 handoff；Telegram 放行指定群組白名單，一般成員只進聊天 Session，控制指令與發起開發 Work 僅限本人。
+4. **M5：自我擴充 MCP 工具箱**：建立獨立 repo `cyclades-tools` 與獨立 MCP 服務行程，掛載給各家 SDK 共用；由開發 Work 撰寫新工具（例如讀取 YouTube 影片、瀏覽社群平台）並跑測試，經本人審核 merge 後 reload 上線。外部憑證留在工具箱行程內，不進入 agent 環境。
+5. **M6：雲端 VM 部署與多機擴充**：先將 delos、motu、Telegram 入口與工具箱部署到單一台常駐 VM（加 TLS），之後視需要把其他 PC、MacBook 與 VM 的 motu 連上來。
 
-## Phase 1 前
+## M3 實機驗收待確認
 
-1. **是否直接站在現成專案上**：HAPI 的多機能力與授權、Rivet Sandbox Agent 的事件 schema。
-2. **公司機器**：在公司機器上跑 motu、讓雲端的入口派工進去，要先確認公司規定。公司的 managed policy（Claude）或 `requirements.toml`（Codex）無法由 motu 關掉，motu 要在能力宣告中回報實際生效的權限上限。
+- **Gemini（`agy 1.5.19`）實機行為**：隔離握手已確認 ACP v1、resume 與 `systemPrompt.append`，且無可驗證的 `model`/`effort` 設定能力（delos 會在派工前拒絕）。實機登入回合仍須確認：`--app-data-dir` 獨立目錄是否沿用登入、`.agents/rules/` 與 skills 在未信任目錄的載入行為、以及實際工具欄位形狀。
+- **Codex（`codex-cli 0.172.0`）實機行為**：已透過 `generate-ts` 與空 `CODEX_HOME` 驗證 `outputSchema`、`effort`、granular 核准與 `features.default_mode_request_user_input=false`。仍須實機確認真實訂閱回合與本機既有 Codex exec rules 的互動。
 
-## 之後
+## M4 / M5 / M6 設計前待決
 
-- **多入口（2026-11-27 定下方向，分步實作）**：charter 第 1 條改為「一個控制面，多個入口」。2026-11-28 重寫後的順序：CLI（里程碑 1，已完成）、Telegram（里程碑 2）、Orca（之後）。各入口共用的規則見 `decisions/entry.md` 第一部分。CLI 用 cli token；Telegram 用一次性配對碼綁定本人帳號（`entry.md` 第 2.2 節）。還沒決定：
-  - **Orca 入口出示什麼憑證**。
-  - **AI 從入口進來算不算本人**：Orca 或 Claude Code 裡的 agent 拿著本人的憑證操作時，查詢、派工、傳話可以允許，但核准與回答需求決策是否要另外證明「本人在場」（CLI 目前用 TTY 互動、Telegram 用按鈕）。做 Orca 入口前決定。
+- **聊天 Session 的脈絡壓縮與跨廠家交接格式**：切換供應商時，中立對話紀錄要全量注入還是超過上限就壓成摘要；群組多人對話怎麼標記發言者並切分話題。
+- **群組觸發方式**：群組成員在白名單群組裡如何呼叫 bot（`@bot` 提及、回覆 bot 訊息或指令）。
+- **MCP 工具箱規格（`cyclades-tools`）**：每個工具的目錄結構與 manifest 格式、MCP 傳輸選 stdio 還是本機 Streamable HTTP、merge 後手動或自動 reload、外部網站 cookie 與憑證的存放與輪替方式。
+- **無頭 Linux VM 上的訂閱登入**：在 VM 上同時完成 Claude、Codex、agy 三家訂閱登入的實務流程與憑證續期方式。
 
-- **群組：讓群組裡的其他人跟 bot 互動（2026-11-28 定下方向）**：使用者選擇讓自己群組的成員直接跟 bot 對話與派工，並接受用本人訂閱處理他人請求的條款風險（charter 非目標已改寫）。順序：里程碑 2（私人聊天的指令與按鈕）→ 對話 agent → 群組。已決定的邊界：
-  - 身分仍用 Telegram user ID；綁定範圍從（bot、帳號）擴充為（bot、群組、帳號）。
-  - 擁有者只有本人；成員是本人為每個群組明確加入名單的人，名單外的人的訊息一律忽略。
-  - 每個群組一張政策表，由本人用 `cyc` 管理：成員名單、可用的 repo 與機器、成員能做的動作、每人每天的預算上限。
-  - 不可逆或對外的動作只送到本人的私人聊天核准，不出現在群組。需求決策由派工的人或本人回答。
-  - 群組只看得到該群組派出的工作；本人的私人工作不出現在群組。成員的訊息是不可信輸入，kybernetes 不能依成員的話放寬政策。每件工作記錄派工者與群組。
-  - 還沒決定：成員在群組裡用什麼方式叫 bot（提及、回覆或指令）、群組政策表的格式、預算怎麼計算。
+## 之後（尚未排入里程碑）
 
-- **delos 事件紀錄的保存期限清理**：`decisions/entry.md` 第 1.6 節定了工作結束後保留 30 天、之後只留摘要，里程碑 1 沒有實作（motu 本機稽核紀錄已會清理）。要決定在哪個里程碑做，以及「摘要」留哪些欄位。已用過或過期的配對碼雜湊也一起清理（里程碑 2 第一步沒有自動清理）。
-
-- **kybernetes（2026-11-28 定下方向與名稱）**：替使用者做細部決定的角色，跟 CLI、對話 agent 一樣是 delos 的 client，用自己的 token 角色，由 delos 依角色擋下不允許的操作（不靠 prompt 約束）。已決定的邊界：
-  - 派工時可以決定：機器、agent、tool 組合（例如要不要上網）、回合數與預算上限、是否拆成多件工作。依據只有使用者自己的話。
-  - 執行中的能力要求（例如 agent 要求上網）：只能依使用者預先設定的政策處理，不依 agent 寫的理由判斷。
-  - 需求決策：可以代答，並通知使用者，使用者可以推翻。
-  - 不可逆或對外的動作：一律不能核准，永遠由使用者本人處理。
-  - 里程碑 1 不實作，只預留接口（見 `plans/m1-core-cli.md` 第 6a 節）。還沒決定：用哪個模型、政策怎麼設定、代答的把握度怎麼判斷、使用者怎麼推翻已代答的決策。
-
-- **記憶模組的短期記憶用 Redis（2026-11-27 使用者提出）**：使用者想在記憶功能模組裡用 Redis 管理短期記憶，跟 delos 的儲存（SQLite 加 Drizzle）是兩回事。設計記憶模組時要決定：短期記憶存什麼、保留多久；記憶模組是 Mouseion 還是 Cyclades 裡的模組，以及 Cyclades 怎麼接它（見本檔「記憶專案的介面」）；Redis 跑在哪台機器。
-
-- **Gemini adapter 實作前補測**：用 `--app-data-dir` 讓 motu 管理獨立的 agy 設定時登入是否沿用；`read_url` 白名單如何變成 sandbox 網路白名單；steer 與 `session/cancel` 的實際行為；`.agents/rules/`、skills 是否也在未信任時載入（見 `docs/reports/agy-acp-spike.md`）。
-
-- **第三方工具的 adapter**：Orca 等第三方工具排在三家原生 agent 之後。接入前先驗證 orca CLI 能不能被程式驅動、能不能把提問與完成事件往外送、能否攔截被自動放行的工具呼叫、能否延後核准、能否設定子程序環境與 sandbox。
-3. **人直接接手時的狀態同步**：工作跑到一半，人在電腦前直接打開執行層接手，入口要怎麼知道狀態變了。adapter 自己的 stream 看不到另一個行程的操作，要靠 session 檔變動或 hooks（例如 `SessionStart`）偵測。
-4. **記憶專案的介面**：最少要能「查」和「寫入事件」；用 MCP 或其他形式。用 MCP 的話，寫入端也是一條對外管道（Codex 的 sandbox 不管 MCP），要列入安全分析。
-5. **durable 層**：DBOS、Restate 或自建狀態機。要能處理兩類核准：可以釋放行程的，與必須維持行程的。
+- **delos 事件紀錄與配對碼的清理**：`decisions/entry.md` 第 1.6 節定了工作結束後保留 30 天、之後只留摘要（motu 本機稽核紀錄已會清理）。要決定在哪個里程碑實作，以及摘要保留哪些欄位，同時清理已用過或過期的配對碼雜湊。
+- **Orca 入口與 AI 代理人邊界**：Orca 入口出示什麼憑證；AI agent 透過 CLI 或 Orca 拿著本人憑證操作時，核准與回答需求決策是否要另外證明本人在場。
+- **kybernetes**：替使用者做細部決定的角色（派工設定、依政策處理能力要求、代答需求決策），不能核准不可逆或對外動作。尚未決定使用的模型、政策設定方式、代答把握度判斷與推翻機制。
+- **記憶模組（Mouseion）與短期記憶 Redis**：短期記憶存什麼與保留多久、Redis 跑在哪台機器、Cyclades 與 Mouseion 的查詢與寫入介面（若用 MCP 須列入安全分析）。
+- **人直接接手時的狀態同步**：工作跑到一半，人在電腦前直接打開執行層接手時，如何偵測 session 檔變動或透過 hooks 同步回 delos。
+- **durable 層**：DBOS、Restate 或自建狀態機，以處理 motu 或 delos 重啟後的續跑。
+- **公司機器合規**：若未來要在公司機器跑 motu，需確認公司規定與 managed policy 權限上限回報。
+- **第三方工具 adapter**：Orca、OpenCode 等排在三家原生訂閱 SDK 之後。

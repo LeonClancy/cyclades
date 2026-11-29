@@ -26,6 +26,8 @@ export const works = sqliteTable("works", {
     .references(() => machines.id),
   repo: text().notNull(),
   agent: text().notNull(),
+  model: text(),
+  effort: text(),
   state: text().notNull(),
   origin: text({ mode: "json" }).$type<WorkOrigin>(),
 });

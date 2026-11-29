@@ -1,3 +1,28 @@
+import type { Effort } from "@cyclades/contract";
+
+export function untrustedAgentFiles(
+  trusted: boolean,
+  paths: readonly string[],
+): string[] {
+  if (trusted) return [];
+  return paths.filter(
+    (path) =>
+      path === ".agents/hooks.json" ||
+      path === ".agents/mcp_config.json" ||
+      path === ".agents/plugins" ||
+      path.startsWith(".agents/plugins/"),
+  );
+}
+
+export function claudeEffortOptions(effort: Effort | undefined) {
+  if (effort === "off") return { thinking: { type: "disabled" } } as const;
+  return effort === undefined ? {} : { effort };
+}
+
+export function codexEffort(effort: Effort | undefined) {
+  return effort === "off" ? "none" : effort;
+}
+
 const defaultEnvironment = [
   "PATH",
   "HOME",

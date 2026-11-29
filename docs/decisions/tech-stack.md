@@ -17,7 +17,7 @@ Cyclades 有三個元件：delos（控制平面）、motu（node daemon）、her
 2. Runtime 與套件管理用 **Bun**，版本用 **mise** 固定（`mise.toml`）。2026-11-27 調整：使用者決定先用 Homebrew 全域安裝 Bun（1.4.5），暫不使用 mise；之後要固定版本時再加 `mise.toml`。
 3. 測試用 `bun test`。
 4. 任何元件發現 Bun 不相容（例如某家 SDK 依賴 Node 專屬 API），該元件可以改在 Node 上跑，但要另寫一份 decision 記錄原因；其他元件不跟著換。
-5. 2026-11-27 補充：repo 改成 Bun workspaces 的 monorepo，delos、motu、contract 各自是套件，入口是 app；所有套件只支援 Bun，不支援 Node。見 [packages.md](packages.md)。型別檢查用 Bun 內建的 `bun check`；排版與 lint 用 Biome（2026-11-27 使用者決定，比較見 [typescript-bun-dev-rules.md](../research/typescript-bun-dev-rules.md) 第 1.4 節）。
+5. 2026-11-27 補充：repo 改成 Bun workspaces 的 monorepo，delos、motu、contract 各自是套件，入口是 app；所有套件只支援 Bun，不支援 Node。見 [packages.md](packages.md)。型別檢查用 Bun 內建的 `bun check`；排版與 lint 用 Biome（2026-11-27 使用者決定）。
 
 ## 理由
 

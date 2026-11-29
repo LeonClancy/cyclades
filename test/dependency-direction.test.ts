@@ -59,6 +59,16 @@ function violation(
     ) {
       return "Import crosses a layer boundary.";
     }
+    const targetAdapter = /^packages\/motu\/src\/io\/adapters\/([^/]+)\//.exec(
+      resolved,
+    )?.[1];
+    if (
+      targetAdapter !== undefined &&
+      source !== "packages/motu/src/main.ts" &&
+      !source.startsWith(`packages/motu/src/io/adapters/${targetAdapter}/`)
+    ) {
+      return "Only motu main can assemble provider adapters.";
+    }
     return undefined;
   }
 
@@ -158,7 +168,26 @@ test("direction rules cover app imports, aliases, provider adapters and type imp
     ["packages/motu/src/control/session.ts", sdk, false],
     ["packages/motu/src/io/adapters/gemini/run.ts", sdk, false],
     ["packages/motu/src/io/adapters/claude/run.ts", sdk, true],
+    ["packages/motu/src/io/adapters/gemini/session.ts", "../codex/rpc", false],
+    ["packages/motu/src/io/adapters/codex/session.ts", "../gemini/acp", false],
+    [
+      "packages/motu/src/io/adapters/gemini/session.ts",
+      "../claude/session",
+      false,
+    ],
     ["packages/motu/src/io/connection.ts", client, false],
+    ["packages/motu/src/main.ts", "./io/adapters/claude/session", true],
+    ["packages/motu/src/io/connection.ts", "./adapters/claude/session", false],
+    [
+      "packages/motu/src/io/adapters/claude/session.ts",
+      "../codex/session",
+      false,
+    ],
+    [
+      "packages/motu/src/io/adapters/claude/session.ts",
+      "../../../control/ports",
+      true,
+    ],
     ["packages/contract/src/logic/work.ts", sdk, false],
     ["packages/contract/src/logic/work.ts", client, false],
     ["packages/delos/src/io/server.ts", sdk, false],

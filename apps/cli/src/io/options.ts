@@ -1,6 +1,12 @@
 import { readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
-import type { WorkId } from "@cyclades/contract";
+import type {
+  Agent,
+  Effort,
+  ModelName,
+  WorkId,
+  WorkProfile,
+} from "@cyclades/contract";
 import type {
   DelosClient,
   DelosConnectionOptions,
@@ -16,6 +22,16 @@ const argsSchema = z.object({
   config: Text,
   repo: Name.optional(),
   machine: Name.optional(),
+  agent: z
+    .enum(["claude", "codex", "gemini"] satisfies Agent[])
+    .default("claude"),
+  model: z
+    .string()
+    .regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$/)
+    .optional() satisfies z.ZodType<ModelName | undefined>,
+  effort: z
+    .enum(["off", "low", "medium", "high"] satisfies Effort[])
+    .optional(),
   "max-turns": z.coerce.number().int().positive().default(15),
   "max-budget-usd": z.coerce.number().positive().default(0.5),
   web: z.boolean().default(false),
@@ -29,14 +45,9 @@ export type CliCommand =
       type: "start";
       repo: string;
       prompt: string;
-      profile: {
-        machine: string | undefined;
-        agent: "claude";
-        tools: { web: boolean };
-        limits: { maxTurns: number; maxBudgetUsd: number };
-      };
+      profile: WorkProfile;
     }
-  | { type: "events" | "stop"; workId: WorkId }
+  | { type: "show" | "stop"; workId: WorkId }
   | { type: "send"; workId: WorkId; text: string }
   | { type: "watch"; workId: WorkId | undefined }
   | Extract<
@@ -54,6 +65,9 @@ export async function readOptions(
       config: { type: "string" },
       repo: { type: "string" },
       machine: { type: "string" },
+      agent: { type: "string" },
+      model: { type: "string" },
+      effort: { type: "string" },
       "max-turns": { type: "string" },
       "max-budget-usd": { type: "string" },
       web: { type: "boolean" },
@@ -97,7 +111,9 @@ export async function readOptions(
         repo: Name.parse(options.repo),
         profile: {
           machine: options.machine,
-          agent: "claude",
+          agent: options.agent,
+          model: options.model,
+          effort: options.effort,
           tools: { web: options.web },
           limits: {
             maxTurns: options["max-turns"],
@@ -110,7 +126,7 @@ export async function readOptions(
     case "show":
     case "stop": {
       const [workId] = z.tuple([WorkIdSchema]).parse(rest);
-      command = { type: type === "show" ? "events" : type, workId };
+      command = { type, workId };
       break;
     }
     case "send": {

@@ -1,12 +1,16 @@
 import { expect, test } from "bun:test";
 import { WorkIdSchema } from "@cyclades/contract";
+import { parseGeminiOutput } from "./gemini";
 import {
   allowedEnvironment,
+  claudeEffortOptions,
+  codexEffort,
   deniedReadPaths,
   enabledTools,
   isTrustedRepo,
   toolsMatch,
   trackedEnvFiles,
+  untrustedAgentFiles,
 } from "./isolation";
 import { nextReport, pendingReplay } from "./outbox";
 import { auditValue, cleanText, redact } from "./redaction";
@@ -239,4 +243,63 @@ test("outbox uses the last local and acknowledged cursors", () => {
   expect(first.motuSeq).toBe(1);
   expect(next.motuSeq).toBe(4);
   expect(pendingReplay([first, next])).toEqual([{ workId, motuSeq: 4 }]);
+});
+
+test("untrusted repo filtering matches agent configuration paths even for a directory entry alone", () => {
+  const blocked = [
+    ".agents/hooks.json",
+    ".agents/mcp_config.json",
+    ".agents/plugins",
+    ".agents/plugins/fixture/entry",
+  ];
+  const paths = [
+    ...blocked,
+    ".agents/skills/example",
+    ".agents/plugins-example",
+    "nested/.agents/hooks.json",
+  ];
+  expect(untrustedAgentFiles(false, paths)).toEqual(blocked);
+  expect(untrustedAgentFiles(true, paths)).toEqual([]);
+});
+
+test("Claude effort maps off to disabled thinking and preserves supported effort levels", () => {
+  expect(claudeEffortOptions(undefined)).toEqual({});
+  expect(claudeEffortOptions("off")).toEqual({
+    thinking: { type: "disabled" },
+  });
+  for (const effort of ["low", "medium", "high"] as const)
+    expect(claudeEffortOptions(effort)).toEqual({ effort });
+});
+
+test("Codex effort uses none for off and preserves the supported levels", () => {
+  expect(codexEffort(undefined)).toBeUndefined();
+  expect(codexEffort("off")).toBe("none");
+  for (const effort of ["low", "medium", "high"] as const)
+    expect(codexEffort(effort)).toBe(effort);
+});
+
+test("Gemini parses fenced and plain JSON, falls back to a question, and rejects empty output", () => {
+  const decode = (value: unknown) =>
+    value === "done" ? { type: "completed", summary: "Done" } : undefined;
+  expect(parseGeminiOutput('"done"', decode)).toEqual({
+    type: "completed",
+    summary: "Done",
+  });
+  expect(parseGeminiOutput('```json\n"done"\n```', decode)).toEqual({
+    type: "completed",
+    summary: "Done",
+  });
+  for (const value of [
+    " How should I proceed? ",
+    '{"status":"unknown"}',
+    "```json\ninvalid\n```",
+  ])
+    expect(parseGeminiOutput(value, decode)).toEqual({
+      type: "decision",
+      question: value.trim(),
+    });
+  expect(parseGeminiOutput(" \n", decode)).toEqual({
+    type: "failed",
+    reason: "executionError",
+  });
 });

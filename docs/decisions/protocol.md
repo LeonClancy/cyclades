@@ -4,7 +4,7 @@
 
 ## 背景
 
-里程碑 1 第一步用 WebSocket 加自訂的 JSON 訊息（`requestId`、`result`、事件推送）連接 delos 與 client、motu。第二步開始前，使用者問到同類系統通常用 WebSocket、gRPC 還是 JSON-RPC。依 [multi-machine-agent-control-plane.md](../research/multi-machine-agent-control-plane.md)：OpenClaw 用 WebSocket 加自訂 JSON；GitHub runner 與 Buildkite 用對外的 HTTPS；ACP、MCP、LSP 與 Codex app-server 用 JSON-RPC 2.0。
+里程碑 1 第一步用 WebSocket 加自訂的 JSON 訊息（`requestId`、`result`、事件推送）連接 delos 與 client、motu。第二步開始前，使用者問到同類系統通常用 WebSocket、gRPC 還是 JSON-RPC。參考業界做法：OpenClaw 用 WebSocket 加自訂 JSON；GitHub runner 與 Buildkite 用對外的 HTTPS；ACP、MCP、LSP 與 Codex app-server 用 JSON-RPC 2.0。
 
 ## 決定
 

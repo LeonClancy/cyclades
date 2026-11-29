@@ -413,6 +413,8 @@ test("cyc and Telegram pair with a hashed, expiring, bot-bound code and unpair b
       actor,
     }),
   ).toMatchObject({ ok: true });
+  const revokedCode = await createPairing(cli, "work");
+  const unaffectedCode = await createPairing(cli, "home");
   await cyc(
     config,
     "unpair",
@@ -423,10 +425,20 @@ test("cyc and Telegram pair with a hashed, expiring, bot-bound code and unpair b
     actor.account,
   );
   expect(await telegram.request(works)).toMatchObject(forbidden);
+  expect(
+    await telegram.request({ ...redeem, code: revokedCode, actor }),
+  ).toEqual(pairingFailed);
+  expect(
+    await otherBot.request({ ...redeem, code: unaffectedCode, actor }),
+  ).toMatchObject({ ok: true });
   expect(await telegram.request({ ...works, actor: otherActor })).toMatchObject(
     { ok: true },
   );
+  const revokedBotCode = await createPairing(cli, "work");
   await cyc(config, "unpair", "telegram", "--bot", "work");
+  expect(
+    await telegram.request({ ...redeem, code: revokedBotCode, actor }),
+  ).toEqual(pairingFailed);
   expect(await telegram.request({ ...works, actor: otherActor })).toMatchObject(
     forbidden,
   );
