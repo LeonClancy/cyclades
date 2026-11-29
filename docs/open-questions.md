@@ -6,23 +6,17 @@
 
 現階段先沿用 Claude、Codex、Antigravity（agy）三家訂閱制 SDK 自帶的 agent loop，把工程重心放在統一管理 SDK、隔離邊界與跨廠家切換；開發期 delos 與 motu 都在本機執行，之後再先上單一台常駐 VM。
 
-1. **M2／M3 真機驗收**：照 [README.md](../README.md) 步驟完成 Telegram 手機驗收與本機三家（Claude、Codex、Gemini）實機驗收。
-2. **M3：多廠家訂閱 SDK 管理與參數控制**（實作完成，見 [plans/m3-multi-sdk.md](plans/m3-multi-sdk.md)）：已接入 Claude、Codex（`codex app-server`）與 Gemini（`agy acp` 薄 JSON-RPC stdio client，無新增依賴），並補齊 `model`、`effort`、不可暫停核准的無限等待與子程序清理。
-3. **M4：聊天 Session、跨廠家交接與群組閒聊**：在 delos 與 motu 加上不綁 repo、關閉本機檔案與 shell 工具的聊天模式，保存中立對話紀錄以支援 `/provider`、`/model`、`/effort`、`/new` 與跨廠家 handoff；Telegram 放行指定群組白名單，一般成員只進聊天 Session，控制指令與發起開發 Work 僅限本人。
-4. **M5：自我擴充 MCP 工具箱**：建立獨立 repo `cyclades-tools` 與獨立 MCP 服務行程，掛載給各家 SDK 共用；由開發 Work 撰寫新工具（例如讀取 YouTube 影片、瀏覽社群平台）並跑測試，經本人審核 merge 後 reload 上線。外部憑證留在工具箱行程內，不進入 agent 環境。
-5. **M6：雲端 VM 部署與多機擴充**：先將 delos、motu、Telegram 入口與工具箱部署到單一台常駐 VM（加 TLS），之後視需要把其他 PC、MacBook 與 VM 的 motu 連上來。
+1. **M1–M3（已完成）**：核心控制面、CLI、Telegram 私訊基礎、三家訂閱 SDK（Claude、Codex、Gemini）接入與 `model`/`effort` 參數控制。
+2. **M4：聊天 Session、Telegram 私聊／群聊與 Archon**（計畫見 [plans/m4-chat-archon-telegram.md](plans/m4-chat-archon-telegram.md)）：無 repo 的純聊天與 Archon 模式、中立對話史與跨廠家 handoff、`/provider`／`/model`／`/effort`／`/new`／`/work`、白名單群組閒聊、以及私訊 Archon 透過本機 loopback MCP 調度開發工作。
+3. **M5：Web Admin 管理入口（`apps/web`）**（計畫見 [plans/m5-web-admin.md](plans/m5-web-admin.md)）：獨立入口監控機器與工作（含回答決策與核准）、管理 Telegram 帳號綁定與群組白名單、查看聊天 Session、簽發與撤銷 delos token。
+4. **M6：自我擴充 MCP 工具箱（`cyclades-tools`）**：建立獨立 repo 與獨立 MCP 服務行程，掛載給各家 SDK 共用；由開發 Work 撰寫新工具（例如讀取 YouTube 影片、瀏覽社群平台）並跑測試，經本人審核 merge 後 reload 上線。外部憑證留在工具箱行程內，不進入 agent 環境。
+5. **M7：雲端 VM 部署與多機擴充**：先將 delos、motu、Telegram 入口、Web Admin 與工具箱部署到單一台常駐 VM（加 TLS），之後視需要把其他 PC、MacBook 與 VM 的 motu 連上來。
 
-## M3 實機驗收待確認
+## M6 / M7 設計前待決
 
-- **Gemini（`agy 1.5.19`）實機行為**：隔離握手已確認 ACP v1、resume 與 `systemPrompt.append`，且無可驗證的 `model`/`effort` 設定能力（delos 會在派工前拒絕）。實機登入回合仍須確認：`--app-data-dir` 獨立目錄是否沿用登入、`.agents/rules/` 與 skills 在未信任目錄的載入行為、以及實際工具欄位形狀。
-- **Codex（`codex-cli 0.172.0`）實機行為**：已透過 `generate-ts` 與空 `CODEX_HOME` 驗證 `outputSchema`、`effort`、granular 核准與 `features.default_mode_request_user_input=false`。仍須實機確認真實訂閱回合與本機既有 Codex exec rules 的互動。
-
-## M4 / M5 / M6 設計前待決
-
-- **聊天 Session 的脈絡壓縮與跨廠家交接格式**：切換供應商時，中立對話紀錄要全量注入還是超過上限就壓成摘要；群組多人對話怎麼標記發言者並切分話題。
-- **群組觸發方式**：群組成員在白名單群組裡如何呼叫 bot（`@bot` 提及、回覆 bot 訊息或指令）。
 - **MCP 工具箱規格（`cyclades-tools`）**：每個工具的目錄結構與 manifest 格式、MCP 傳輸選 stdio 還是本機 Streamable HTTP、merge 後手動或自動 reload、外部網站 cookie 與憑證的存放與輪替方式。
 - **無頭 Linux VM 上的訂閱登入**：在 VM 上同時完成 Claude、Codex、agy 三家訂閱登入的實務流程與憑證續期方式。
+- **長對話壓縮策略**：M4 第一版採「最近 N 則加字元上限」做跨廠家 handoff 注入；長期累積大量對話時，是否由背景摘要模型壓成摘要再注入。
 
 ## 之後（尚未排入里程碑）
 

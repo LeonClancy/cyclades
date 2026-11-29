@@ -3,6 +3,8 @@ import {
   type ActorInput,
   ActorSchema,
   AuthResultSchema,
+  type ChatNotification,
+  ChatReplySchema,
   ClientCommandSchema,
   type ClientInput,
   ClientMethods,
@@ -20,16 +22,21 @@ import {
   TokenSchema,
 } from "@cyclades/contract";
 import { z } from "zod";
-import { decodeFrame } from "./wire";
+import { decodeFrame, encodeFrame } from "./wire";
 
 type Failure = Extract<Result, { ok: false }>;
 type Success<T> = { ok: true; value: T };
 type WithActor = { actor?: ActorInput | undefined };
-type Request = Exclude<ClientInput, { type: "subscribe" | "unsubscribe" }> &
+type Request = Exclude<
+  ClientInput,
+  { type: "subscribe" | "unsubscribe" | "chatSubscribe" }
+> &
   WithActor;
 type Subscription = Omit<Extract<ClientInput, { type: "subscribe" }>, "type"> &
   WithActor;
 type EventListener = (record: EventRecord) => undefined;
+
+type ChatListener = (notification: ChatNotification) => undefined;
 
 const ConnectionSchema = z.strictObject({
   url: z.url({ protocol: /^wss?$/ }).refine((input) => {
@@ -37,7 +44,7 @@ const ConnectionSchema = z.strictObject({
     return !url.username && !url.password && !url.search && !url.hash;
   }),
   tokenFile: z.string().min(1),
-  role: z.enum(["cli", "telegram"]).default("cli"),
+  role: z.enum(["cli", "telegram", "admin"]).default("cli"),
   signal: z.instanceof(AbortSignal).optional(),
 });
 
@@ -51,6 +58,7 @@ export type DelosClient = Disposable & {
     onEvent: EventListener,
     signal?: AbortSignal,
   ): Promise<Success<RequestId> | Failure>;
+  subscribeChat(onReply: ChatListener, signal?: AbortSignal): Promise<Result>;
   unsubscribe(
     subscriptionId: RequestId,
     signal?: AbortSignal,
@@ -115,6 +123,7 @@ export async function connectDelos(
     return unavailable("Could not open delos connection.");
   }
 
+  let chatListener: ChatListener | undefined;
   const subscriptions = new Map<RequestId, EventListener>();
   const pending = new Map<RpcId, (result: Result) => void>();
   const connected = Promise.withResolvers<Success<DelosClient> | Failure>();
@@ -141,6 +150,7 @@ export async function connectDelos(
     connected.resolve(failed);
     for (const finish of pending.values()) finish(failed);
     subscriptions.clear();
+    chatListener = undefined;
     closed.resolve();
   });
   socket.addEventListener("error", () => {
@@ -187,26 +197,31 @@ export async function connectDelos(
       );
       return;
     }
-    const push = decoded.ok
-      ? EventPushSchema.safeParse(decoded.value)
-      : undefined;
-    if (!push?.success) {
-      console.warn("delos client: invalid message ignored");
-      return;
+    if (decoded.ok) {
+      try {
+        const push = EventPushSchema.safeParse(decoded.value);
+        if (push.success) {
+          const { subscriptionId, record } = push.data.params;
+          subscriptions.get(subscriptionId)?.(record);
+          return;
+        }
+        const reply = ChatReplySchema.safeParse(decoded.value);
+        if (reply.success) {
+          chatListener?.(reply.data.params);
+          return;
+        }
+      } catch {
+        console.error("delos client: notification listener failed");
+        return;
+      }
     }
-    const { subscriptionId, record } = push.data.params;
-    try {
-      subscriptions.get(subscriptionId)?.(record);
-    } catch {
-      console.error("delos client: event listener failed");
-    }
+    console.warn("delos client: invalid message ignored");
   });
 
   function transmitToken() {
     try {
       socket.send(
-        JSON.stringify({
-          jsonrpc: "2.0",
+        encodeFrame({
           id: authId,
           method: "auth.login",
           params: { token },
@@ -256,8 +271,7 @@ export async function connectDelos(
       try {
         const { type, ...params } = input.data;
         socket.send(
-          JSON.stringify({
-            jsonrpc: "2.0",
+          encodeFrame({
             id: requestId,
             method: ClientMethods[type],
             params:
@@ -300,6 +314,27 @@ export async function connectDelos(
       subscriptions.delete(id);
       // A canceled subscribe may already be registered remotely.
       if (result.error.code === "unavailable") socket.close();
+      return result;
+    },
+    async subscribeChat(onReply, signal) {
+      if (chatListener !== undefined)
+        return {
+          ok: false,
+          error: {
+            code: "conflict",
+            message: "Already subscribed to chat replies.",
+          },
+        };
+      chatListener = onReply;
+      const result = await submit(
+        RequestIdSchema.parse(crypto.randomUUID()),
+        { type: "chatSubscribe" },
+        signal,
+      );
+      if (!result.ok) {
+        chatListener = undefined;
+        if (result.error.code === "unavailable") socket.close();
+      }
       return result;
     },
     async unsubscribe(subscriptionId, signal, actor) {

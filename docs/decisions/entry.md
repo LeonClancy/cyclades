@@ -25,10 +25,11 @@ charter 第 1 條是「一個控制面，多個入口」。2026-11-28 程式從�
 | 角色 | 是誰 | 查詢、派工、傳話 | 回答需求決策 | 核准不可逆或對外的動作 | 核准能力要求（例如上網） |
 |---|---|---|---|---|---|
 | `cli` | 本人在自己的終端機 | 可以 | 可以（只在 TTY 互動模式） | 可以（只在 TTY 互動模式） | 可以 |
-| `telegram` | Telegram 入口行程，代表已綁定的本人帳號 | 可以 | 可以 | 可以（只限按鈕） | 可以 |
+| `telegram` | Telegram 入口行程，代表已綁定的本人帳號（群組白名單成員僅限聊天） | 可以 | 可以 | 可以（只限本人私訊按鈕） | 可以 |
+| `admin`（M5） | Web Admin 管理入口，代表已通過本機管理驗證的本人 | 可以 | 可以 | 可以 | 可以 |
+| `archon`（M4） | 私訊聊天的 Archon 調度角色（透過 motu 轉送，無本機檔案／shell 工具） | 可以 | **不可以** | **不可以** | **不可以** |
 | `motu` | 各台機器的常駐程式 | 不可以 | 不可以 | 不可以 | 不可以 |
-| `kybernetes`（之後） | 替本人做細部決定的角色 | 可以 | 可以，並通知本人，本人可以推翻 | **不可以** | 只依本人預先設定的政策 |
-| 對話 agent（之後） | 理解本人的話、幫忙派工 | 可以 | 不可以 | 不可以 | 不可以 |
+| `kybernetes`（之後） | 替本人做進階自動化決策的角色 | 可以 | 可以，並通知本人，本人可以推翻 | **不可以** | 只依本人預先設定的政策 |
 
 - 「不可以」由 delos 依角色拒絕，不靠入口或 prompt 自律。
 - 核准不可逆或對外的動作，必須是本人當下親手操作：CLI 的 TTY 互動、Telegram 的按鈕。這是整個安全設計的最後一道關卡。
@@ -58,13 +59,15 @@ charter 第 1 條是「一個控制面，多個入口」。2026-11-28 程式從�
 - 正式運作時，delos 放在一台常駐的雲端 VM；各台機器的 motu 主動外連 delos 的 HTTPS／WSS 端點，一律走 TLS，每台機器一個可以個別撤銷的 token。公司機器只要能往外連 HTTPS，不必裝 VPN。
 - 開發階段，delos、motu 與入口可以都在同一台機器上跑。位置、端點、資料目錄都由設定決定，不寫死。
 
-### 1.8 聊天 Session 與開發 Work 分離（2026-11-29 方向調整）
+### 1.8 聊天 Session、Archon 與開發 Work 分離（2026-11-29 方向調整）
 
-為了在同一個入口支援「日常與群組閒聊」「隨時切換供應商、模型與 effort」「需要時觸發開發流程替系統擴充工具」，入口背後的活動拆成兩條線：
+為了在同一個入口支援「日常與群組閒聊」「隨時切換供應商、模型與 effort」「用人話派工與管理工作」「需要時觸發開發流程替系統擴充工具」，入口背後的活動拆成兩條線：
 
 - **開發 Work（M1–M3）**：綁定 repo、建立 git worktree 與 sandbox、支援需求決策與不可逆動作核准，用於改專案或替獨立 MCP 工具箱（`cyclades-tools`）撰寫新工具。
-- **聊天 Session（M4 起）**：不綁 repo、不開 worktree、關閉本機檔案與 shell 工具，只掛載安全的 MCP 工具。由 delos 保存中立對話紀錄（Transcript）與目前設定（`provider`、`model`、`effort`），支援 `/provider`、`/model`、`/effort`、`/new` 與跨廠家脈絡交接。
-- **群組極簡邊界**：群組白名單內的一般成員只進入無本機權限的聊天 Session；切換供應商／模型／effort、開新 session、發起開發 Work 與核准不可逆動作一律只認本人帳號。
+- **聊天 Session（M4）**：不綁 repo、不開 worktree、關閉本機檔案與 shell 工具。由 delos 保存中立對話紀錄（Transcript）與目前設定（`provider`、`model`、`effort`），支援 `/provider`、`/model`、`/effort`、`/new` 與跨廠家脈絡交接。
+- **Archon（M4）**：本人私訊的聊天 Session 預設以 `archon` 模式執行，透過 motu 本機 loopback MCP 暴露 Delos 控制工具（查機器、查工作、派工、看摘要、傳話、停止），請求經 motu 既有的 WebSocket 轉交 delos 以 `archon` 角色驗證執行。agent 碰不到任何 delos token，也不能核准不可逆動作或代答需求決策；由 Archon 派出的 Work 繼承原私訊 bot 來源，事件與核准按鈕直接推回本人私訊。
+- **群組極簡邊界（M4）**：僅處理在 delos 群組白名單內的群組，預設需 `@bot` 提及或回覆 bot 訊息才回應（可在 Web Admin 依群組切換為每句皆回）。群組聊天一律以純 `chat` 模式執行（無本機工具、無 Archon 控制工具）；切換供應商／模型／effort、開新 session、發起開發 Work 與核准不可逆動作僅限本人帳號，核准按鈕只送本人私訊。
+- **Web Admin（M5）**：獨立入口 `apps/web`，透過 `@cyclades/delos/client` 連線，預設僅綁 `127.0.0.1` 並以管理密碼加 `HttpOnly; SameSite=Strict` cookie 驗證，管理機器、工作、核准、聊天 Session、Telegram 綁定、群組白名單與 delos token。
 - 記憶的暫定接法：工作偏好常駐在對話脈絡；過去的工作需要時向 Mouseion 查詢；各台機器上的開發 agent 不直接連 Mouseion。
 
 ## 第二部分：Telegram 專屬的規則
@@ -73,7 +76,8 @@ charter 第 1 條是「一個控制面，多個入口」。2026-11-28 程式從�
 
 - 用 long polling（`getUpdates`）收訊息，不開入站埠。
 - bot token 只存在跑 Telegram 入口的那台機器的設定檔，不進 delos，也從所有 agent 的環境變數濾掉。bot token 與 Telegram 入口連 delos 的 token 是兩份不同的憑證。
-- 只處理私人聊天（`chat.type` 為 `private`）。群組、頻道的訊息一律忽略。
+- 支援私人聊天與 delos 白名單內的群組聊天（`group`、`supergroup`）。未列入白名單的群組與頻道訊息一律忽略。
+- 派開發工作的手動指令為 `/work`；`/new` 保留給開啟新的聊天 Session；`/provider`、`/model`、`/effort`、`/session` 控制目前對話設定。
 
 ### 2.2 身分：一次性配對碼綁定本人帳號
 

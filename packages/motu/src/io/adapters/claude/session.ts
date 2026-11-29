@@ -6,15 +6,19 @@ import {
   query,
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
-import type { Effort } from "@cyclades/contract";
+import { type Effort, ModelNameSchema } from "@cyclades/contract";
 import { z } from "zod";
-import type {
-  MotuPorts,
-  Session,
-  SessionSettings,
-  ToolCall,
-  Turn,
-  TurnResult,
+import {
+  type ChatSession,
+  type ChatSessionSettings,
+  type ChatTurn,
+  type MotuPorts,
+  type Session,
+  type SessionSettings,
+  summarizeChatToolInput,
+  type ToolCall,
+  type Turn,
+  type TurnResult,
 } from "../../../control/ports";
 
 export const claudeCapabilities = {
@@ -441,6 +445,319 @@ export function createClaudeSession(
     },
     [Symbol.dispose]() {
       active?.driver.close();
+    },
+  };
+}
+
+const ChatResult = z.object({
+  type: z.literal("result"),
+  subtype: z.literal("success"),
+  is_error: z.literal(false),
+  result: z.string().min(1),
+  modelUsage: z.record(z.string(), UsageSchema).optional(),
+  total_cost_usd: z.number().nonnegative().optional(),
+  num_turns: z.int().nonnegative().optional(),
+});
+const ChatToolResultMessage = z.object({
+  type: z.literal("user"),
+  message: z.object({
+    content: z.array(
+      z.looseObject({
+        type: z.string(),
+        tool_use_id: z.string().optional(),
+        is_error: z.boolean().optional(),
+      }),
+    ),
+  }),
+});
+type ChatSdk = (
+  request: Parameters<typeof query>[0],
+) => Pick<
+  Query,
+  "close" | "setModel" | "setMaxThinkingTokens" | "applyFlagSettings"
+> &
+  AsyncIterable<unknown>;
+
+export function createClaudeChatSession(
+  effortOptions: (
+    effort: Effort | undefined,
+  ) => Pick<Options, "effort" | "thinking">,
+  settings: ChatSessionSettings,
+  sdk: ChatSdk = query,
+): ChatSession {
+  const lifetime = new AbortController();
+  const { cwd, allowWeb, archonMcp } = settings;
+  let driver: ReturnType<ChatSdk> | undefined;
+  let messages: AsyncIterator<unknown> | undefined;
+  let controller: ReadableStreamDefaultController<SDKUserMessage> | undefined;
+  let currentModel: ChatTurn["model"];
+  let currentEffort: ChatTurn["effort"];
+  let currentOnCall: ChatTurn["onCall"];
+  const pendingCalls = new Map<
+    string,
+    { name: string; summary?: string; startedAt: number }
+  >();
+  let previous = { inputTokens: 0, outputTokens: 0, costUsd: 0, turns: 0 };
+  let verified = false;
+  const webTools = allowWeb ? ["WebSearch", "WebFetch"] : [];
+  const allows = (name: string) =>
+    webTools.includes(name) ||
+    (archonMcp !== undefined && name.startsWith("mcp__cyclades__cyclades_"));
+
+  function flushPending(status: "ok" | "error") {
+    const now = Date.now();
+    for (const call of pendingCalls.values()) {
+      currentOnCall?.({
+        name: call.name,
+        ...(call.summary === undefined ? {} : { summary: call.summary }),
+        status,
+        durationMs: Math.max(0, now - call.startedAt),
+      });
+    }
+    pendingCalls.clear();
+  }
+
+  function launch({ model, effort }: ChatTurn) {
+    const input = new ReadableStream<SDKUserMessage>({
+      start(stream) {
+        controller = stream;
+      },
+    });
+    driver = sdk({
+      prompt: input,
+      options: {
+        cwd,
+        ...(model === undefined ? {} : { model }),
+        ...effortOptions(effort),
+        ...(settings.binaryPath === undefined
+          ? {}
+          : { pathToClaudeCodeExecutable: settings.binaryPath }),
+        systemPrompt: settings.instructions,
+        settingSources: [],
+        persistSession: false,
+        skills: [],
+        tools: webTools,
+        allowedTools: [
+          ...webTools,
+          ...(archonMcp === undefined ? [] : ["mcp__cyclades__*"]),
+        ],
+        disallowedTools: [
+          "Read",
+          "Edit",
+          "Write",
+          "Glob",
+          "Grep",
+          "Bash",
+          "Agent",
+          ...(allowWeb ? [] : ["WebFetch", "WebSearch"]),
+          "AskUserQuestion",
+        ],
+        permissionMode: "dontAsk",
+        strictMcpConfig: true,
+        mcpServersDelivery: "initialize",
+        mcpServers:
+          archonMcp === undefined
+            ? {}
+            : {
+                cyclades: {
+                  type: "http",
+                  url: archonMcp.url,
+                  headers: { Authorization: `Bearer ${archonMcp.token}` },
+                },
+              },
+        env: {
+          ...settings.environment,
+          ...(settings.configDir === undefined
+            ? {}
+            : { CLAUDE_CONFIG_DIR: settings.configDir }),
+          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
+        },
+        abortController: lifetime,
+        settings: {
+          autoMemoryEnabled: false,
+          disableClaudeAiConnectors: true,
+          disableBundledSkills: true,
+          disableCommandPluginSources: true,
+          permissions: {
+            blockReadsOutsideWorkingDirectories: true,
+            blockWritesOutsideWorkingDirectories: true,
+            disableBypassPermissionsMode: "disable",
+          },
+        },
+        sandbox: {
+          enabled: true,
+          failIfUnavailable: true,
+          allowUnsandboxedCommands: false,
+          filesystem: {
+            denyRead: settings.deniedPaths,
+            denyWrite: settings.deniedPaths,
+          },
+          network: {
+            allowedDomains: [],
+            strictAllowlist: true,
+            allowLocalBinding: false,
+          },
+        },
+        hooks: {
+          PreToolUse: [
+            {
+              onFailure: "block",
+              hooks: [
+                async (raw) => {
+                  const call = HookSchema.safeParse(raw);
+                  if (!call.success)
+                    return hookDecision("deny", "Tool unavailable in chat.");
+                  const summary = summarizeChatToolInput(call.data.tool_input);
+                  const ok =
+                    verified &&
+                    allows(call.data.tool_name) &&
+                    !lifetime.signal.aborted;
+                  if (ok) {
+                    pendingCalls.set(call.data.tool_use_id, {
+                      name: call.data.tool_name,
+                      ...(summary === undefined ? {} : { summary }),
+                      startedAt: Date.now(),
+                    });
+                    return hookDecision("allow");
+                  }
+                  currentOnCall?.({
+                    name: call.data.tool_name,
+                    ...(summary === undefined ? {} : { summary }),
+                    status: "denied",
+                  });
+                  return hookDecision("deny", "Tool unavailable in chat.");
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    messages = driver[Symbol.asyncIterator]();
+  }
+
+  return {
+    async run(turn) {
+      turn.signal.throwIfAborted();
+      const abort = () => {
+        lifetime.abort();
+        driver?.close();
+      };
+      turn.signal.addEventListener("abort", abort, { once: true });
+      currentOnCall = turn.onCall;
+      pendingCalls.clear();
+      let completed = false;
+      try {
+        if (driver === undefined) launch(turn);
+        else {
+          if (turn.model !== currentModel) await driver.setModel(turn.model);
+          if (turn.effort !== currentEffort) {
+            if (turn.effort === "off" || currentEffort === "off")
+              await driver.setMaxThinkingTokens(
+                turn.effort === "off" ? 0 : null,
+              );
+            await driver.applyFlagSettings({
+              effortLevel: turn.effort === "off" ? null : (turn.effort ?? null),
+            });
+          }
+        }
+        currentModel = turn.model;
+        currentEffort = turn.effort;
+        if (controller === undefined || messages === undefined)
+          throw new Error("Claude chat did not initialize.");
+        turn.signal.throwIfAborted();
+        controller.enqueue(userMessage(turn.text));
+        while (true) {
+          const item = await messages.next();
+          turn.signal.throwIfAborted();
+          if (item.done) throw new Error("Claude chat exited.");
+          const init = InitSchema.safeParse(item.value);
+          if (init.success) {
+            if (!init.data.tools.every(allows))
+              throw new Error("Claude exposed a disabled chat tool.");
+            verified = true;
+            continue;
+          }
+          const toolResults = ChatToolResultMessage.safeParse(item.value);
+          if (toolResults.success) {
+            for (const block of toolResults.data.message.content) {
+              if (block.type !== "tool_result" || !block.tool_use_id) continue;
+              const pending = pendingCalls.get(block.tool_use_id);
+              if (pending === undefined) continue;
+              pendingCalls.delete(block.tool_use_id);
+              currentOnCall?.({
+                name: pending.name,
+                ...(pending.summary === undefined
+                  ? {}
+                  : { summary: pending.summary }),
+                status: block.is_error ? "error" : "ok",
+                durationMs: Math.max(0, Date.now() - pending.startedAt),
+              });
+            }
+            continue;
+          }
+          if (
+            !z.object({ type: z.literal("result") }).safeParse(item.value)
+              .success
+          )
+            continue;
+          if (!verified)
+            throw new Error("Claude did not verify its chat tools.");
+          const data = ChatResult.parse(item.value);
+          flushPending("ok");
+          completed = true;
+          let usage:
+            | { inputTokens: number; outputTokens: number; costUsd?: number }
+            | undefined;
+          let turns: number | undefined;
+          let model: ReturnType<typeof ModelNameSchema.safeParse>["data"];
+          if (data.modelUsage !== undefined) {
+            const entries = Object.entries(data.modelUsage);
+            model = ModelNameSchema.safeParse(entries[0]?.[0]).data;
+            const inputTokens = entries.reduce(
+              (sum, [, item]) => sum + item.inputTokens,
+              0,
+            );
+            const outputTokens = entries.reduce(
+              (sum, [, item]) => sum + item.outputTokens,
+              0,
+            );
+            const costUsd = Math.max(
+              data.total_cost_usd ?? 0,
+              entries.reduce((sum, [, item]) => sum + item.costUSD, 0),
+            );
+            usage = {
+              inputTokens: Math.max(0, inputTokens - previous.inputTokens),
+              outputTokens: Math.max(0, outputTokens - previous.outputTokens),
+              costUsd: Math.max(0, costUsd - previous.costUsd),
+            };
+            const nextTurns = data.num_turns ?? previous.turns;
+            turns =
+              data.num_turns === undefined
+                ? undefined
+                : Math.max(0, nextTurns - previous.turns);
+            previous = { inputTokens, outputTokens, costUsd, turns: nextTurns };
+          } else if (data.num_turns !== undefined) {
+            turns = Math.max(0, data.num_turns - previous.turns);
+            previous = { ...previous, turns: data.num_turns };
+          }
+          return {
+            reply: data.result,
+            ...(model === undefined ? {} : { model }),
+            ...(turns === undefined ? {} : { turns }),
+            ...(usage === undefined ? {} : { usage }),
+          };
+        }
+      } finally {
+        if (!completed) flushPending("error");
+        currentOnCall = undefined;
+        turn.signal.removeEventListener("abort", abort);
+      }
+    },
+    async [Symbol.asyncDispose]() {
+      lifetime.abort();
+      driver?.close();
+      await messages?.return?.();
     },
   };
 }

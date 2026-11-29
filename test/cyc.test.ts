@@ -3,13 +3,14 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCyc } from "../apps/cli/src/control/cyc";
-import { readOptions } from "../apps/cli/src/io/options";
+import { readOptions, usage } from "../apps/cli/src/io/options";
 import { showEvent } from "../apps/cli/src/io/terminal";
 import {
   DecisionIdSchema,
   type EventRecord,
   MachineIdSchema,
   RequestIdSchema,
+  TelegramGroupSchema,
   type Work,
   WorkIdSchema,
 } from "../packages/contract/src/main";
@@ -104,6 +105,134 @@ test("cyc rejects malformed agent, model and effort flags before connecting", as
   }
 });
 
+test("cyc parses Telegram bindings and allowlist management with signed chat IDs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cyc-telegram-"));
+  try {
+    const config = join(dir, "cyc.json");
+    await Bun.write(
+      config,
+      JSON.stringify({ url: "ws://127.0.0.1:7001/", tokenFile: "/fixture" }),
+    );
+    const parse = (...args: string[]) =>
+      readOptions(["--config", config, ...args]);
+    const bot = ["telegram", "--bot", "work"];
+    const group = [...bot, "--chat", "-1001234567890"];
+    expect(await parse("bind", ...bot, "--account", "1234")).toMatchObject({
+      command: {
+        type: "createBinding",
+        channel: "telegram",
+        bot: "work",
+        account: "1234",
+      },
+    });
+    expect(await parse("bindings")).toMatchObject({
+      command: { type: "listBindings" },
+    });
+    expect(await parse("groups", "--bot", "work")).toMatchObject({
+      command: { type: "listGroups", channel: "telegram", bot: "work" },
+    });
+    expect(await parse("group", "remove", ...group)).toMatchObject({
+      command: { type: "removeGroup", bot: "work", chatId: "-1001234567890" },
+    });
+    expect(
+      await parse(
+        "group",
+        "add",
+        ...group,
+        "--title",
+        "Demo group",
+        "--trigger",
+        "always",
+        "--agent",
+        "codex",
+        "--model",
+        "vendor/name",
+        "--effort",
+        "low",
+        "--machine",
+        "desk",
+      ),
+    ).toMatchObject({
+      command: {
+        type: "upsertGroup",
+        bot: "work",
+        chatId: "-1001234567890",
+        title: "Demo group",
+        trigger: "always",
+        defaultAgent: "codex",
+        defaultModel: "vendor/name",
+        defaultEffort: "low",
+        machine: "desk",
+      },
+    });
+    await expect(
+      parse("group", "add", ...bot, "--chat", "1234"),
+    ).rejects.toThrow();
+    await expect(
+      parse("group", "remove", ...group, "--title", "unexpected"),
+    ).rejects.toThrow("Option --title");
+    await expect(parse("bind", ...bot)).rejects.toThrow();
+    expect(usage).toContain("group add telegram --bot <name> --chat <chatId>");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cyc renders an allowlisted group with its trigger and settings", async () => {
+  const group = TelegramGroupSchema.parse({
+    bot: "work",
+    channel: "telegram",
+    chatId: "-100123",
+    trigger: "mention",
+    title: "Demo",
+    defaultAgent: "codex",
+    defaultModel: "fixture",
+    defaultEffort: "low",
+    machine: "desk",
+  });
+  const printed: string[] = [];
+  const client: DelosClient = {
+    closed: Promise.resolve(),
+    async request() {
+      return { ok: true, value: { type: "groups", groups: [group] } };
+    },
+    async subscribe() {
+      throw new Error("Unexpected event subscription.");
+    },
+    async subscribeChat() {
+      throw new Error("Unexpected chat subscription.");
+    },
+    async unsubscribe() {
+      throw new Error("Unexpected unsubscription.");
+    },
+    [Symbol.dispose]() {},
+  };
+  expect(
+    await runCyc(
+      { type: "listGroups", channel: "telegram", bot: "work" },
+      { url: "ws://127.0.0.1:1", tokenFile: "/fixture" },
+      {
+        async connect() {
+          return { ok: true, value: client };
+        },
+        print(text) {
+          printed.push(text);
+        },
+        error(text) {
+          throw new Error(text);
+        },
+        event() {},
+        ask: undefined,
+        async delay() {},
+      },
+      new AbortController().signal,
+    ),
+  ).toBe(true);
+  expect(printed).toEqual([
+    'telegram bot=work chat=-100123 trigger=mention agent=codex model=fixture effort=low machine=desk "Demo"',
+  ]);
+});
+
 test("cyc resolves unique short work ID prefixes and rejects missing or ambiguous ones", async () => {
   const workA = WorkIdSchema.parse("11111111-aaaa-4111-8111-111111111111");
   const workB = WorkIdSchema.parse("11111111-bbbb-4111-8111-222222222222");
@@ -138,6 +267,9 @@ test("cyc resolves unique short work ID prefixes and rejects missing or ambiguou
           };
         },
         async subscribe() {
+          throw new Error("Unused");
+        },
+        async subscribeChat() {
           throw new Error("Unused");
         },
         async unsubscribe() {
@@ -259,6 +391,9 @@ test("cyc watch replays from its last seq across reconnects and does not answer 
           },
           async unsubscribe() {
             throw new Error("Disconnect ends the subscription.");
+          },
+          async subscribeChat() {
+            throw new Error("Unused");
           },
           async subscribe({ afterSeq }, onEvent) {
             cursors.push(afterSeq);

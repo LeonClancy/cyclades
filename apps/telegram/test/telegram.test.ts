@@ -1,9 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  TelegramAccountSchema,
+  type Agent,
+  TelegramChatIdSchema,
+  TokenIdSchema,
   type WorkId,
   WorkIdSchema,
 } from "@cyclades/contract";
@@ -11,11 +13,22 @@ import { connectDelos, type DelosClient } from "@cyclades/delos/client";
 import { startDelos } from "@cyclades/delos/server";
 import { z } from "zod";
 import { openStore } from "../../../packages/delos/src/store/store";
-import type { MotuSettings } from "../../../packages/motu/src/control/ports";
-import { createClaudeSession } from "../../../packages/motu/src/io/adapters/claude/session";
+import type {
+  ArchonMcpEndpoint,
+  ChatAdapterFactory,
+  MotuSettings,
+} from "../../../packages/motu/src/control/ports";
+import {
+  claudeCapabilities,
+  createClaudeSession,
+} from "../../../packages/motu/src/io/adapters/claude/session";
+import { codexCapabilities } from "../../../packages/motu/src/io/adapters/codex/session";
+import { geminiCapabilities } from "../../../packages/motu/src/io/adapters/gemini/session";
 import { claudeEffortOptions } from "../../../packages/motu/src/logic/isolation";
 import { startMotu } from "../../../packages/motu/src/main";
 import { openBotApi } from "../src/io/bot-api";
+import { readUpdates } from "../src/io/updates";
+import { botCommands } from "../src/logic/commands";
 import { startTelegram } from "../src/main";
 import { openTelegramStore } from "../src/store/store";
 
@@ -109,12 +122,15 @@ function fakeBot() {
     account: string;
     text: string;
     markup?: z.infer<typeof Markup> | undefined;
+    replyTo?: number | undefined;
   }[] = [];
   const callbacks: { id: string; text: string }[] = [];
   const cleared: number[] = [];
   const sends: number[] = [];
+  const registeredCommands: { command: string; description: string }[][] = [];
   let confirmed = 0;
   let throttle = false;
+  let failCommands = false;
   let ambiguous: string | undefined;
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -123,6 +139,28 @@ function fakeBot() {
       const method = new URL(request.url).pathname.split("/").at(-1);
       const input: unknown = await request.json();
       switch (method) {
+        case "getMe":
+          return Response.json({
+            ok: true,
+            result: { id: 100, username: "fixture_bot" },
+          });
+        case "setMyCommands": {
+          if (failCommands) {
+            return Response.json(
+              { ok: false, error_code: 500, description: "failed" },
+              { status: 500 },
+            );
+          }
+          const { commands } = z
+            .object({
+              commands: z.array(
+                z.object({ command: z.string(), description: z.string() }),
+              ),
+            })
+            .parse(input);
+          registeredCommands.push(commands);
+          return Response.json({ ok: true, result: true });
+        }
         case "getUpdates": {
           const { offset } = z
             .object({ offset: z.int().default(0) })
@@ -144,11 +182,12 @@ function fakeBot() {
               { status: 429 },
             );
           }
-          const { chat_id, text, reply_markup } = z
+          const { chat_id, text, reply_markup, reply_parameters } = z
             .object({
               chat_id: TextOrNumber,
               text: z.string(),
               reply_markup: Markup.optional(),
+              reply_parameters: z.object({ message_id: z.int() }).optional(),
             })
             .parse(input);
           const id = sent.length + 1;
@@ -157,6 +196,7 @@ function fakeBot() {
             account: String(chat_id),
             text,
             markup: reply_markup,
+            replyTo: reply_parameters?.message_id,
           });
           if (ambiguous !== undefined && text.includes(ambiguous)) {
             ambiguous = undefined;
@@ -201,6 +241,10 @@ function fakeBot() {
     callbacks,
     cleared,
     sends,
+    registeredCommands,
+    failSetCommands() {
+      failCommands = true;
+    },
     rateLimitNextSend() {
       throttle = true;
     },
@@ -214,16 +258,31 @@ function fakeBot() {
         chat?: number;
         type?: string;
         reply?: number;
+        replyFrom?: number;
+        entities?: { type: string; offset: number; length: number }[];
       } = {},
     ) {
-      const { from = account, chat = from, type = "private", reply } = options;
+      const {
+        from = account,
+        chat = from,
+        type = "private",
+        reply,
+        replyFrom,
+        entities,
+      } = options;
       return enqueue({
         message: {
           text,
           from: { id: from, is_bot: false },
           chat: { id: chat, type },
+          entities,
           reply_to_message:
-            reply === undefined ? undefined : { message_id: reply },
+            reply === undefined
+              ? undefined
+              : {
+                  message_id: reply,
+                  from: replyFrom === undefined ? undefined : { id: replyFrom },
+                },
         },
       });
     },
@@ -282,7 +341,7 @@ test("credentials must be 0600 and Bot API failures never disclose the token or 
   api.loseNextReplyContaining("delivery");
   let message: string | undefined;
   try {
-    await bot.send(TelegramAccountSchema.parse(String(account)), "delivery");
+    await bot.send(TelegramChatIdSchema.parse(String(account)), "delivery");
   } catch (error) {
     if (!(error instanceof Error)) throw error;
     message = error.message;
@@ -290,6 +349,60 @@ test("credentials must be 0600 and Bot API failures never disclose the token or 
   expect(message).toBe("Telegram sendMessage response rejected.");
   expect(message).not.toContain(syntheticToken);
   expect(message).not.toContain(api.url);
+  expect(await bot.getMe(AbortSignal.timeout(1_000))).toEqual({
+    id: 100,
+    username: "fixture_bot",
+  });
+  await bot.send(
+    TelegramChatIdSchema.parse("-100123"),
+    "group response",
+    undefined,
+    23,
+  );
+  expect(api.sent.at(-1)).toMatchObject({ account: "-100123", replyTo: 23 });
+});
+
+test("Telegram validates group entities, displays a bounded speaker and ignores bot and channel updates", () => {
+  const message = {
+    from: {
+      id: outsider,
+      is_bot: false,
+      first_name: `\u0000Guest ${"🧪".repeat(100)}`,
+    },
+    chat: { id: -100123, type: "group" },
+    text: "🧪 @FIXTURE_BOT hello",
+    entities: [{ type: "mention", offset: 3, length: 12 }],
+    reply_to_message: { message_id: 8, from: { id: 100, is_bot: true } },
+  };
+  const [group, channel, bot] = readUpdates(
+    [
+      { update_id: 1, message },
+      {
+        update_id: 2,
+        message: { ...message, chat: { ...message.chat, type: "channel" } },
+      },
+      {
+        update_id: 3,
+        message: { ...message, from: { id: 100, is_bot: true } },
+      },
+    ],
+    { id: 100, username: "fixture_bot" },
+  );
+  expect(group?.input).toMatchObject({
+    chatKind: "group",
+    chatId: "-100123",
+    actor: { account: String(outsider) },
+    mentioned: true,
+    repliedToBot: true,
+    replyToMessageId: 8,
+  });
+  if (group?.input?.type !== "message")
+    throw new Error("Missing fixture message.");
+  expect(group.input.speaker).toStartWith("Guest ");
+  expect(group.input.speaker.length).toBeLessThanOrEqual(128);
+  expect(group.input.speaker.isWellFormed()).toBe(true);
+  expect(channel).toEqual({ seq: 2 });
+  expect(bot).toEqual({ seq: 3 });
 });
 
 test("real delos and motu drive Telegram pairing, decisions, approval and replay through the fake Bot API", async () => {
@@ -484,6 +597,11 @@ test("real delos and motu drive Telegram pairing, decisions, approval and replay
         };
       });
     },
+    {
+      claude: () => {
+        throw new Error("This fixture only handles Work.");
+      },
+    },
   );
   using _releaseGate = { [Symbol.dispose]: () => approvalGate.resolve() };
   await until(async () => {
@@ -521,12 +639,12 @@ test("real delos and motu drive Telegram pairing, decisions, approval and replay
   try {
     telegram = await startTelegram(config, api.url);
     api.rateLimitNextSend();
-    api.message("/new demo ignore this group", {
+    api.message("/work demo ignore this group", {
       chat: -100,
       type: "supergroup",
     });
     api.message("/works", { chat: outsider });
-    api.message("/new demo denied", { from: outsider });
+    api.message("/work demo denied", { from: outsider });
     const rejected = await find("此帳號未綁定");
     expect(rejected.account).toBe(String(outsider));
     expect(api.sent).toHaveLength(1);
@@ -565,15 +683,15 @@ test("real delos and motu drive Telegram pairing, decisions, approval and replay
       'claude {"auditAllToolCalls":true',
     );
     api.message("/help");
-    const help = await find("/new [--agent");
-    api.message("/new --effort max demo invalid");
-    await find("/new [--agent", help.id);
+    const help = await find("/work [--agent");
+    api.message("/work --effort max demo invalid");
+    await find("/work [--agent", help.id);
 
-    api.message("/new --agent gemini demo disabled");
+    api.message("/work --agent gemini demo disabled");
     await find("Agent is unavailable");
 
     api.message(
-      "/new --model fixture-telegram --effort medium --agent claude demo first",
+      "/work --model fixture-telegram --effort medium --agent claude demo first",
     );
     const asked = await find("需要決策");
     const dispatched = await find("已派工");
@@ -724,7 +842,7 @@ test("real delos and motu drive Telegram pairing, decisions, approval and replay
     ).toBe(false);
 
     api.loseNextReplyContaining("需要決策");
-    api.message("/new demo ambiguous delivery");
+    api.message("/work demo ambiguous delivery");
     const ambiguousWork = await until(async () => {
       const result = await cli.request({ type: "works" });
       return result.ok && result.value.type === "works"
@@ -800,3 +918,492 @@ test("real delos and motu drive Telegram pairing, decisions, approval and replay
     await telegram?.[Symbol.asyncDispose]();
   }
 }, 20_000);
+
+async function archonTool(
+  endpoint: ArchonMcpEndpoint,
+  name: string,
+  args = {},
+) {
+  const response = await fetch(endpoint.url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${endpoint.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    }),
+  });
+  expect(response.ok).toBe(true);
+  const body: unknown = await response.json();
+  return z
+    .union([
+      z.object({
+        result: z.object({
+          isError: z.boolean(),
+          content: z.array(z.object({ text: z.string() })),
+        }),
+      }),
+      z.object({ error: z.object({ code: z.int() }) }),
+    ])
+    .parse(body);
+}
+
+test("Telegram routes private Archon and allowlisted group chat through real delos and motu", async () => {
+  using temp = fixture();
+  await using api = fakeBot();
+  const dataDir = join(temp.path, "delos");
+  const botTokenFile = join(temp.path, "bot.token");
+  const delosTokenFile = join(temp.path, "telegram.token");
+  const cliToken = join(temp.path, "cli.token");
+  const motuToken = "a".repeat(64);
+  const operatorToken = "b".repeat(64);
+  const telegramToken = "c".repeat(64);
+  mkdirSync(dataDir);
+  {
+    using store = openStore(join(dataDir, "delos.sqlite"));
+    for (const [role, name, token] of [
+      ["cli", "operator", operatorToken],
+      ["telegram", "work", telegramToken],
+      ["motu", "desk", motuToken],
+    ] as const)
+      store.issueToken(
+        TokenIdSchema.parse(crypto.randomUUID()),
+        new Bun.CryptoHasher("sha256").update(token).digest("hex"),
+        role,
+        name,
+        Date.now(),
+      );
+  }
+  writeFileSync(botTokenFile, syntheticToken, { mode: 0o600 });
+  writeFileSync(cliToken, operatorToken, { mode: 0o600 });
+  writeFileSync(delosTokenFile, telegramToken, { mode: 0o600 });
+
+  const repo = {
+    path: join(temp.path, "demo"),
+    pushDestination: join(temp.path, "bare.git"),
+    trusted: false,
+    allowWeb: false,
+    disabledTools: [],
+  };
+  git(temp.path, "init", "--template=", "--quiet", repo.path);
+  git(
+    temp.path,
+    "init",
+    "--template=",
+    "--quiet",
+    "--bare",
+    repo.pushDestination,
+  );
+  git(repo.path, "commit", "--allow-empty", "-m", "Initial fixture");
+
+  const observed: {
+    agent: Agent;
+    native: number;
+    text: string;
+    hasMcp: boolean;
+    model?: string;
+    effort?: string;
+  }[] = [];
+  let nativeCount = 0;
+  const chatAdapter =
+    (agent: Agent): ChatAdapterFactory =>
+    (settings) => {
+      const native = ++nativeCount;
+      return {
+        async run({ text, model, effort }) {
+          observed.push({
+            agent,
+            native,
+            text,
+            hasMcp: settings.archonMcp !== undefined,
+            ...(model === undefined ? {} : { model }),
+            ...(effort === undefined ? {} : { effort }),
+          });
+          expect(settings.instructions).toContain(
+            "no local file, shell or web tools",
+          );
+          if (settings.mode === "chat")
+            expect(settings.archonMcp).toBeUndefined();
+          else expect(settings.archonMcp).toBeDefined();
+
+          if (text === "fail for this chat")
+            throw new Error("synthetic backend failure");
+          if (text === "send a long reply") return "x".repeat(4200);
+          if (
+            text === "查詢機器並派工" ||
+            text.endsWith("\nCurrent message:\n查詢機器並派工")
+          ) {
+            const mcp = settings.archonMcp;
+            if (mcp === undefined) throw new Error("Missing Archon endpoint.");
+            const machines = await archonTool(mcp, "cyclades_list_machines");
+            expect(machines).toMatchObject({ result: { isError: false } });
+            expect(
+              "result" in machines && machines.result.content[0]?.text,
+            ).toContain("desk");
+            for (const name of [
+              "cyclades_answer_approval",
+              "cyclades_group_upsert",
+              "shell",
+              "read_file",
+            ])
+              expect(await archonTool(mcp, name)).toMatchObject({
+                error: { code: -32602 },
+              });
+            const work = await archonTool(mcp, "cyclades_start_work", {
+              repo: "demo",
+              prompt: "MCP fixture",
+              agent: "codex",
+            });
+            expect(work).toMatchObject({ result: { isError: false } });
+            return "Archon 已經派工。";
+          }
+          return `${agent} 回覆`;
+        },
+        async [Symbol.asyncDispose]() {},
+      };
+    };
+  await using delos = startDelos({ dataDir, port: 0 });
+  await using _motu = await startMotu(
+    {
+      name: "desk",
+      dataDir: join(temp.path, "motu"),
+      home: temp.path,
+      environment: { HOME: temp.path },
+      extraEnv: [],
+      deniedPaths: [],
+      privatePaths: [],
+      allowedDomains: [],
+      allowWeb: false,
+      repos: { demo: repo },
+    },
+    delos.url,
+    motuToken,
+    {
+      claude: {
+        capabilities: claudeCapabilities,
+        create() {
+          throw new Error("Fixture does not start Claude Work.");
+        },
+      },
+      codex: {
+        capabilities: codexCapabilities,
+        create({ worktree }) {
+          return {
+            exited: new Promise<void>(() => {}),
+            async run(turn) {
+              turn.onStarted();
+              expect(
+                await turn.onApproval(
+                  { kind: "shell", command: "fixture command" },
+                  "Fixture approval",
+                ),
+              ).toBe("deny");
+              git(
+                worktree.path,
+                "commit",
+                "--allow-empty",
+                "-m",
+                "Fixture result",
+              );
+              return { type: "completed", summary: "MCP fixture completed." };
+            },
+            async interrupt() {},
+            steer() {
+              return false;
+            },
+            [Symbol.dispose]() {},
+          };
+        },
+      },
+      gemini: {
+        capabilities: geminiCapabilities,
+        create() {
+          throw new Error("Fixture does not start Gemini Work.");
+        },
+      },
+    },
+    {
+      claude: chatAdapter("claude"),
+      codex: chatAdapter("codex"),
+      gemini: chatAdapter("gemini"),
+    },
+  );
+
+  const cliConfig = join(temp.path, "cyc.json");
+  await Bun.write(
+    cliConfig,
+    JSON.stringify({ url: delos.url, tokenFile: cliToken }),
+  );
+  const cliCommand = (...args: string[]) =>
+    run("cyc", "--config", cliConfig, ...args);
+  const connected = await connectDelos({ url: delos.url, tokenFile: cliToken });
+  if (!connected.ok) throw new Error("Fixture CLI could not authenticate.");
+  using cli = connected.value;
+  await until(async () => {
+    const result = await cli.request({ type: "machines" });
+    return result.ok && result.value.type === "machines"
+      ? result.value.machines.find(({ online }) => online)
+      : undefined;
+  });
+
+  expect(
+    await cliCommand(
+      "bind",
+      "telegram",
+      "--bot",
+      "work",
+      "--account",
+      String(account),
+    ),
+  ).toBe("telegram bot=work account=12345");
+  expect(await cliCommand("bindings")).toContain("bot=work account=12345");
+  await using _telegram = await startTelegram(
+    {
+      delosUrl: delos.url,
+      delosTokenFile,
+      botTokenFile,
+      bot: "work",
+      dataDir: join(temp.path, "telegram"),
+    },
+    api.url,
+  );
+
+  type MessageOptions = Parameters<typeof api.message>[1];
+  async function say(text: string, fragment: string, options?: MessageOptions) {
+    const last = api.sent.length;
+    api.message(text, options);
+    try {
+      return await until(() =>
+        api.sent.slice(last).find((reply) => reply.text.includes(fragment)),
+      );
+    } catch (cause) {
+      throw new Error(`Missing fixture reply ${fragment} for ${text}`, {
+        cause,
+      });
+    }
+  }
+  async function quiet(text: string, options?: MessageOptions) {
+    const last = api.sent.length;
+    const turns = observed.length;
+    await api.waitForUpdate(api.message(text, options));
+    expect(api.sent).toHaveLength(last);
+    expect(observed).toHaveLength(turns);
+  }
+
+  expect((await say("私訊前情", "claude 回覆")).account).toBe(String(account));
+  expect(observed.at(-1)?.hasMcp).toBe(true);
+  const firstSession = await say("/session", "Archon");
+  await say("/provider codex", "Agent　codex");
+  await say("/model fixture-chat", "Model　fixture-chat");
+  await say("/effort low", "Effort　low");
+  await say("繼續聊", "codex 回覆");
+  expect(observed.at(-1)).toMatchObject({
+    model: "fixture-chat",
+    effort: "low",
+  });
+  expect(observed.at(-1)?.text).toContain("私訊前情");
+  expect(observed.at(-1)?.text).toContain("claude 回覆");
+  const codexNative = observed.at(-1)?.native;
+  await say("同一個對話", "codex 回覆");
+  expect(observed.at(-1)).toMatchObject({
+    native: codexNative,
+    text: "同一個對話",
+  });
+  await say("/model default", "Model　預設");
+  await say("/effort default", "Effort　預設");
+  expect((await say("/new", "Archon")).text.split("（")[0]).not.toBe(
+    firstSession.text.split("（")[0],
+  );
+  await say("新的對話", "codex 回覆");
+  expect(observed.at(-1)?.native).not.toBe(codexNative);
+  expect(observed.at(-1)?.text).toBe("新的對話");
+  expect(
+    (await say("send a long reply", "xxxx")).text.length,
+  ).toBeLessThanOrEqual(4096);
+  const failed = await say("fail for this chat", "聊天暫時無法完成");
+  expect(failed.text).not.toContain("synthetic backend failure");
+  await say("一般私訊", "此帳號未綁定", { from: outsider });
+
+  const dispatched = await say("查詢機器並派工", "Archon 已經派工");
+  expect(dispatched.account).toBe(String(account));
+  const listed = await cli.request({ type: "works" });
+  if (!listed.ok || listed.value.type !== "works")
+    throw new Error("Could not list Archon Work.");
+  expect(listed.value.works).toHaveLength(1);
+  const work = listed.value.works[0];
+  if (work === undefined) throw new Error("No Archon Work.");
+  expect(work.origin).toEqual({ role: "telegram", name: "work" });
+  const approval = await until(() =>
+    api.sent.find(({ text }) => text.includes("需要核准")),
+  );
+  expect(approval.account).toBe(String(account));
+  expect(approval.markup?.inline_keyboard?.[0]?.[1]?.callback_data).toBe(
+    "a:deny",
+  );
+  const answered = api.button(approval.id, "a:deny");
+  expect(
+    await until(() => api.callbacks.find(({ id }) => id === answered)),
+  ).toMatchObject({ text: "已回答。" });
+  const finished = await until(() =>
+    api.sent.find(({ text }) => text.includes("MCP fixture completed.")),
+  );
+  expect(finished.account).toBe(String(account));
+
+  const guestGroup = { chat: -100123, type: "supergroup", from: outsider };
+  const ownerGroup = { ...guestGroup, from: account };
+  const mention = { type: "mention", offset: 0, length: "@fixture_bot".length };
+  await quiet("@Fixture_Bot 靜默", { ...guestGroup, entities: [mention] });
+  await quiet("/works", ownerGroup);
+  const groupFlags = [
+    "telegram",
+    "--bot",
+    "work",
+    "--chat",
+    String(guestGroup.chat),
+  ];
+  expect(await cliCommand("group", "add", ...groupFlags)).toContain(
+    "trigger=mention agent=claude",
+  );
+  expect(await cliCommand("groups", "--bot", "work")).toContain("chat=-100123");
+  expect(await cliCommand("groups", "--bot", "other")).toBe("");
+  await quiet("沒有提及", guestGroup);
+  await quiet("@fixture_bot 沒有 entity", guestGroup);
+  await quiet("回覆其他人", { ...guestGroup, reply: 5, replyFrom: account });
+  await quiet("/provider@other_bot gemini", ownerGroup);
+  const mentionReply = await say("@Fixture_Bot 問候", "claude 回覆", {
+    ...guestGroup,
+    entities: [mention],
+  });
+  expect(mentionReply.account).toBe(String(guestGroup.chat));
+  expect(observed.at(-1)).toMatchObject({
+    hasMcp: false,
+    text: `${outsider}: 問候`,
+  });
+  await say("🧪 @FIXTURE_BOT", "claude 回覆", {
+    ...guestGroup,
+    entities: [{ ...mention, offset: "🧪 ".length }],
+  });
+  await say("回覆 bot", "claude 回覆", {
+    ...guestGroup,
+    reply: mentionReply.id,
+    replyFrom: 100,
+  });
+  for (const command of [
+    "/provider codex",
+    "/model fixture",
+    "/effort low",
+    "/new",
+    "/session",
+    "/work demo bad",
+  ]) {
+    expect((await say(command, "此帳號未綁定", guestGroup)).account).toBe(
+      String(guestGroup.chat),
+    );
+  }
+  await say("/provider@FIXTURE_BOT gemini", "Agent　gemini", ownerGroup);
+  await say("@fixture_bot 切換後", "gemini 回覆", {
+    ...guestGroup,
+    entities: [mention],
+  });
+  expect(observed.at(-1)?.text).toContain("問候");
+
+  const groupWork = await say(
+    "/work@fixture_bot --agent codex demo group task",
+    "已派工",
+    ownerGroup,
+  );
+  const prefix = groupWork.text.match(/[a-f0-9]{8}/)?.[0];
+  if (prefix === undefined)
+    throw new Error("Could not find the fixture work prefix.");
+  const groupApproval = await until(() =>
+    api.sent.find(({ text }) => text.includes(`工作 ${prefix} 需要核准`)),
+  );
+  expect(groupApproval.account).toBe(String(account));
+  const groupShow = await say(
+    `/show ${prefix}`,
+    `工作 ${prefix} demo`,
+    ownerGroup,
+  );
+  expect(groupShow.account).toBe(String(guestGroup.chat));
+  expect(groupShow.text).not.toContain("Fixture approval");
+  const groupAnswered = api.button(groupApproval.id, "a:deny");
+  expect(
+    await until(() => api.callbacks.find(({ id }) => id === groupAnswered)),
+  ).toMatchObject({ text: "已回答。" });
+  const groupFinished = await until(() =>
+    api.sent.find(({ text }) => text.includes(`工作 ${prefix} 已完成`)),
+  );
+  expect(groupFinished.account).toBe(String(account));
+
+  expect(
+    await cliCommand(
+      "group",
+      "add",
+      ...groupFlags,
+      "--trigger",
+      "always",
+      "--title",
+      "fixture",
+    ),
+  ).toContain("trigger=always");
+  await say("全部收到", "gemini 回覆", guestGroup);
+  expect(await cliCommand("group", "remove", ...groupFlags)).toContain(
+    "Removed telegram bot=work",
+  );
+  await quiet("移除後靜默", guestGroup);
+  expect(
+    api.sent.filter(
+      ({ account: id, markup }) =>
+        id === String(guestGroup.chat) && markup !== undefined,
+    ),
+  ).toEqual([]);
+  expect(api.registeredCommands).toEqual([[...botCommands]]);
+}, 20_000);
+
+test("startTelegram continues with a warning when setMyCommands fails", async () => {
+  using temp = fixture();
+  const dataDir = join(temp.path, "delos");
+  const delosTokenFile = join(temp.path, "telegram.token");
+  const botTokenFile = join(temp.path, "bot.token");
+  const telegramToken = "c".repeat(64);
+  mkdirSync(dataDir);
+  {
+    using store = openStore(join(dataDir, "delos.sqlite"));
+    store.issueToken(
+      TokenIdSchema.parse(crypto.randomUUID()),
+      new Bun.CryptoHasher("sha256").update(telegramToken).digest("hex"),
+      "telegram",
+      "work",
+      Date.now(),
+    );
+  }
+  writeFileSync(delosTokenFile, `${telegramToken}\n`, { mode: 0o600 });
+  writeFileSync(botTokenFile, `${syntheticToken}\n`, { mode: 0o600 });
+  await using api = fakeBot();
+  api.failSetCommands();
+  await using delos = startDelos({ dataDir, port: 0 });
+  using warn = spyOn(console, "warn").mockImplementation(() => {});
+  await using _telegram = await startTelegram(
+    {
+      delosUrl: delos.url,
+      delosTokenFile,
+      botTokenFile,
+      bot: "work",
+      dataDir: join(temp.path, "telegram"),
+    },
+    api.url,
+  );
+  expect(warn).toHaveBeenCalledWith(
+    "Telegram bot commands could not be registered.",
+  );
+  api.message("/help");
+  expect(
+    await until(() =>
+      api.sent.find(({ text }) => text.includes("此帳號未綁定")),
+    ),
+  ).toBeDefined();
+});

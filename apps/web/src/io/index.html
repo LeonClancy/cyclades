@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Cyclades Web Admin</title>
+    <link rel="stylesheet" href="/app.css">
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand"><span aria-hidden="true" class="mark">C</span> Cyclades <small>Web Admin</small></div>
+      <button type="button" id="logout" hidden>登出</button>
+    </header>
+    <main>
+      <p id="notice" class="notice" role="status" hidden></p>
+      <section id="signin" class="panel signin" hidden>
+        <h1>管理員登入</h1>
+        <form id="login" method="post" action="/api/login">
+          <label>管理密碼<input name="password" type="password" autocomplete="current-password" required maxlength="1024"></label>
+          <button type="submit" class="primary">登入</button>
+        </form>
+      </section>
+      <div id="console" hidden>
+        <nav aria-label="管理分頁">
+          <button type="button" data-page="overview" aria-pressed="true">總覽與機器</button>
+          <button type="button" data-page="works" aria-pressed="false">Works</button>
+          <button type="button" data-page="sessions" aria-pressed="false">Sessions</button>
+          <button type="button" data-page="telegram" aria-pressed="false">Telegram</button>
+          <button type="button" data-page="tokens" aria-pressed="false">Tokens</button>
+        </nav>
+        <section id="overview" class="page">
+          <div class="heading"><h1>機器</h1><button type="button" data-refresh>重新整理</button></div>
+          <div id="machine-list" class="cards"></div>
+        </section>
+        <section id="works" class="page" hidden>
+          <div class="heading"><h1>Works</h1><button type="button" data-refresh>重新整理</button></div>
+          <form id="dispatch" class="panel">
+            <h2>派工</h2>
+            <div class="fields">
+              <label>Repo<input name="repo" required></label>
+              <label>機器<input name="machine" placeholder="自動選擇"></label>
+              <label>Agent<select name="agent"><option>claude</option><option>codex</option><option>gemini</option></select></label>
+              <label>Model<input name="model" placeholder="預設"></label>
+              <label>Effort<select name="effort"><option value="">預設</option><option>off</option><option>low</option><option>medium</option><option>high</option></select></label>
+            </div>
+            <label>工作提示<textarea name="prompt" required rows="3"></textarea></label>
+            <button type="submit" class="primary">派工</button>
+          </form>
+          <div class="split">
+            <div id="work-list" class="stack"></div>
+            <div id="work-detail" class="panel" hidden>
+              <div class="heading"><h2 id="work-title">工作詳情</h2><button type="button" id="stop-work" class="danger">停止工作</button></div>
+              <p id="work-state"></p>
+              <p id="stream-status" class="muted" role="status"></p>
+              <section id="work-event-list" class="stack event-list" aria-label="工作事件"></section>
+            </div>
+          </div>
+        </section>
+        <section id="sessions" class="page" hidden>
+          <div class="heading"><h1>聊天 Sessions</h1><button type="button" data-refresh>重新整理</button></div>
+          <div class="split">
+            <div id="session-list" class="stack"></div>
+            <div id="session-detail" class="panel" hidden>
+              <div class="heading"><h2 id="session-title">聊天紀錄</h2><p id="session-stream-status" class="muted" role="status"></p></div>
+              <form id="switch-session">
+                <div class="fields">
+                  <label>Agent<select name="agent"><option>claude</option><option>codex</option><option>gemini</option></select></label>
+                  <label>Model<input name="model" placeholder="預設"></label>
+                  <label>Effort<select name="effort"><option value="">預設</option><option>off</option><option>low</option><option>medium</option><option>high</option></select></label>
+                </div>
+                <div class="actions"><button type="submit" class="primary">套用設定</button><button type="button" id="new-session">開新 Session</button></div>
+              </form>
+              <div id="messages" class="stack"></div>
+            </div>
+          </div>
+        </section>
+        <section id="telegram" class="page" hidden>
+          <div class="heading"><h1>Telegram</h1><button type="button" data-refresh>重新整理</button></div>
+          <div class="cards">
+            <form id="bind" class="panel">
+              <h2>直接綁定</h2>
+              <label>Bot 名稱<input name="bot" required></label>
+              <label>使用者 ID<input name="account" inputmode="numeric" required></label>
+              <button type="submit" class="primary">綁定帳號</button>
+            </form>
+            <form id="pair" class="panel">
+              <h2>一次性配對碼</h2>
+              <label>Bot 名稱<input name="bot" required></label>
+              <button type="submit" class="primary">產生配對碼</button>
+              <output id="pair-code" class="secret" hidden></output>
+            </form>
+          </div>
+          <h2>已綁定的帳號</h2>
+          <div id="binding-list" class="stack"></div>
+          <form id="group" class="panel">
+            <h2>群組白名單</h2>
+            <div class="fields">
+              <label>Bot 名稱<input name="bot" required></label>
+              <label>群組 ID<input name="chatId" placeholder="-1001234567890" required></label>
+              <label>名稱<input name="title" maxlength="256"></label>
+              <label>觸發模式<select name="trigger"><option value="mention">被提及時</option><option value="always">每則訊息</option></select></label>
+              <label>Agent<select name="defaultAgent"><option>claude</option><option>codex</option><option>gemini</option></select></label>
+              <label>Model<input name="defaultModel" placeholder="預設"></label>
+              <label>Effort<select name="defaultEffort"><option value="">預設</option><option>off</option><option>low</option><option>medium</option><option>high</option></select></label>
+              <label>機器<input name="machine" placeholder="自動選擇"></label>
+            </div>
+            <button type="submit" class="primary">儲存群組</button>
+          </form>
+          <div id="group-list" class="stack"></div>
+        </section>
+        <section id="tokens" class="page" hidden>
+          <div class="heading"><h1>Tokens</h1><button type="button" data-refresh>重新整理</button></div>
+          <form id="issue" class="panel">
+            <h2>簽發 token</h2>
+            <div class="fields">
+              <label>角色<select name="role"><option>cli</option><option>motu</option><option>telegram</option><option>admin</option></select></label>
+              <label>名稱<input name="name" required maxlength="128"></label>
+            </div>
+            <button type="submit" class="primary">簽發 token</button>
+          </form>
+          <div id="issued" class="panel" hidden>
+            <h2>請立即複製新 token</h2>
+            <label>Token<input id="issued-token" readonly autocomplete="off" spellcheck="false"></label>
+            <button type="button" id="hide-token">完成</button>
+          </div>
+          <div id="token-list" class="stack"></div>
+        </section>
+      </div>
+    </main>
+  </body>
+</html>

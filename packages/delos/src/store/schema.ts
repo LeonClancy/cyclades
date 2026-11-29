@@ -1,6 +1,13 @@
-import type { WorkOrigin } from "@cyclades/contract";
+import type {
+  ChatNotification,
+  ChatTrace,
+  WorkOrigin,
+} from "@cyclades/contract";
+import { sql } from "drizzle-orm";
 import {
+  index,
   integer,
+  primaryKey,
   sqliteTable,
   text,
   uniqueIndex,
@@ -8,8 +15,10 @@ import {
 
 export const tokens = sqliteTable("tokens", {
   hash: text().primaryKey(),
+  id: text().unique(),
   role: text().notNull(),
   name: text().notNull(),
+  createdAt: integer("created_at").notNull().default(0),
 });
 
 export const machines = sqliteTable("machines", {
@@ -79,3 +88,71 @@ export const questions = sqliteTable("questions", {
   kind: text().notNull(),
   state: text().notNull(),
 });
+
+export const telegramGroups = sqliteTable(
+  "telegram_groups",
+  {
+    channel: text().notNull(),
+    bot: text().notNull(),
+    chatId: text("chat_id").notNull(),
+    title: text(),
+    trigger: text().notNull(),
+    defaultAgent: text("default_agent").notNull(),
+    defaultModel: text("default_model"),
+    defaultEffort: text("default_effort"),
+    machine: text(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.channel, table.bot, table.chatId] }),
+  ],
+);
+
+export const chatSessions = sqliteTable(
+  "chat_sessions",
+  {
+    id: text().primaryKey(),
+    channel: text().notNull(),
+    bot: text().notNull(),
+    chatId: text("chat_id").notNull(),
+    kind: text().notNull(),
+    agent: text().notNull(),
+    model: text(),
+    effort: text(),
+    machine: text(),
+    machineId: text("machine_id").references(() => machines.id),
+    mode: text().notNull(),
+    active: integer({ mode: "boolean" }).notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [
+    // A scope can retain multiple archived sessions and only one active session.
+    uniqueIndex("chat_sessions_active_scope")
+      .on(table.channel, table.bot, table.chatId, table.kind)
+      .where(sql`${table.active} = 1`),
+  ],
+);
+
+export const chatMessages = sqliteTable(
+  "chat_messages",
+  {
+    sequence: integer().primaryKey({ autoIncrement: true }),
+    id: text().notNull().unique(),
+    sessionId: text("session_id")
+      .notNull()
+      .references(() => chatSessions.id),
+    role: text().notNull(),
+    speaker: text(),
+    actorAccount: text("actor_account"),
+    text: text().notNull(),
+    agent: text().notNull(),
+    createdAt: text("created_at").notNull(),
+    turnId: text("turn_id").unique(),
+    pending: integer({ mode: "boolean" }).notNull().default(false),
+    notification: text({ mode: "json" }).$type<ChatNotification>(),
+    failed: integer({ mode: "boolean" }),
+    trace: text({ mode: "json" }).$type<ChatTrace>(),
+  },
+  (table) => [
+    index("chat_messages_session_sequence").on(table.sessionId, table.sequence),
+  ],
+);

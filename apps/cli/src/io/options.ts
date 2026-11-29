@@ -19,6 +19,7 @@ const WorkIdSchema = z.uuid().brand<"WorkId">();
 const WorkPrefixSchema = z.string().regex(/^[a-f0-9-]{8,36}$/i);
 const Name = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/);
 const Account = z.string().regex(/^[1-9][0-9]{0,15}$/);
+const GroupChatId = z.string().regex(/^-[1-9][0-9]{0,18}$/);
 const Text = z.string().min(1);
 const ConfigSchema = z.strictObject({ url: z.url(), tokenFile: Text });
 const argsSchema = z.object({
@@ -40,6 +41,9 @@ const argsSchema = z.object({
   web: z.boolean().default(false),
   bot: Name.optional(),
   account: Account.optional(),
+  chat: GroupChatId.optional(),
+  title: z.string().min(1).max(256).optional(),
+  trigger: z.enum(["mention", "always"]).default("mention"),
   help: z.boolean().default(false),
 });
 
@@ -56,6 +60,15 @@ export const usage = [
   "  stop <work-id|prefix>                        Stop a work",
   "  pair telegram --bot <name>                   Create a Telegram pairing code",
   "  unpair telegram --bot <name> [--account id]  Revoke Telegram bindings and codes",
+  "  bind telegram --bot <name> --account <id>   Bind a Telegram account directly",
+  "  bindings                                     List Telegram bindings",
+  "  groups [--bot <name>]                        List allowlisted Telegram groups",
+  "  group add telegram --bot <name> --chat <chatId> [--title <text>]",
+  "      [--trigger mention|always] [--agent claude|codex|gemini]",
+  "      [--model <name>] [--effort off|low|medium|high] [--machine <name>]",
+  "      Add or update an allowlisted group (defaults: mention, claude)",
+  "  group remove telegram --bot <name> --chat <chatId>",
+  "      Remove an allowlisted group",
   "  help                                         Show this help message",
   "",
   "Global options:",
@@ -92,7 +105,16 @@ export type CliCommand =
   | { type: "watch"; work: WorkRef | undefined }
   | Extract<
       Parameters<DelosClient["request"]>[0],
-      { type: "createPairing" | "revokePairing" }
+      {
+        type:
+          | "createPairing"
+          | "revokePairing"
+          | "createBinding"
+          | "listBindings"
+          | "listGroups"
+          | "upsertGroup"
+          | "removeGroup";
+      }
     >;
 
 export type ParsedOptions =
@@ -133,6 +155,42 @@ function parseCommand(
   options: z.infer<typeof argsSchema>,
 ): CliCommand {
   switch (type) {
+    case "bind": {
+      const [channel] = z.tuple([z.literal("telegram")]).parse(rest);
+      return {
+        type: "createBinding",
+        channel,
+        bot: Name.parse(options.bot),
+        account: Account.parse(options.account),
+      };
+    }
+    case "bindings":
+      z.tuple([]).parse(rest);
+      return { type: "listBindings" };
+    case "groups":
+      z.tuple([]).parse(rest);
+      return { type: "listGroups", channel: "telegram", bot: options.bot };
+    case "group": {
+      const [action, channel] = z
+        .tuple([z.enum(["add", "remove"]), z.literal("telegram")])
+        .parse(rest);
+      const bot = Name.parse(options.bot);
+      const chatId = GroupChatId.parse(options.chat);
+      if (action === "remove")
+        return { type: "removeGroup", channel, bot, chatId };
+      return {
+        type: "upsertGroup",
+        channel,
+        bot,
+        chatId,
+        title: options.title,
+        trigger: options.trigger,
+        defaultAgent: options.agent,
+        defaultModel: options.model,
+        defaultEffort: options.effort,
+        machine: options.machine,
+      };
+    }
     case "pair":
     case "unpair": {
       const [channel] = z.tuple([z.literal("telegram")]).parse(rest);
@@ -190,8 +248,23 @@ export async function readOptions(
   env: Readonly<Record<string, string | undefined>> = process.env,
   home: string = homedir(),
 ): Promise<ParsedOptions> {
+  const normalized = [...args];
+  // parseArgs treats a separate negative chat ID as an option.
+  for (
+    let index = 0;
+    index < normalized.length && normalized[index] !== "--";
+    index++
+  ) {
+    const next = normalized[index + 1];
+    if (
+      normalized[index] === "--chat" &&
+      next !== undefined &&
+      /^-\d+$/.test(next)
+    )
+      normalized.splice(index, 2, `--chat=${next}`);
+  }
   const { values, positionals } = parseArgs({
-    args,
+    args: normalized,
     allowPositionals: true,
     options: {
       config: { type: "string", short: "c" },
@@ -206,17 +279,48 @@ export async function readOptions(
       web: { type: "boolean" },
       bot: { type: "string" },
       account: { type: "string" },
+      chat: { type: "string" },
+      title: { type: "string" },
+      trigger: { type: "string" },
     },
   });
   const [type, ...rest] = positionals;
   if (values.help === true || type === "help" || type === undefined) {
     return { type: "help" };
   }
+  const allowed =
+    type === "start"
+      ? [
+          "repo",
+          "machine",
+          "agent",
+          "model",
+          "effort",
+          "max-turns",
+          "max-budget-usd",
+          "web",
+        ]
+      : type === "bind" || type === "unpair"
+        ? ["bot", "account"]
+        : type === "pair" || type === "groups"
+          ? ["bot"]
+          : type === "group" && rest[0] === "add"
+            ? [
+                "bot",
+                "chat",
+                "title",
+                "trigger",
+                "agent",
+                "model",
+                "effort",
+                "machine",
+              ]
+            : type === "group"
+              ? ["bot", "chat"]
+              : [];
   for (const key of Object.keys(values)) {
     if (key === "config" || key === "help") continue;
-    if (key === "bot" && (type === "pair" || type === "unpair")) continue;
-    if (key === "account" && type === "unpair") continue;
-    if (key !== "bot" && key !== "account" && type === "start") continue;
+    if (allowed.includes(key)) continue;
     throw new CliOptionError(`Option --${key} is unavailable for ${type}.`);
   }
   const options = argsSchema.parse(values);

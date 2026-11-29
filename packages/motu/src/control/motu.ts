@@ -21,6 +21,7 @@ import { nextReport, pendingReplay, type Report } from "../logic/outbox";
 import { auditValue, cleanText } from "../logic/redaction";
 import { validWorkBranch } from "../logic/shell";
 import { decideTool, toolSummary } from "../logic/tools";
+import { createMotuChats } from "./chat";
 import type {
   Audit,
   MotuPorts,
@@ -78,6 +79,7 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
     const value = environment[key];
     return value === undefined ? [] : [value];
   });
+  const chats = createMotuChats(settings, ports.chat, secrets);
   let wake: (() => void) | undefined;
 
   function emit(event: ExecutionEvent, confirmed = 0) {
@@ -574,6 +576,8 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
 
   return {
     command: handle,
+    chatCommand: chats.command,
+    closeChats: chats.closeAll,
     registration() {
       return {
         name: settings.name,
@@ -601,9 +605,13 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
       wake = listener;
     },
     async [Symbol.asyncDispose]() {
-      await Promise.all(
-        [...works.values()].flatMap((work) => [close(work, true), work.task]),
-      );
+      await Promise.all([
+        chats.closeAll(),
+        ...[...works.values()].flatMap((work) => [
+          close(work, true),
+          work.task,
+        ]),
+      ]);
     },
   };
 }

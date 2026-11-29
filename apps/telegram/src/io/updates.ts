@@ -1,49 +1,92 @@
-import { ActorSchema } from "@cyclades/contract";
+import { ActorSchema, TelegramChatIdSchema } from "@cyclades/contract";
 import { z } from "zod";
-import type { Update } from "../control/telegram";
+import type { BotIdentity, Update } from "../control/telegram";
 
 const UserId = z.int().positive();
 const MessageId = z.int().positive();
-const User = z.object({ id: UserId, is_bot: z.literal(false).optional() });
-const Chat = z.object({ id: UserId, type: z.literal("private") });
+const User = z.object({
+  id: UserId,
+  is_bot: z.literal(false).optional(),
+  first_name: z.string().optional(),
+  last_name: z.string().optional(),
+  username: z.string().optional(),
+});
+const Chat = z.object({
+  id: z.int(),
+  type: z.enum(["private", "group", "supergroup"]),
+});
 const UpdateId = z.object({ update_id: z.int().nonnegative() });
 const Callback = z.object({
   id: z.string().min(1),
   from: User,
-  message: z.object({ chat: Chat, message_id: MessageId }),
+  message: z.object({
+    chat: Chat.extend({ type: z.literal("private") }),
+    message_id: MessageId,
+  }),
   data: z.string(),
+});
+const Entity = z.object({
+  type: z.string(),
+  offset: z.int().nonnegative(),
+  length: z.int().positive(),
 });
 const Message = z.object({
   from: User,
   chat: Chat,
   text: z.string(),
-  reply_to_message: z.object({ message_id: MessageId }).optional(),
+  entities: z.array(Entity).default([]),
+  reply_to_message: z
+    .object({
+      message_id: MessageId,
+      from: z.object({ id: UserId }).optional(),
+    })
+    .optional(),
 });
 const Payload = z.object({
   callback_query: z.unknown().optional(),
   message: z.unknown().optional(),
 });
 
-export function readUpdates(values: unknown[]): Update[] {
-  return values.flatMap((value) => {
+function displayName(from: z.infer<typeof User>): string {
+  const name =
+    [from.first_name, from.last_name].filter(Boolean).join(" ") ||
+    from.username ||
+    "";
+  return (
+    name
+      .replace(/[\p{Cc}\p{Cf}]/gu, "")
+      .replace(/\s+/gu, " ")
+      .trim()
+      .slice(0, 128)
+      .replace(/[\uD800-\uDBFF]$/, "")
+      .toWellFormed() || String(from.id)
+  );
+}
+
+export function readUpdates(values: unknown[], bot: BotIdentity): Update[] {
+  const target = `@${bot.username.toLowerCase()}`;
+  return values.flatMap((value): Update[] => {
     const id = UpdateId.safeParse(value);
     if (!id.success) return [];
     const seq = id.data.update_id;
     const payload = Payload.parse(value);
-    const callback = Callback.safeParse(payload.callback_query);
-    if (callback.success) {
+    if (payload.callback_query !== undefined) {
+      const callback = Callback.safeParse(payload.callback_query);
+      if (!callback.success) return [{ seq }];
       const { from, message, data, id: callbackId } = callback.data;
       if (message.chat.id !== from.id) return [{ seq }];
       const actor = ActorSchema.parse({
         channel: "telegram",
         account: String(from.id),
       });
+      const chatId = TelegramChatIdSchema.parse(String(message.chat.id));
       return [
         {
           seq,
           input: {
             type: "button",
             actor,
+            chatId,
             messageId: message.message_id,
             data,
             callbackId,
@@ -51,21 +94,51 @@ export function readUpdates(values: unknown[]): Update[] {
         },
       ];
     }
+
     const message = Message.safeParse(payload.message);
-    if (!message.success || message.data.chat.id !== message.data.from.id)
+    if (!message.success) return [{ seq }];
+    const {
+      from,
+      chat,
+      text,
+      entities,
+      reply_to_message: reply,
+    } = message.data;
+    const chatKind = chat.type === "private" ? "private" : "group";
+    if (chatKind === "private" ? chat.id !== from.id : chat.id >= 0)
       return [{ seq }];
-    const { from, text, reply_to_message: reply } = message.data;
+
+    const command = /^(\/[^\s@]+)@([a-z0-9_]+)(?=\s|$)/i.exec(text.trimStart());
+    if (command !== null && `@${command[2]?.toLowerCase()}` !== target)
+      return [{ seq }];
+    // Bot API offsets and JavaScript slices both use UTF-16 code units.
+    const mentioned = entities.some(
+      ({ type, offset, length }) =>
+        type === "mention" &&
+        text.slice(offset, offset + length).toLowerCase() === target,
+    );
     const actor = ActorSchema.parse({
       channel: "telegram",
       account: String(from.id),
     });
+    const chatId = TelegramChatIdSchema.parse(String(chat.id));
     return [
       {
         seq,
-        input:
-          reply === undefined
-            ? { type: "command", actor, text }
-            : { type: "reply", actor, text, messageId: reply.message_id },
+        input: {
+          type: "message",
+          actor,
+          chatId,
+          chatKind,
+          text:
+            command === null
+              ? text
+              : `${command[1]}${text.trimStart().slice(command[0].length)}`,
+          speaker: displayName(from),
+          mentioned,
+          repliedToBot: reply?.from?.id === bot.id,
+          replyToMessageId: reply?.message_id,
+        },
       },
     ];
   });

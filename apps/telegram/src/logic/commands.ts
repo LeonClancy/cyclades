@@ -1,12 +1,42 @@
-import { RepoNameSchema, WorkProfileSchema } from "@cyclades/contract";
+import {
+  AgentSchema,
+  EffortSchema,
+  ModelNameSchema,
+  RepoNameSchema,
+  WorkProfileSchema,
+} from "@cyclades/contract";
 
-const NewOptions = WorkProfileSchema.pick({
+export type BotCommand = {
+  readonly command: string;
+  readonly description: string;
+};
+
+export const botCommands: readonly BotCommand[] = [
+  { command: "new", description: "開啟新的聊天" },
+  { command: "session", description: "查看目前聊天設定" },
+  { command: "provider", description: "切換供應商（claude / codex / gemini）" },
+  { command: "model", description: "切換模型或設回 default" },
+  {
+    command: "effort",
+    description: "調整 effort（off / low / medium / high / default）",
+  },
+  { command: "work", description: "派工到指定 repo" },
+  { command: "works", description: "列出所有工作" },
+  { command: "show", description: "查看指定工作詳情" },
+  { command: "send", description: "傳送訊息給工作" },
+  { command: "stop", description: "停止指定工作" },
+  { command: "machines", description: "查看上線機器與能力" },
+  { command: "pair", description: "使用配對碼綁定帳號" },
+  { command: "help", description: "顯示完整指令用法" },
+];
+
+const WorkOptions = WorkProfileSchema.pick({
   agent: true,
   model: true,
   effort: true,
 });
 
-function parseNew(args: string) {
+function parseWork(args: string) {
   const values: Record<string, unknown> = {};
   let rest = args;
   while (rest.startsWith("--")) {
@@ -28,10 +58,10 @@ function parseNew(args: string) {
   const repo = RepoNameSchema.safeParse(parsed?.[1]);
   const prompt = parsed?.[2];
   const { web, ...flags } = values;
-  const options = NewOptions.safeParse({ agent: "claude", ...flags });
+  const options = WorkOptions.safeParse({ agent: "claude", ...flags });
   if (!repo.success || !options.success || !prompt) return undefined;
   return {
-    type: "new",
+    type: "work",
     repo: repo.data,
     prompt,
     ...options.data,
@@ -40,14 +70,36 @@ function parseNew(args: string) {
 }
 
 export function parseCommand(text: string) {
-  const match = /^(\/[^\s]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("/")) return { type: "chat", text: trimmed } as const;
+  const match = /^(\/[^\s]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
   const args = match?.[2] ?? "";
   switch (match?.[1]) {
     case "/pair":
       if (/^\S+$/.test(args)) return { type: "pair", code: args } as const;
       break;
-    case "/new":
-      return parseNew(args) ?? { type: "help" as const };
+    case "/work":
+      return parseWork(args) ?? { type: "help" as const };
+    case "/provider": {
+      const agent = AgentSchema.safeParse(args);
+      if (agent.success) return { type: "switch", agent: agent.data } as const;
+      break;
+    }
+    case "/model": {
+      const model = ModelNameSchema.nullable().safeParse(
+        args === "default" ? null : args,
+      );
+      if (model.success) return { type: "switch", model: model.data } as const;
+      break;
+    }
+    case "/effort": {
+      const effort = EffortSchema.nullable().safeParse(
+        args === "default" ? null : args,
+      );
+      if (effort.success)
+        return { type: "switch", effort: effort.data } as const;
+      break;
+    }
     case "/show":
     case "/stop":
       if (/^[a-f0-9-]{8,36}$/i.test(args)) {
@@ -69,6 +121,12 @@ export function parseCommand(text: string) {
         } as const;
       break;
     }
+    case "/new":
+      if (args.length === 0) return { type: "new" } as const;
+      break;
+    case "/session":
+      if (args.length === 0) return { type: "session" } as const;
+      break;
     case "/works":
     case "/machines":
       if (args.length === 0)

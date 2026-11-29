@@ -22,6 +22,27 @@
       "when": 1795902948100,
       "tag": "0002_quick_rocket_racer",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1795946338447,
+      "tag": "0003_m4_chat",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1795948715226,
+      "tag": "0004_m5_token_management",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1795954099695,
+      "tag": "0005_chat_trace",
+      "breakpoints": true
     }
   ]
 }

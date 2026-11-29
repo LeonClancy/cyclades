@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { isBuiltin } from "node:module";
 import { dirname, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -94,6 +95,24 @@ function violation(
       ? undefined
       : "SQLite and Drizzle imports belong in the delos or Telegram store.";
   }
+  if (group === "apps" && name === "web") {
+    if (layer === "logic")
+      return target === contract || target === "zod"
+        ? undefined
+        : "Web Admin logic must be pure.";
+    if (layer === "control")
+      return target === contract ||
+        target === "node:crypto" ||
+        (target === client && kind === "type")
+        ? undefined
+        : "Web Admin control uses the injected client and cannot import IO dependencies.";
+    return target === client ||
+      target === contract ||
+      target === "zod" ||
+      isBuiltin(target)
+      ? undefined
+      : "Web Admin only uses the delos client, contract, zod and platform dependencies.";
+  }
   if (target.startsWith("@cyclades/")) {
     if (group === "apps") {
       return target === client ||
@@ -163,6 +182,24 @@ test("direction rules cover app imports, aliases, provider adapters and type imp
     ["apps/telegram/src/io/main.ts", "drizzle-orm", false],
     ["apps/telegram/src/store/store.ts", "drizzle-orm/bun-sqlite", true],
     ["apps/telegram/src/io/main.ts", "telegraf", false],
+    ["apps/web/src/main.ts", client, true],
+    ["apps/web/src/io/http.ts", contract, true],
+    ["apps/web/src/io/http.ts", "@cyclades/delos/server", false],
+    ["apps/web/src/io/http.ts", "@cyclades/motu", false],
+    ["apps/web/src/io/http.ts", "drizzle-orm", false],
+    ["apps/web/src/io/http.ts", "bun:sqlite", false],
+    ["apps/web/src/io/http.ts", sdk, false],
+    ["apps/web/src/io/http.ts", "node:unknown", false],
+    ["apps/web/src/io/config.ts", "node:fs/promises", true],
+    ["apps/web/src/logic/auth.ts", "node:fs", false],
+    ["apps/web/src/logic/auth.ts", client, false],
+    ["apps/web/src/control/web.ts", "node:crypto", true],
+    ["apps/web/src/control/web.ts", "../io/http", false],
+    [
+      "apps/web/src/io/http.ts",
+      "../../../../packages/delos/src/io/client",
+      false,
+    ],
     ["apps/cli/src/io/main.ts", "@cyclades/motu", false],
     ["apps/cli/src/io/main.ts", contract, false],
     ["packages/motu/src/control/session.ts", sdk, false],

@@ -5,8 +5,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ApprovalIdSchema,
+  ChatMessageIdSchema,
+  ChatScopeSchema,
+  ChatTurnIdSchema,
   DecisionIdSchema,
   MachineIdSchema,
+  SessionIdSchema,
+  TelegramAccountSchema,
+  TokenIdSchema,
+  TokenSummarySchema,
   type Work,
   WorkIdSchema,
   type WorkOrigin,
@@ -15,13 +22,21 @@ import { drizzle } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 import { sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
-import { events, machines, tokens } from "./schema";
+import { events, identityBindings, machines } from "./schema";
 import { openStore } from "./store";
 
 test("migration, machine identity, replay sequence, deduplication and answering use SQLite", () => {
   using store = openStore(":memory:");
-  store.issueToken("test-digest", "motu", "desk");
-  expect(store.token("test-digest")).toEqual({ role: "motu", name: "desk" });
+  const id = TokenIdSchema.parse(crypto.randomUUID());
+  store.issueToken(id, "test-digest", "motu", "desk", 0);
+  expect(store.token("test-digest")).toEqual({
+    id,
+    role: "motu",
+    name: "desk",
+  });
+  expect(store.listTokens()).toEqual([
+    { id, role: "motu", name: "desk", createdAt: new Date(0).toISOString() },
+  ]);
   const machine = store.register({
     id: MachineIdSchema.parse(crypto.randomUUID()),
     name: "desk",
@@ -80,20 +95,26 @@ test("migration, machine identity, replay sequence, deduplication and answering 
   expect(store.events(work.id, 0)).toEqual([first, third]);
 });
 
-test.each([1, 2])(
-  "upgrading a milestone %i database preserves works and events",
+test.each([1, 2, 3, 4])(
+  "upgrading a milestone %i database preserves works, events and revocable tokens",
   async (milestone) => {
     const path = mkdtempSync(join(tmpdir(), "cyclades-legacy-"));
     const filename = join(path, "delos.sqlite");
+    const oldTokens = sqliteTable("tokens", {
+      hash: text().primaryKey(),
+      role: text().notNull(),
+      name: text().notNull(),
+    });
     const oldWork = sqliteTable("works", {
       id: text().primaryKey(),
       machineId: text("machine_id").notNull(),
       repo: text().notNull(),
       agent: text().notNull(),
       state: text().notNull(),
-      ...(milestone === 2
+      ...(milestone >= 2
         ? { origin: text({ mode: "json" }).$type<WorkOrigin>() }
         : {}),
+      ...(milestone >= 3 ? { model: text(), effort: text() } : {}),
     });
     try {
       const migrations = join(import.meta.dir, "migrations");
@@ -122,7 +143,13 @@ test.each([1, 2])(
         agent: "claude",
         state: "completed",
       } as const;
-      const origin = { role: "cli", name: "operator" } as const;
+      const origin = { role: "cli", name: "Operator One" } as const;
+      const options = { model: "claude-legacy", effort: "high" } as const;
+      const identity = {
+        channel: "telegram",
+        bot: "work",
+        account: TelegramAccountSchema.parse("991"),
+      } as const;
       const event = {
         type: "completed",
         workId,
@@ -134,8 +161,11 @@ test.each([1, 2])(
         const database = drizzle(sqlite);
         migrate(database, { migrationsFolder: path });
         database
-          .insert(tokens)
-          .values({ hash: "m1-fixture", role: "cli", name: "operator" })
+          .insert(oldTokens)
+          .values([
+            { hash: "legacy-cli", ...origin },
+            { hash: "legacy-motu", role: "motu", name: "desk" },
+          ])
           .run();
         database
           .insert(machines)
@@ -148,30 +178,158 @@ test.each([1, 2])(
           .run();
         database
           .insert(oldWork)
-          .values(milestone === 2 ? { ...work, origin } : work)
+          .values({
+            ...work,
+            ...(milestone >= 2 ? { origin } : {}),
+            ...(milestone >= 3 ? options : {}),
+          })
           .run();
         database.insert(events).values({ workId, motuSeq: 1, event }).run();
+        if (milestone >= 2)
+          database
+            .insert(identityBindings)
+            .values({ ...identity, createdAt: 0 })
+            .run();
       }
+      const upgradedAfter = Date.now();
       using store = openStore(filename);
-      expect(store.token("m1-fixture")).toEqual({
-        role: "cli",
-        name: "operator",
+      const summaries = store.listTokens();
+      expect(summaries).toHaveLength(2);
+      const cli = TokenSummarySchema.parse(
+        summaries.find(({ role }) => role === "cli"),
+      );
+      const motu = TokenSummarySchema.parse(
+        summaries.find(({ role }) => role === "motu"),
+      );
+      expect(cli.id).not.toBe(motu.id);
+      expect(cli.name).toBe(`legacy-${cli.id}`);
+      expect(motu.name).toBe("desk");
+      expect(Date.parse(cli.createdAt)).toBeGreaterThanOrEqual(upgradedAfter);
+      expect(cli.createdAt).toBe(motu.createdAt);
+      expect(store.token("legacy-cli")).toEqual({ id: cli.id, ...origin });
+      expect(store.token("legacy-motu")).toEqual({
+        id: motu.id,
+        role: "motu",
+        name: "desk",
       });
+      using reopened = openStore(filename);
+      expect(reopened.listTokens()).toEqual(summaries);
+      expect(reopened.revokeToken(cli.id)).toBe(true);
+      expect(reopened.revokeToken(cli.id)).toBe(false);
+      expect(store.token("legacy-cli")).toBeUndefined();
+      expect(store.listTokens()).toEqual([motu]);
       expect(store.work(workId)).toEqual({
         ...work,
-        origin: milestone === 2 ? origin : null,
-        model: null,
-        effort: null,
+        origin: milestone >= 2 ? origin : null,
+        ...(milestone >= 3 ? options : { model: null, effort: null }),
       });
       expect(store.events(undefined, 0)).toEqual([{ seq: 1, event }]);
-      expect(
-        store.events(undefined, 0, { role: "cli", name: "operator" }),
-      ).toEqual(milestone === 2 ? [{ seq: 1, event }] : []);
+      expect(store.events(undefined, 0, origin)).toEqual(
+        milestone >= 2 ? [{ seq: 1, event }] : [],
+      );
+      expect(store.listBindings()).toEqual(
+        milestone >= 2
+          ? [{ ...identity, createdAt: new Date(0).toISOString() }]
+          : [],
+      );
     } finally {
       rmSync(path, { recursive: true, force: true });
     }
   },
 );
+
+test("chat storage archives sessions and keeps history and undelivered results in order", () => {
+  using store = openStore(":memory:");
+  const scope = ChatScopeSchema.parse({
+    channel: "telegram",
+    bot: "work",
+    chatId: "-912",
+    kind: "group",
+  });
+  const group = {
+    channel: scope.channel,
+    bot: scope.bot,
+    chatId: scope.chatId,
+    title: null,
+    trigger: "mention",
+    defaultAgent: "codex",
+    defaultModel: null,
+    defaultEffort: null,
+    machine: null,
+  } as const;
+  expect(store.upsertGroup(group)).toEqual(group);
+  const updated = { ...group, trigger: "always" } as const;
+  expect(store.upsertGroup(updated)).toEqual(updated);
+  expect(store.listGroups("telegram", "work")).toEqual([updated]);
+  expect(store.listGroups("telegram", "foreign")).toEqual([]);
+
+  const session = {
+    id: SessionIdSchema.parse(crypto.randomUUID()),
+    scope,
+    agent: "codex",
+    model: null,
+    effort: null,
+    machineId: null,
+    mode: "chat",
+    active: true,
+    updatedAt: new Date().toISOString(),
+  } as const;
+  store.createChatSession(session, null);
+  const turnId = ChatTurnIdSchema.parse(crypto.randomUUID());
+  const message = {
+    id: ChatMessageIdSchema.parse(crypto.randomUUID()),
+    sessionId: session.id,
+    role: "user",
+    speaker: "Ada",
+    text: "hello",
+    agent: "codex",
+    createdAt: session.updatedAt,
+  } as const;
+  store.appendChatMessage(message, {
+    turnId,
+    actorAccount: TelegramAccountSchema.parse("97"),
+  });
+  expect(store.pendingChatTurns()).toEqual([
+    { turnId, sessionId: session.id, scope },
+  ]);
+  const reply = {
+    ...message,
+    id: ChatMessageIdSchema.parse(crypto.randomUUID()),
+    role: "assistant",
+    speaker: undefined,
+    text: "hi",
+  } as const;
+  const notification = {
+    sessionId: session.id,
+    turnId,
+    scope,
+    text: reply.text,
+  };
+  store.transaction(() => {
+    store.appendChatMessage(reply);
+    store.finishChatTurn(notification);
+  });
+  expect(store.pendingChatTurns()).toEqual([]);
+  expect(store.listChatMessages(session.id, 2)).toEqual([message, reply]);
+  expect(store.listChatMessages(session.id, 1)).toEqual([reply]);
+  expect(store.chatNotifications("foreign")).toEqual([]);
+  expect(store.chatNotifications("work")).toEqual([notification]);
+  store.deliverChatNotification(turnId);
+  expect(store.chatNotifications("work")).toEqual([]);
+  expect(store.activeChatSession(scope)).toEqual(session);
+  store.deactivateChatSession(session.id, session.updatedAt);
+  const replacement = {
+    ...session,
+    id: SessionIdSchema.parse(crypto.randomUUID()),
+  };
+  store.createChatSession(replacement, "desk");
+  expect(store.chatMachine(replacement.id)).toBe("desk");
+  expect(store.activeChatSession(scope)).toEqual(replacement);
+  expect(store.chatSession(session.id)?.active).toBe(false);
+  expect(store.listChatMessages(replacement.id, 2)).toEqual([]);
+  expect(store.removeGroup(scope)).toBe(true);
+  expect(store.group(scope)).toBeUndefined();
+});
 
 test.each(["failed", "stopped"] as const)(
   "a work becoming %s closes unresolved approvals",

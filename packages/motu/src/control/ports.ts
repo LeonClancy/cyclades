@@ -1,12 +1,22 @@
 import type {
   Agent,
+  ArchonCommand,
+  ChatMode,
+  ChatToolCall,
+  ChatUsage,
   ExecutionEvent,
   Machine,
+  ModelName,
+  MotuArchonCallParams,
+  MotuChatReportParams,
+  Result,
+  SessionId,
   WorkId,
   WorkProfile,
 } from "@cyclades/contract";
 import type { ToolCall, ToolDecision } from "../logic/tools";
 
+export { summarizeChatToolInput } from "../logic/chat";
 export type { Report } from "../logic/outbox";
 export type { ToolCall, ToolDecision } from "../logic/tools";
 
@@ -104,6 +114,47 @@ export type Session = Disposable &
   };
 
 export type AdapterFactory = (settings: SessionSettings) => Session;
+
+export type ArchonMcpEndpoint = { url: string; token: string };
+export type CreateArchonMcp = (
+  callDelos: (command: ArchonCommand) => Promise<Result>,
+) => AsyncDisposable & { endpoint: ArchonMcpEndpoint };
+export type ChatSessionSettings = Pick<
+  AgentConfig,
+  "binaryPath" | "configDir"
+> & {
+  cwd: string;
+  mode: ChatMode;
+  instructions: string;
+  environment: Record<string, string>;
+  deniedPaths: string[];
+  allowWeb: boolean;
+  archonMcp: ArchonMcpEndpoint | undefined;
+};
+export type ChatTurn = AgentOptions & {
+  text: string;
+  signal: AbortSignal;
+  onCall?: (call: ChatToolCall) => void;
+};
+export type ChatRunResult = {
+  reply: string;
+  model?: ModelName | undefined;
+  turns?: number | undefined;
+  usage?: ChatUsage | undefined;
+};
+export type ChatSession = AsyncDisposable & {
+  run(turn: ChatTurn): Promise<string | ChatRunResult>;
+};
+export type ChatAdapterFactory = (settings: ChatSessionSettings) => ChatSession;
+export type ChatLink = {
+  reportChat(params: MotuChatReportParams): Promise<void>;
+  archonCall(params: MotuArchonCallParams): Promise<Result>;
+};
+type MotuChatPorts = {
+  adapters: Partial<Record<Agent, ChatAdapterFactory | undefined>>;
+  createArchonMcp: CreateArchonMcp;
+  prepare(sessionId: SessionId): Promise<AsyncDisposable & { path: string }>;
+};
 type Capabilities = NonNullable<Machine["capabilities"][Agent]>;
 type AgentAdapter =
   | {
@@ -126,6 +177,7 @@ export type Audit = {
 };
 
 export type MotuPorts = {
+  chat?: MotuChatPorts;
   prepare(repo: Repo, workId: WorkId, signal: AbortSignal): Promise<Worktree>;
   publish(
     repo: Repo,

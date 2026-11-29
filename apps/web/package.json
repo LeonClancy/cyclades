@@ -1,0 +1,10 @@
+{
+  "name": "@cyclades/web",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@cyclades/contract": "workspace:*",
+    "@cyclades/delos": "workspace:*",
+    "zod": "4.6.7"
+  }
+}

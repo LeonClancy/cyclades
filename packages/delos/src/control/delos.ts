@@ -1,5 +1,13 @@
 import {
   type Actor,
+  type ArchonCommand,
+  type ChatEvent,
+  ChatMessageIdSchema,
+  type ChatNotification,
+  type ChatScope,
+  type ChatSession,
+  type ChatTurnId,
+  ChatTurnIdSchema,
   type ClientCommand,
   DecisionIdSchema,
   type EventRecord,
@@ -7,17 +15,32 @@ import {
   isTerminal,
   type MachineId,
   MachineIdSchema,
+  type MotuArchonCallParams,
+  type MotuChatCommand,
+  type MotuChatReportParams,
   type MotuCommand,
   type Register,
   type RequestId,
   type Result,
-  type Role,
+  type SessionId,
+  SessionIdSchema,
+  TelegramAccountSchema,
+  type TelegramGroup,
+  type TokenId,
+  TokenIdSchema,
+  type TokenRole,
   transition,
   type Work,
   type WorkId,
   WorkIdSchema,
   type WorkOrigin,
 } from "@cyclades/contract";
+import {
+  chatHandoff,
+  chatTarget,
+  groupChatText,
+  needsChatHandoff,
+} from "../logic/chat";
 import {
   allows,
   answerTransition,
@@ -30,7 +53,11 @@ import {
 import type { openStore } from "../store/store";
 
 type Store = ReturnType<typeof openStore>;
+type Auth = { tokenId: TokenId; role: TokenRole; name: string };
 type Peer = {
+  close(): void;
+  sendChatReply(notification: ChatNotification): boolean;
+  sendChatCommand(command: MotuChatCommand): boolean;
   sendEvent(subscriptionId: RequestId, record: EventRecord): boolean;
   sendCommand(command: MotuCommand, motuSeq: number): boolean;
 };
@@ -52,16 +79,44 @@ type Subscription = {
   origin: WorkOrigin | undefined;
   binding: { bot: string; actor: Actor } | undefined;
 };
+type ChatQuery = Extract<
+  ClientCommand,
+  { type: "chatSend" | "chatSwitch" | "chatNew" | "chatStatus" }
+>;
+type NativeChat = { agent: ChatSession["agent"]; machineId: MachineId };
+type ActiveTurn = NativeChat & { session: ChatSession; turnId: ChatTurnId };
+type WorkQuery =
+  | ArchonCommand
+  | Extract<ClientCommand, { type: "answerDecision" | "answerApproval" }>;
+
 const ok = { ok: true, value: { type: "ok" } } as const;
 const pairingLifetime = 10 * 60 * 1_000;
 
-function pairingHash(code: string): string {
-  return new Bun.CryptoHasher("sha256").update(code).digest("hex");
+export function hashCredential(credential: string): string {
+  return new Bun.CryptoHasher("sha256").update(credential).digest("hex");
+}
+
+export function createToken() {
+  const token = crypto.getRandomValues(new Uint8Array(32)).toHex();
+  return {
+    id: TokenIdSchema.parse(crypto.randomUUID()),
+    token,
+    hash: hashCredential(token),
+    createdAt: Date.now(),
+  };
 }
 
 export function createDelos(store: Store) {
+  const authenticatedPeers = new Map<Peer, TokenId>();
   const motus = new Map<MachineId, Registered>();
   const subscriptions = new Map<RequestId, Subscription>();
+
+  const chatSubscriptions = new Map<
+    Peer,
+    { role: "telegram"; bot: string } | { role: "admin" }
+  >();
+  const nativeChats = new Map<SessionId, NativeChat>();
+  const activeTurns = new Map<SessionId, ActiveTurn>();
 
   function publish(record: EventRecord, origin: Work["origin"]) {
     for (const [subscriptionId, subscription] of subscriptions) {
@@ -207,72 +262,298 @@ export function createDelos(store: Store) {
     return sendCommand(work, command);
   }
 
-  function query(
-    peer: Peer,
-    auth: { role: Role; name: string },
-    actor: Actor | undefined,
-    command: Query,
-  ): Result {
-    const { role, name } = auth;
-    if (role === "motu" || !allows(role, command.type))
-      return failure("forbidden", "Role cannot call this method.");
-    if (role !== "telegram" && actor !== undefined)
-      return failure("forbidden", "Role cannot send an actor.");
+  function boundPrivateChat(scope: ChatScope): boolean {
+    const id = TelegramAccountSchema.safeParse(scope.chatId);
+    return (
+      id.success &&
+      store.hasBinding(scope.bot, { channel: scope.channel, account: id.data })
+    );
+  }
 
-    if (command.type === "redeemPairing") {
-      if (actor === undefined) return failure("invalid", "Pairing failed.");
-      const hash = pairingHash(command.code.replaceAll("-", "").toUpperCase());
-      const now = Date.now();
-      if (
-        !canRedeemPairing(store.pairingCode(hash), name, now) ||
-        !store.redeemPairing(hash, name, actor, now)
-      )
-        return failure("invalid", "Pairing failed.");
-      return ok;
+  function canDeliverChat({ scope }: ChatNotification): boolean {
+    return scope.kind === "private"
+      ? boundPrivateChat(scope)
+      : store.group(scope) !== undefined;
+  }
+
+  function notifyChatAdmins(notification: ChatNotification) {
+    for (const [peer, subscriber] of chatSubscriptions) {
+      if (subscriber.role === "admin") peer.sendChatReply(notification);
     }
+  }
+
+  function publishChat(notification: ChatNotification) {
+    let delivered = !canDeliverChat(notification);
+    if (!delivered) {
+      for (const [peer, subscriber] of chatSubscriptions) {
+        if (
+          subscriber.role === "telegram" &&
+          subscriber.bot === notification.scope.bot &&
+          peer.sendChatReply(notification)
+        )
+          delivered = true;
+      }
+    }
+    if (delivered) store.deliverChatNotification(notification.turnId);
+    notifyChatAdmins(notification);
+  }
+
+  function finishTurn(
+    { session, turnId, agent, machineId }: ActiveTurn,
+    event: ChatEvent,
+  ) {
+    const route = { sessionId: session.id, turnId, scope: session.scope };
+    const notification: ChatNotification =
+      event.type === "completed"
+        ? { ...route, text: event.reply }
+        : { ...route, error: event.reason };
+    const createdAt = new Date().toISOString();
+    store.transaction(() => {
+      if (event.type === "completed") {
+        store.appendChatMessage({
+          id: ChatMessageIdSchema.parse(crypto.randomUUID()),
+          sessionId: session.id,
+          role: "assistant",
+          text: event.reply,
+          agent,
+          createdAt,
+          trace: event.trace,
+        });
+      } else {
+        store.appendChatMessage({
+          id: ChatMessageIdSchema.parse(crypto.randomUUID()),
+          sessionId: session.id,
+          role: "assistant",
+          text: event.reason,
+          agent,
+          createdAt,
+          failed: true,
+          trace: event.trace ?? {
+            agent,
+            model: session.model ?? undefined,
+            effort: session.effort ?? undefined,
+            mode: session.mode,
+            durationMs: 0,
+            calls: [],
+            error: event.reason,
+          },
+        });
+      }
+      store.finishChatTurn(notification);
+    });
+    activeTurns.delete(session.id);
+    if (event.type === "completed")
+      nativeChats.set(session.id, { agent, machineId });
+    else nativeChats.delete(session.id);
+    publishChat(notification);
+  }
+
+  function newChatSession(
+    scope: ChatScope,
+    defaults: TelegramGroup | undefined,
+    updatedAt: string,
+  ): ChatSession {
+    return {
+      id: SessionIdSchema.parse(crypto.randomUUID()),
+      scope,
+      agent: defaults?.defaultAgent ?? "claude",
+      model: defaults?.defaultModel ?? null,
+      effort: defaults?.defaultEffort ?? null,
+      machineId: null,
+      mode: scope.kind === "private" ? "archon" : "chat",
+      active: true,
+      updatedAt,
+    };
+  }
+
+  function stopNativeChat(sessionId: SessionId, machineId: MachineId | null) {
+    nativeChats.delete(sessionId);
+    if (machineId !== null)
+      motus
+        .get(machineId)
+        ?.peer.sendChatCommand({ type: "chatStop", sessionId });
+  }
+
+  function telegramChatQuery(
+    bot: string,
+    actor: Actor | undefined,
+    command: ChatQuery,
+  ): Result {
+    const { scope } = command;
     if (
-      role === "telegram" &&
-      (actor === undefined || !store.hasBinding(name, actor))
+      actor === undefined ||
+      scope.channel !== actor.channel ||
+      scope.bot !== bot
+    )
+      return failure(
+        "forbidden",
+        "The actor and chat must belong to this bot.",
+      );
+    const group = scope.kind === "group" ? store.group(scope) : undefined;
+    if (scope.kind === "group" && group === undefined)
+      return failure("forbidden", "This group is not allowlisted.");
+    if (
+      scope.kind === "private" &&
+      actor.account !== TelegramAccountSchema.safeParse(scope.chatId).data
+    )
+      return failure("forbidden", "The private chat must belong to the actor.");
+    if (
+      (scope.kind === "private" || command.type !== "chatSend") &&
+      !store.hasBinding(bot, actor)
     )
       return failure("forbidden", "A bound Telegram actor is required.");
 
-    const origin = { role, name };
+    return chatQuery(command, group, actor.account);
+  }
+
+  function chatQuery(
+    command: ChatQuery,
+    group: TelegramGroup | undefined,
+    account?: Actor["account"],
+  ): Result {
+    const { scope } = command;
+    const previous = store.activeChatSession(scope);
+    if (command.type === "chatStatus") {
+      return previous === undefined
+        ? failure("notFound", "Chat session not found.")
+        : { ok: true, value: { type: "chatSession", session: previous } };
+    }
+    const updatedAt = new Date().toISOString();
+    const session = previous ?? newChatSession(scope, group, updatedAt);
+    const machine =
+      previous === undefined
+        ? (group?.machine ?? null)
+        : store.chatMachine(previous.id);
+    const running = activeTurns.get(session.id);
+    if (command.type === "chatNew") {
+      const fresh = {
+        ...session,
+        id:
+          previous === undefined
+            ? session.id
+            : SessionIdSchema.parse(crypto.randomUUID()),
+        machineId: null,
+        updatedAt,
+      };
+      store.transaction(() => {
+        if (previous !== undefined)
+          store.deactivateChatSession(previous.id, updatedAt);
+        store.createChatSession(fresh, machine);
+      });
+      if (previous !== undefined)
+        stopNativeChat(previous.id, previous.machineId);
+      if (running !== undefined)
+        finishTurn(running, { type: "failed", reason: "interrupted" });
+      return { ok: true, value: { type: "chatSession", session: fresh } };
+    }
+    if (running !== undefined)
+      return failure(
+        "conflict",
+        "The previous chat message is still processing.",
+      );
+
+    const agent =
+      command.type === "chatSwitch"
+        ? (command.agent ?? session.agent)
+        : session.agent;
+    const changedAgent = agent !== session.agent;
+    const model =
+      command.type === "chatSwitch" && command.model !== undefined
+        ? command.model
+        : changedAgent
+          ? null
+          : session.model;
+    const effort =
+      command.type === "chatSwitch" && command.effort !== undefined
+        ? command.effort
+        : changedAgent
+          ? null
+          : session.effort;
+    const pin =
+      command.type === "chatSwitch" && command.machine !== undefined
+        ? command.machine
+        : machine;
+    const target = chatTarget(machines(), pin, session.machineId, {
+      agent,
+      model,
+      effort,
+    });
+    if (!target.ok) return target;
+    const machineId = target.value.id;
+    const next = { ...session, agent, model, effort, machineId, updatedAt };
+    const resetNativeSession = needsChatHandoff(
+      nativeChats.get(session.id),
+      next,
+    );
+
+    if (command.type === "chatSwitch") {
+      if (previous === undefined) store.createChatSession(next, pin);
+      else store.updateChatSession(next, pin);
+      if (
+        changedAgent ||
+        (previous?.machineId != null && previous.machineId !== machineId)
+      )
+        stopNativeChat(session.id, session.machineId);
+      return { ok: true, value: { type: "chatSession", session: next } };
+    }
+
+    if (account === undefined)
+      return failure("forbidden", "A Telegram actor is required.");
+    const turnId = ChatTurnIdSchema.parse(crypto.randomUUID());
+    const handoff = resetNativeSession
+      ? chatHandoff(
+          store
+            .listChatMessages(session.id, 30)
+            .filter(({ failed }) => !failed),
+        )
+      : undefined;
+    const speaker =
+      command.speaker ?? (scope.kind === "group" ? account : undefined);
+    store.transaction(() => {
+      if (previous === undefined) store.createChatSession(next, pin);
+      else store.updateChatSession(next, pin);
+      store.appendChatMessage(
+        {
+          id: ChatMessageIdSchema.parse(crypto.randomUUID()),
+          sessionId: session.id,
+          role: "user",
+          text: command.text,
+          speaker,
+          agent,
+          createdAt: updatedAt,
+        },
+        { turnId, actorAccount: account },
+      );
+    });
+    const turn = { session: next, turnId, machineId, agent };
+    activeTurns.set(next.id, turn);
+    notifyChatAdmins({ sessionId: next.id, turnId, scope, started: true });
+    if (resetNativeSession && session.machineId !== machineId)
+      stopNativeChat(session.id, session.machineId);
+    const sent = motus.get(machineId)?.peer.sendChatCommand({
+      type: "chat",
+      sessionId: next.id,
+      turnId,
+      agent,
+      model: model ?? undefined,
+      effort: effort ?? undefined,
+      mode: next.mode,
+      text:
+        scope.kind === "group"
+          ? groupChatText(command.text, speaker ?? account)
+          : command.text,
+      handoff: handoff?.length ? handoff : undefined,
+      resetNativeSession,
+    });
+    if (!sent) finishTurn(turn, { type: "failed", reason: "interrupted" });
+    return {
+      ok: true,
+      value: { type: "chatTurn", sessionId: next.id, turnId },
+    };
+  }
+
+  function workQuery(command: WorkQuery, origin: WorkOrigin): Result {
     switch (command.type) {
-      case "createPairing": {
-        const raw = crypto
-          .getRandomValues(new Uint8Array(8))
-          .toHex()
-          .toUpperCase();
-        const code = [
-          raw.slice(0, 4),
-          raw.slice(4, 8),
-          raw.slice(8, 12),
-          raw.slice(12),
-        ].join("-");
-        const expiresAt = Date.now() + pairingLifetime;
-        store.createPairing(pairingHash(raw), command.bot, expiresAt);
-        return {
-          ok: true,
-          value: {
-            type: "pairing",
-            code,
-            expiresAt: new Date(expiresAt).toISOString(),
-          },
-        };
-      }
-      case "revokePairing": {
-        const { channel, bot, account } = command;
-        store.revokePairing(channel, bot, account);
-        for (const [id, { binding }] of subscriptions) {
-          if (
-            binding?.bot === bot &&
-            binding.actor.channel === channel &&
-            (account === undefined || binding.actor.account === account)
-          )
-            subscriptions.delete(id);
-        }
-        return ok;
-      }
       case "machines":
         return { ok: true, value: { type: "machines", machines: machines() } };
       case "works":
@@ -300,6 +581,187 @@ export function createDelos(store: Store) {
             events: store.events(command.workId, command.afterSeq),
           },
         };
+      default: {
+        const unreachable: never = command;
+        return unreachable;
+      }
+    }
+  }
+
+  function query(
+    peer: Peer,
+    auth: Auth,
+    actor: Actor | undefined,
+    command: Query,
+  ): Result {
+    const { role, name } = auth;
+    if (role === "motu" || !allows(role, command.type))
+      return failure("forbidden", "Role cannot call this method.");
+    if (role !== "telegram" && actor !== undefined)
+      return failure("forbidden", "Role cannot send an actor.");
+
+    if (command.type === "redeemPairing") {
+      if (actor === undefined) return failure("invalid", "Pairing failed.");
+      const hash = hashCredential(
+        command.code.replaceAll("-", "").toUpperCase(),
+      );
+      const now = Date.now();
+      if (
+        !canRedeemPairing(store.pairingCode(hash), name, now) ||
+        !store.redeemPairing(hash, name, actor, now)
+      )
+        return failure("invalid", "Pairing failed.");
+      return ok;
+    }
+    if (
+      role === "telegram" &&
+      !("scope" in command) &&
+      command.type !== "chatSubscribe" &&
+      command.type !== "listGroups" &&
+      (actor === undefined || !store.hasBinding(name, actor))
+    )
+      return failure("forbidden", "A bound Telegram actor is required.");
+
+    const origin = { role, name };
+    switch (command.type) {
+      case "createPairing": {
+        const raw = crypto
+          .getRandomValues(new Uint8Array(8))
+          .toHex()
+          .toUpperCase();
+        const code = [
+          raw.slice(0, 4),
+          raw.slice(4, 8),
+          raw.slice(8, 12),
+          raw.slice(12),
+        ].join("-");
+        const expiresAt = Date.now() + pairingLifetime;
+        store.createPairing(hashCredential(raw), command.bot, expiresAt);
+        return {
+          ok: true,
+          value: {
+            type: "pairing",
+            code,
+            expiresAt: new Date(expiresAt).toISOString(),
+          },
+        };
+      }
+      case "revokePairing": {
+        const { channel, bot, account } = command;
+        store.revokePairing(channel, bot, account);
+        for (const [id, { binding }] of subscriptions) {
+          if (
+            binding?.bot === bot &&
+            binding.actor.channel === channel &&
+            (account === undefined || binding.actor.account === account)
+          )
+            subscriptions.delete(id);
+        }
+        return ok;
+      }
+      case "machines":
+      case "works":
+      case "status":
+      case "start":
+      case "send":
+      case "stop":
+      case "answerDecision":
+      case "answerApproval":
+      case "events":
+        return workQuery(command, origin);
+      case "createBinding": {
+        const { type: _type, ...identity } = command;
+        const binding = store.createBinding(identity, Date.now());
+        return { ok: true, value: { type: "binding", binding } };
+      }
+      case "listBindings":
+        return {
+          ok: true,
+          value: { type: "bindings", bindings: store.listBindings() },
+        };
+      case "upsertGroup": {
+        const { channel, bot, chatId, trigger, defaultAgent } = command;
+        const group = store.upsertGroup({
+          channel,
+          bot,
+          chatId,
+          trigger,
+          defaultAgent,
+          title: command.title ?? null,
+          defaultModel: command.defaultModel ?? null,
+          defaultEffort: command.defaultEffort ?? null,
+          machine: command.machine ?? null,
+        });
+        return { ok: true, value: { type: "group", group } };
+      }
+      case "removeGroup":
+        return store.removeGroup(command)
+          ? ok
+          : failure("notFound", "Group not found.");
+      case "listGroups":
+        if (
+          role === "telegram" &&
+          command.bot !== undefined &&
+          command.bot !== name
+        )
+          return failure("forbidden", "Cannot list groups for another bot.");
+        return {
+          ok: true,
+          value: {
+            type: "groups",
+            groups: store.listGroups(
+              command.channel,
+              role === "telegram" ? name : command.bot,
+            ),
+          },
+        };
+      case "chatSend":
+      case "chatSwitch":
+      case "chatNew":
+      case "chatStatus":
+        return role === "admin"
+          ? chatQuery(
+              command,
+              command.scope.kind === "group"
+                ? store.group(command.scope)
+                : undefined,
+            )
+          : telegramChatQuery(name, actor, command);
+      case "chatList":
+        return {
+          ok: true,
+          value: { type: "chatSessions", sessions: store.listChatSessions() },
+        };
+      case "chatHistory":
+        return store.chatSession(command.sessionId) === undefined
+          ? failure("notFound", "Chat session not found.")
+          : {
+              ok: true,
+              value: {
+                type: "chatHistory",
+                messages: store.listChatMessages(
+                  command.sessionId,
+                  command.limit,
+                ),
+              },
+            };
+      case "chatSubscribe":
+        if (role === "admin") {
+          chatSubscriptions.set(peer, { role: "admin" });
+          return ok;
+        }
+        for (const notification of store.chatNotifications(name)) {
+          if (
+            !canDeliverChat(notification) ||
+            peer.sendChatReply(notification)
+          ) {
+            store.deliverChatNotification(notification.turnId);
+            continue;
+          }
+          return failure("unavailable", "Could not deliver chat replies.");
+        }
+        chatSubscriptions.set(peer, { role: "telegram", bot: name });
+        return ok;
       case "subscribe": {
         const { subscriptionId } = command;
         if (
@@ -335,6 +797,33 @@ export function createDelos(store: Store) {
         }
         subscriptions.delete(command.subscriptionId);
         return ok;
+      case "listTokens":
+        return {
+          ok: true,
+          value: { type: "tokens", tokens: store.listTokens() },
+        };
+      case "issueToken": {
+        const { id, token, hash, createdAt } = createToken();
+        const { role, name } = command;
+        store.issueToken(id, hash, role, name, createdAt);
+        const summary = {
+          id,
+          role,
+          name,
+          createdAt: new Date(createdAt).toISOString(),
+        };
+        return { ok: true, value: { type: "issuedToken", summary, token } };
+      }
+      case "revokeToken": {
+        const { tokenId } = command;
+        if (tokenId === auth.tokenId)
+          return failure("conflict", "Cannot revoke the current token.");
+        if (!store.revokeToken(tokenId))
+          return failure("notFound", "Token not found.");
+        for (const [connected, id] of authenticatedPeers)
+          if (id === tokenId) connected.close();
+        return ok;
+      }
       default: {
         const unreachable: never = command;
         return unreachable;
@@ -345,10 +834,19 @@ export function createDelos(store: Store) {
   for (const work of interruptedWorks(store.works(), new Set()))
     interrupt(work);
 
+  for (const turn of store.pendingChatTurns())
+    store.finishChatTurn({ ...turn, error: "interrupted" });
+
   return {
     allows,
     query,
-    authenticate: store.token,
+    authenticate(peer: Peer, hash: string): Auth | undefined {
+      const auth = store.token(hash);
+      if (auth === undefined) return undefined;
+      const { id: tokenId, role, name } = auth;
+      authenticatedPeers.set(peer, tokenId);
+      return { tokenId, role, name };
+    },
     register(
       peer: Peer,
       name: string,
@@ -429,9 +927,49 @@ export function createDelos(store: Store) {
       if (record !== undefined) publish(record, work.origin);
       return true;
     },
+    chatReport(
+      machineId: MachineId,
+      { sessionId, turnId, event }: MotuChatReportParams,
+    ): Result {
+      const turn = activeTurns.get(sessionId);
+      if (turn?.machineId !== machineId || turn.turnId !== turnId)
+        return failure(
+          "conflict",
+          "Chat turn is no longer active on this machine.",
+        );
+      finishTurn(turn, event);
+      return ok;
+    },
+    archonCall(
+      machineId: MachineId,
+      { sessionId, turnId, command }: MotuArchonCallParams,
+    ): Result {
+      const turn = activeTurns.get(sessionId);
+      if (
+        turn?.machineId !== machineId ||
+        turn.turnId !== turnId ||
+        turn.session.mode !== "archon" ||
+        !boundPrivateChat(turn.session.scope) ||
+        !allows("archon", command.type)
+      ) {
+        return failure("forbidden", "An active Archon turn is required.");
+      }
+      return workQuery(command, {
+        role: "telegram",
+        name: turn.session.scope.bot,
+      });
+    },
     disconnect(peer: Peer, machineId: MachineId | undefined) {
-      if (machineId !== undefined && motus.get(machineId)?.peer === peer)
+      authenticatedPeers.delete(peer);
+      chatSubscriptions.delete(peer);
+      if (machineId !== undefined && motus.get(machineId)?.peer === peer) {
         motus.delete(machineId);
+        for (const [sessionId, native] of nativeChats)
+          if (native.machineId === machineId) nativeChats.delete(sessionId);
+        for (const turn of activeTurns.values())
+          if (turn.machineId === machineId)
+            finishTurn(turn, { type: "failed", reason: "interrupted" });
+      }
       for (const [id, subscription] of subscriptions) {
         if (subscription.peer === peer) subscriptions.delete(id);
       }

@@ -19,7 +19,8 @@ packages/
   motu/       @cyclades/motu      motu 常駐程式與各家 adapter
 apps/
   cli/        CLI 入口
-  telegram/   Telegram bot 入口
+  telegram/   Telegram bot 入口（私聊、群聊與互動通知）
+  web/        Web Admin 管理入口（M5 新增）
 ```
 
 ### 2. delos 是服務，不是 library

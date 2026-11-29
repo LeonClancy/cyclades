@@ -1,14 +1,18 @@
 import { setTimeout as wait } from "node:timers/promises";
 import {
   AuthResultSchema,
+  DomainErrorSchema,
+  ExecChatCommandSchema,
   ExecCommandSchema,
   MotuRegisterResultSchema,
   ResponseValueSchema,
+  RpcCode,
   type RpcId,
   RpcNotificationSchema,
   RpcResponseSchema,
 } from "@cyclades/contract";
 import type { createMotu } from "../control/motu";
+import type { ChatLink } from "../control/ports";
 
 type Motu = ReturnType<typeof createMotu>;
 type Response = ReturnType<typeof RpcResponseSchema.parse>;
@@ -54,6 +58,54 @@ async function connect(
   let canDispatch = false;
   let wake: (() => void) | undefined;
   motu.onReport(() => wake?.());
+  const chatLink: ChatLink = {
+    async reportChat(params) {
+      try {
+        const response = await rpc("motu.chatReport", params);
+        if (
+          response !== undefined &&
+          ("result" in response
+            ? ResponseValueSchema.safeParse(response.result).data?.type === "ok"
+            : DomainErrorSchema.pick({ code: true }).safeParse(
+                response.error.data,
+              ).data?.code === "conflict")
+        )
+          return;
+      } catch {
+        console.warn("motu: could not send chat event");
+      }
+      // A missing acknowledgement must not leave an active turn stuck in delos.
+      disconnected.abort();
+    },
+    async archonCall(params) {
+      const response = await rpc("motu.archonCall", params);
+      if (response !== undefined && "result" in response) {
+        const result = ResponseValueSchema.safeParse(response.result);
+        if (result.success) return { ok: true, value: result.data };
+      }
+      if (
+        response !== undefined &&
+        "error" in response &&
+        response.error.code === RpcCode.domain
+      ) {
+        const data = DomainErrorSchema.pick({ code: true }).safeParse(
+          response.error.data,
+        );
+        if (data.success)
+          return {
+            ok: false,
+            error: { ...data.data, message: response.error.message },
+          };
+      }
+      return {
+        ok: false,
+        error: {
+          code: "unavailable",
+          message: "Delos did not complete the Archon request.",
+        },
+      };
+    },
+  };
 
   socket.addEventListener("open", () => open.resolve(true), {
     signal: stopped,
@@ -85,7 +137,12 @@ async function connect(
           return;
         }
         const command = ExecCommandSchema.safeParse(value);
-        if (command.success && canDispatch) motu.command(command.data);
+        if (command.success && canDispatch) {
+          motu.command(command.data);
+          return;
+        }
+        const chat = ExecChatCommandSchema.safeParse(value);
+        if (chat.success && canDispatch) motu.chatCommand(chat.data, chatLink);
         else console.warn("motu: invalid delos message ignored");
       } catch {
         console.warn("motu: invalid delos message ignored");
@@ -138,6 +195,7 @@ async function connect(
     disconnected.abort();
     wake?.();
     socket.close();
+    await motu.closeChats();
   }
 
   async function rpc(

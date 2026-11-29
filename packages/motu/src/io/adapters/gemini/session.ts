@@ -1,13 +1,18 @@
-import { lstat, realpath } from "node:fs/promises";
+import { lstat, mkdir, realpath, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
-import type {
-  Session,
-  SessionSettings,
-  ToolCall,
-  ToolDecision,
-  Turn,
-  TurnResult,
+import { z } from "zod";
+import {
+  type ChatSession,
+  type ChatSessionSettings,
+  type ChatTurn,
+  type Session,
+  type SessionSettings,
+  summarizeChatToolInput,
+  type ToolCall,
+  type ToolDecision,
+  type Turn,
+  type TurnResult,
 } from "../../../control/ports";
 import { spawnAcp } from "./acp";
 import {
@@ -163,39 +168,7 @@ export function createGeminiSession(
   }
 
   function launch() {
-    const env = Object.fromEntries(
-      Object.entries(settings.environment).filter(
-        ([key]) =>
-          !/(TOKEN|SECRET|PASSWORD|CREDENTIAL|API_KEY|ACCESS_KEY|^SSH_AUTH_SOCK$|^BASH_ENV$|^ENV$|^ZDOTDIR$)/i.test(
-            key,
-          ),
-      ),
-    );
-    env.GIT_CONFIG_NOSYSTEM = "1";
-    env.GIT_CONFIG_GLOBAL = "/dev/null";
-    const args = [
-      settings.binaryPath ?? "agy",
-      "acp",
-      "--stdio",
-      "--sandbox",
-      "--disable-telemetry",
-      "--include-default-customizations=false",
-    ];
-    if (settings.configDir !== undefined) {
-      // 1.5.19 resolves this name below the Gemini directory and rejects absolute names.
-      const geminiRoot = resolve(env.HOME ?? homedir(), ".gemini");
-      const dataDir = relative(geminiRoot, settings.configDir);
-      if (
-        dataDir === ".." ||
-        dataDir.startsWith(`..${sep}`) ||
-        isAbsolute(dataDir)
-      ) {
-        throw new Error(
-          "Gemini configDir must be inside the user's .gemini directory.",
-        );
-      }
-      args.push("--app-data-dir", dataDir || ".");
-    }
+    const { args, env } = launchGemini(settings);
     const process = spawnAcp(args, cwd, env, onCall, () => protocol.abort());
     process.exited.then(
       () => {
@@ -616,5 +589,362 @@ export function createGeminiSession(
       close().catch(() => console.warn("motu: Gemini shutdown failed"));
     },
     [Symbol.asyncDispose]: close,
+  };
+}
+
+function launchGemini(
+  settings: Pick<SessionSettings, "environment" | "binaryPath" | "configDir">,
+) {
+  const env = Object.fromEntries(
+    Object.entries(settings.environment).filter(
+      ([key]) =>
+        !/(TOKEN|SECRET|PASSWORD|CREDENTIAL|API_KEY|ACCESS_KEY|^SSH_AUTH_SOCK$|^BASH_ENV$|^ENV$|^ZDOTDIR$)/i.test(
+          key,
+        ),
+    ),
+  );
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_GLOBAL = "/dev/null";
+  const args = [
+    settings.binaryPath ?? "agy",
+    "acp",
+    "--stdio",
+    "--sandbox",
+    "--disable-telemetry",
+    "--include-default-customizations=false",
+  ];
+  if (settings.configDir !== undefined) {
+    // 1.5.19 resolves this name below the Gemini directory and rejects absolute names.
+    const geminiRoot = resolve(env.HOME ?? homedir(), ".gemini");
+    const dataDir = relative(geminiRoot, settings.configDir);
+    if (
+      dataDir === ".." ||
+      dataDir.startsWith(`..${sep}`) ||
+      isAbsolute(dataDir)
+    ) {
+      throw new Error(
+        "Gemini configDir must be inside the user's .gemini directory.",
+      );
+    }
+    args.push("--app-data-dir", dataDir || ".");
+  }
+  return { args, env };
+}
+
+const ChatInitialize = Initialize.extend({
+  agentCapabilities: Initialize.shape.agentCapabilities.extend({
+    mcpCapabilities: z.object({ http: z.boolean() }).optional(),
+    sessionCapabilities: z
+      .object({ close: z.object({}).optional() })
+      .optional(),
+  }),
+});
+const ChatClose = z.object({}).or(z.null());
+const ToolName =
+  /^(?:mcp__cyclades__)?cyclades_(?:list_machines|list_works|show_work|start_work|send_work|stop_work)$/;
+
+export function createGeminiChatSession(
+  settings: ChatSessionSettings,
+): ChatSession {
+  const { cwd, allowWeb, archonMcp } = settings;
+  const protocol = new AbortController();
+  let rpc: ReturnType<typeof spawnAcp> | undefined;
+  let sessionId: string | undefined;
+  let canClose = false;
+  let active:
+    | {
+        chunks: string[];
+        onCall: ChatTurn["onCall"];
+        calls: Map<
+          string,
+          { name: string; summary?: string; startedAt: number }
+        >;
+        reported: Set<string>;
+      }
+    | undefined;
+  const toolNames = new Map<string, string>();
+  const allowed = (name: string | undefined) =>
+    name !== undefined &&
+    ((allowWeb && name === "search_web") ||
+      (archonMcp !== undefined && ToolName.test(name)));
+
+  function onCall(frame: IncomingCall) {
+    if (rpc === undefined)
+      throw new Error("Gemini chat transport unavailable.");
+    if (frame.id !== undefined) {
+      if (frame.method !== "session/request_permission") {
+        rpc.reject(frame.id, -32601);
+        return;
+      }
+      const {
+        sessionId: id,
+        toolCall,
+        options,
+      } = Permission.parse(frame.params);
+      const name = toolCall.name ?? toolNames.get(toolCall.toolCallId);
+      const allow = id === sessionId && active !== undefined && allowed(name);
+      if (
+        !allow &&
+        id === sessionId &&
+        active !== undefined &&
+        name !== undefined &&
+        !active.reported.has(toolCall.toolCallId)
+      ) {
+        active.reported.add(toolCall.toolCallId);
+        const summary = summarizeChatToolInput(
+          toolCall.rawInput ?? toolCall.args,
+        );
+        active.onCall?.({
+          name,
+          ...(summary === undefined ? {} : { summary }),
+          status: "denied",
+        });
+      }
+      const choice = options.find(
+        ({ kind }) => kind === (allow ? "allow_once" : "reject_once"),
+      );
+      rpc.reply(
+        frame.id,
+        choice === undefined
+          ? cancelled
+          : { outcome: { outcome: "selected", optionId: choice.optionId } },
+      );
+      return;
+    }
+    if (frame.method !== "session/update" || active === undefined) return;
+    const envelope = UpdateEnvelope.parse(frame.params);
+    if (
+      envelope.sessionId !== sessionId ||
+      !knownUpdates.has(envelope.update.sessionUpdate)
+    )
+      return;
+    const { update } = SessionUpdate.parse(frame.params);
+    switch (update.sessionUpdate) {
+      case "agent_message_chunk":
+        if (update.content.type === "text" && update.content.text !== undefined)
+          active.chunks.push(update.content.text);
+        return;
+      case "tool_call":
+      case "tool_call_update": {
+        if (update.name !== undefined)
+          toolNames.set(update.toolCallId, update.name);
+        const name = toolNames.get(update.toolCallId);
+        const summary = summarizeChatToolInput(update.rawInput ?? update.args);
+        if (name !== undefined && !active.reported.has(update.toolCallId)) {
+          const existing = active.calls.get(update.toolCallId);
+          if (existing === undefined) {
+            active.calls.set(update.toolCallId, {
+              name,
+              ...(summary === undefined ? {} : { summary }),
+              startedAt: Date.now(),
+            });
+          } else if (summary !== undefined && existing.summary === undefined) {
+            existing.summary = summary;
+          }
+        }
+        if (
+          update.status !== undefined &&
+          update.status !== "pending" &&
+          update.status !== "failed" &&
+          !allowed(name)
+        )
+          throw new Error("Gemini attempted a disabled chat tool.");
+        if (
+          (update.status === "completed" || update.status === "failed") &&
+          !active.reported.has(update.toolCallId)
+        ) {
+          const tracked = active.calls.get(update.toolCallId);
+          active.calls.delete(update.toolCallId);
+          const resolvedName = name ?? tracked?.name;
+          if (resolvedName !== undefined) {
+            active.reported.add(update.toolCallId);
+            const resolvedSummary = summary ?? tracked?.summary;
+            active.onCall?.({
+              name: resolvedName,
+              ...(resolvedSummary === undefined
+                ? {}
+                : { summary: resolvedSummary }),
+              status: update.status === "failed" ? "error" : "ok",
+              ...(tracked === undefined
+                ? {}
+                : { durationMs: Math.max(0, Date.now() - tracked.startedAt) }),
+            });
+          }
+        }
+        return;
+      }
+      case "usage_update":
+        return;
+      default: {
+        const unreachable: never = update;
+        return unreachable;
+      }
+    }
+  }
+
+  return {
+    async run(turn) {
+      if (turn.model !== undefined || turn.effort !== undefined)
+        throw new Error("Gemini chat uses the configured defaults.");
+      const signal = AbortSignal.any([turn.signal, protocol.signal]);
+      signal.throwIfAborted();
+      if (rpc === undefined) {
+        const profile = resolve(cwd, ".agents", "agents");
+        await mkdir(profile, { recursive: true, mode: 0o700 });
+        await writeFile(
+          resolve(profile, "cyclades-chat.md"),
+          [
+            "---",
+            "name: cyclades-chat",
+            "description: Cyclades chat",
+            `tools: [${allowWeb ? "search_web" : ""}]`,
+            "commandExecutionPolicy: off",
+            "subagent: false",
+            `inheritMcp: ${archonMcp !== undefined}`,
+            "---",
+            "Follow the Cyclades chat instructions.",
+          ].join("\n"),
+          { flag: "wx", mode: 0o600 },
+        );
+        signal.throwIfAborted();
+        const { args, env } = launchGemini(settings);
+        args.push(
+          "--agent",
+          "cyclades-chat",
+          "--process-per-session",
+          "--log-file",
+          "/dev/null",
+        );
+        rpc = spawnAcp(args, cwd, env, onCall, () => protocol.abort());
+        rpc.exited.then(
+          () => protocol.abort(),
+          () => protocol.abort(),
+        );
+        const startup = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+        const { agentCapabilities } = await rpc.request(
+          "initialize",
+          {
+            protocolVersion: 1,
+            clientCapabilities: {
+              fs: { readTextFile: false, writeTextFile: false },
+              terminal: false,
+            },
+            clientInfo: { name: "cyclades", version: "0.1.0" },
+          },
+          ChatInitialize,
+          startup,
+        );
+        if (
+          archonMcp !== undefined &&
+          agentCapabilities.mcpCapabilities?.http !== true
+        )
+          throw new Error("Gemini does not support HTTP MCP.");
+        canClose = agentCapabilities.sessionCapabilities?.close !== undefined;
+        const session = await rpc.request(
+          "session/new",
+          {
+            cwd,
+            mcpServers:
+              archonMcp === undefined
+                ? []
+                : [
+                    {
+                      name: "cyclades",
+                      type: "http",
+                      url: archonMcp.url,
+                      headers: [
+                        {
+                          name: "Authorization",
+                          value: `Bearer ${archonMcp.token}`,
+                        },
+                      ],
+                    },
+                  ],
+            _meta: {
+              antigravity: { systemPrompt: { append: settings.instructions } },
+            },
+          },
+          NewSession,
+          startup,
+        );
+        sessionId = session.sessionId;
+      }
+      if (sessionId === undefined)
+        throw new Error("Gemini chat did not initialize.");
+      const state = {
+        chunks: [] as string[],
+        onCall: turn.onCall,
+        calls: new Map<
+          string,
+          { name: string; summary?: string; startedAt: number }
+        >(),
+        reported: new Set<string>(),
+      };
+      active = state;
+      let completed = false;
+      try {
+        const result = await rpc.request(
+          "session/prompt",
+          {
+            sessionId,
+            prompt: [{ type: "text", text: turn.text }],
+          },
+          Prompt,
+          signal,
+        );
+        signal.throwIfAborted();
+        if (result.stopReason !== "end_turn")
+          throw new Error("Gemini chat failed.");
+        completed = true;
+        const usage =
+          result.usage == null
+            ? undefined
+            : {
+                inputTokens:
+                  result.usage.inputTokens ?? result.usage.input ?? 0,
+                outputTokens:
+                  result.usage.outputTokens ?? result.usage.output ?? 0,
+              };
+        return {
+          reply: state.chunks.join(""),
+          ...(usage === undefined ? {} : { usage }),
+        };
+      } finally {
+        const now = Date.now();
+        for (const [id, tracked] of state.calls) {
+          if (state.reported.has(id)) continue;
+          state.onCall?.({
+            name: tracked.name,
+            ...(tracked.summary === undefined
+              ? {}
+              : { summary: tracked.summary }),
+            status: completed ? "ok" : "error",
+            durationMs: Math.max(0, now - tracked.startedAt),
+          });
+        }
+        active = undefined;
+        toolNames.clear();
+      }
+    },
+    async [Symbol.asyncDispose]() {
+      if (rpc === undefined) return;
+      try {
+        if (sessionId !== undefined && !protocol.signal.aborted) {
+          rpc.notify("session/cancel", { sessionId });
+          if (canClose)
+            await rpc.request(
+              "session/close",
+              { sessionId },
+              ChatClose,
+              AbortSignal.timeout(500),
+            );
+        }
+      } catch {
+        // The child may have exited before accepting the cancellation.
+        console.warn("motu: Gemini chat cancellation was not acknowledged");
+      } finally {
+        await rpc[Symbol.asyncDispose]();
+      }
+    },
   };
 }

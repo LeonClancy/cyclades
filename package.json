@@ -12,7 +12,8 @@
     "delos": "bun packages/delos/src/main.ts",
     "motu": "bun packages/motu/src/main.ts",
     "cyc": "bun apps/cli/src/main.ts",
-    "telegram": "bun apps/telegram/src/main.ts"
+    "telegram": "bun apps/telegram/src/main.ts",
+    "web": "bun apps/web/src/main.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.9",

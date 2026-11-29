@@ -5,10 +5,14 @@ import {
   type ActorInput,
   ApprovalIdSchema,
   AuthResultSchema,
+  type ChatNotification,
+  type ChatScope,
+  ChatScopeSchema,
   type ClientInput,
   ClientMethods,
   DomainErrorSchema,
   type EventRecord,
+  ExecChatCommandSchema,
   ExecCommandSchema,
   type MotuCommand,
   MotuCommandSchema,
@@ -20,6 +24,7 @@ import {
   type RpcId,
   RpcNotificationSchema,
   RpcResponseSchema,
+  type TokenRole,
   TokenSchema,
 } from "@cyclades/contract";
 import { connectDelos, type DelosClient } from "@cyclades/delos/client";
@@ -66,17 +71,23 @@ function sandbox() {
   };
 }
 
-async function credentials(path: string, telegramBots: string[] = []) {
+async function credentials(
+  path: string,
+  telegramBots: string[] = [],
+  includeAdmin = false,
+) {
   const dataDir = join(path, "data");
   const config = join(path, "delos.json");
   await Bun.write(config, JSON.stringify({ dataDir }));
   const cli = join(path, "cli.token");
   const motu = join(path, "motu.token");
+  const admin = join(path, "admin.token");
   const telegramToken = (bot: string) => join(path, `telegram-${bot}.token`);
 
   for (const [role, name, out] of [
     ["cli", "operator", cli],
     ["motu", "desk", motu],
+    ...(includeAdmin ? [["admin", "web", admin] as const] : []),
     ...telegramBots.map(
       (bot) => ["telegram", bot, telegramToken(bot)] as const,
     ),
@@ -117,7 +128,7 @@ async function credentials(path: string, telegramBots: string[] = []) {
     expect(statSync(out).mode & 0o777).toBe(0o600);
   }
 
-  return { dataDir, cli, motu, telegramToken };
+  return { dataDir, cli, motu, admin, telegramToken };
 }
 
 async function fakePeer(url: string) {
@@ -193,7 +204,7 @@ async function call(
 async function authenticate(
   peer: FakePeer,
   tokenFile: string,
-  role: "cli" | "motu",
+  role: TokenRole,
 ) {
   const response = await call(peer, "auth.login", {
     token: await Bun.file(tokenFile).text(),
@@ -265,7 +276,7 @@ async function until<T>(
 async function entry(
   url: string,
   tokenFile: string,
-  role: "cli" | "telegram" = "cli",
+  role: "cli" | "telegram" | "admin" = "cli",
 ) {
   const connected = await connectDelos({ url, tokenFile, role });
   if (!connected.ok) throw new Error(connected.error.message);
@@ -992,4 +1003,599 @@ test("delos restart preserves credentials and marks unfinished work as interrupt
     ok: false,
     error: { code: "offline" },
   });
+});
+
+function chatScope(bot: string, chatId: string, kind: ChatScope["kind"]) {
+  return ChatScopeSchema.parse({ channel: "telegram", bot, chatId, kind });
+}
+
+async function chatExecution(peer: FakePeer) {
+  const command = ExecChatCommandSchema.parse(await peer.next());
+  if (command.method !== "exec.chat") throw new Error("Expected a chat turn");
+  return command.params;
+}
+
+test("allowlisted groups accept guests, enforce owner controls and hand off across providers", async () => {
+  using temp = sandbox();
+  const files = await credentials(temp.path, ["work", "other"]);
+  await using server = startDelos({ dataDir: files.dataDir, port: 0 });
+  using cli = await entry(server.url, files.cli);
+  using telegram = await entry(
+    server.url,
+    files.telegramToken("work"),
+    "telegram",
+  );
+  using other = await entry(
+    server.url,
+    files.telegramToken("other"),
+    "telegram",
+  );
+  await using motu = await fakePeer(server.url);
+  await authenticate(motu, files.motu, "motu");
+  const claude = registration.capabilities.claude;
+  if (claude === undefined) throw new Error("Missing test capability");
+  await register(motu, {
+    ...registration,
+    repos: [],
+    capabilities: {
+      claude,
+      codex: { ...claude, effort: true, models: ["test-model"] },
+    },
+  });
+  await ready(motu);
+
+  const scope = chatScope("work", "-1000000000099", "group");
+  const guest = { channel: "telegram", account: "34" } as const;
+  const owner = { channel: "telegram", account: "12" } as const;
+  const say = {
+    type: "chatSend",
+    scope,
+    actor: guest,
+    speaker: "Ada",
+    text: "Hello",
+  } as const;
+  const forbidden = { ok: false, error: { code: "forbidden" } };
+  expect(await telegram.request(say)).toMatchObject(forbidden);
+  expect(
+    await cli.request({ type: "createBinding", ...owner, bot: "work" }),
+  ).toMatchObject({
+    ok: true,
+    value: { type: "binding", binding: { ...owner, bot: "work" } },
+  });
+  expect(await cli.request({ type: "listBindings" })).toMatchObject({
+    ok: true,
+    value: { type: "bindings", bindings: [{ ...owner, bot: "work" }] },
+  });
+  const { kind: _kind, ...group } = scope;
+  expect(
+    await cli.request({
+      type: "upsertGroup",
+      ...group,
+      trigger: "mention",
+      defaultAgent: "claude",
+    }),
+  ).toMatchObject({ ok: true });
+  expect(await telegram.request({ type: "listGroups" })).toMatchObject({
+    ok: true,
+    value: { type: "groups", groups: [{ ...group, trigger: "mention" }] },
+  });
+  expect(await other.request({ type: "listGroups" })).toMatchObject({
+    ok: true,
+    value: { type: "groups", groups: [] },
+  });
+  expect(
+    await other.request({ type: "listGroups", bot: "work" }),
+  ).toMatchObject(forbidden);
+  expect(await other.request(say)).toMatchObject(forbidden);
+  expect(await telegram.request({ ...say, actor: undefined })).toMatchObject(
+    forbidden,
+  );
+  expect(
+    await telegram.request({
+      type: "chatSwitch",
+      scope,
+      actor: guest,
+      agent: "codex",
+    }),
+  ).toMatchObject(forbidden);
+  expect(
+    await telegram.request({ type: "chatNew", scope, actor: guest }),
+  ).toMatchObject(forbidden);
+
+  const replies: ChatNotification[] = [];
+  const unrelated: ChatNotification[] = [];
+  const workEvents: EventRecord[] = [];
+  expect(
+    await telegram.subscribe({ actor: owner }, (record) => {
+      workEvents.push(record);
+    }),
+  ).toMatchObject({ ok: true });
+  expect(
+    await telegram.subscribeChat((reply) => {
+      replies.push(reply);
+    }),
+  ).toMatchObject({ ok: true });
+  expect(
+    await other.subscribeChat((reply) => {
+      unrelated.push(reply);
+    }),
+  ).toMatchObject({ ok: true });
+  const accepted = await telegram.request(say);
+  const first = await chatExecution(motu);
+  expect(accepted).toEqual({
+    ok: true,
+    value: {
+      type: "chatTurn",
+      sessionId: first.sessionId,
+      turnId: first.turnId,
+    },
+  });
+  expect(first).toMatchObject({
+    agent: "claude",
+    mode: "chat",
+    text: "Ada: Hello",
+    resetNativeSession: true,
+  });
+  expect(first.handoff).toBeUndefined();
+  expect(await telegram.request(say)).toMatchObject({
+    ok: false,
+    error: { code: "conflict" },
+  });
+  const { sessionId, turnId } = first;
+  expect(
+    await call(motu, "motu.archonCall", {
+      sessionId,
+      turnId,
+      command: { type: "machines" },
+    }),
+  ).toMatchObject({
+    error: { data: { code: "forbidden" } },
+  });
+  expect(
+    await call(motu, "motu.chatReport", {
+      sessionId,
+      turnId,
+      event: { type: "completed", reply: "Hi Ada" },
+    }),
+  ).toMatchObject({
+    result: { type: "ok" },
+  });
+  expect(await until(() => replies[0])).toEqual({
+    scope,
+    sessionId,
+    turnId,
+    text: "Hi Ada",
+  });
+  expect(unrelated).toEqual([]);
+  expect(workEvents).toEqual([]);
+
+  const change = {
+    type: "chatSwitch",
+    scope,
+    actor: owner,
+    agent: "codex",
+    machine: "desk",
+    effort: "high",
+  } as const;
+  expect(await telegram.request({ ...change, model: "wrong" })).toMatchObject({
+    ok: false,
+    error: { code: "invalid" },
+  });
+  expect(
+    await telegram.request({ ...change, model: "test-model" }),
+  ).toMatchObject({
+    ok: true,
+    value: {
+      type: "chatSession",
+      session: {
+        id: sessionId,
+        agent: "codex",
+        model: "test-model",
+        effort: "high",
+      },
+    },
+  });
+  expect(ExecChatCommandSchema.parse(await motu.next())).toMatchObject({
+    method: "exec.chatStop",
+    params: { sessionId },
+  });
+  expect(await telegram.request({ ...say, text: "Continue" })).toMatchObject({
+    ok: true,
+  });
+  const second = await chatExecution(motu);
+  expect(second).toMatchObject({
+    sessionId,
+    agent: "codex",
+    model: "test-model",
+    effort: "high",
+    resetNativeSession: true,
+    handoff: [
+      { role: "user", speaker: "Ada", text: "Hello" },
+      { role: "assistant", text: "Hi Ada" },
+    ],
+  });
+  expect(
+    await call(motu, "motu.chatReport", {
+      sessionId,
+      turnId,
+      event: { type: "completed", reply: "Duplicate" },
+    }),
+  ).toMatchObject({
+    error: { data: { code: "conflict" } },
+  });
+  expect(
+    await telegram.request({ type: "chatNew", scope, actor: owner }),
+  ).toMatchObject({
+    ok: true,
+    value: {
+      type: "chatSession",
+      session: { id: expect.not.stringContaining(sessionId), active: true },
+    },
+  });
+  expect(ExecChatCommandSchema.parse(await motu.next())).toMatchObject({
+    method: "exec.chatStop",
+    params: { sessionId },
+  });
+  expect(await until(() => replies[1])).toEqual({
+    scope,
+    sessionId,
+    turnId: second.turnId,
+    error: "interrupted",
+  });
+  expect(
+    await telegram.request({
+      type: "chatSwitch",
+      scope,
+      actor: owner,
+      model: null,
+      effort: null,
+      machine: null,
+    }),
+  ).toMatchObject({
+    ok: true,
+    value: { type: "chatSession", session: { model: null, effort: null } },
+  });
+  expect(
+    await cli.request({ type: "chatHistory", sessionId, limit: 3 }),
+  ).toMatchObject({
+    ok: true,
+    value: {
+      type: "chatHistory",
+      messages: [
+        { role: "assistant", text: "Hi Ada" },
+        { role: "user", text: "Continue" },
+        {
+          role: "assistant",
+          text: "interrupted",
+          failed: true,
+          trace: { error: "interrupted" },
+        },
+      ],
+    },
+  });
+  expect(await cli.request({ type: "chatList" })).toMatchObject({
+    ok: true,
+    value: {
+      type: "chatSessions",
+      sessions: expect.arrayContaining(
+        [{ id: sessionId, scope, active: false }].map((session) =>
+          expect.objectContaining(session),
+        ),
+      ),
+    },
+  });
+  expect(await cli.request({ type: "removeGroup", ...group })).toMatchObject({
+    ok: true,
+  });
+  expect(await telegram.request(say)).toMatchObject(forbidden);
+});
+
+test("admin manages tokens and revocation clears every matching connection", async () => {
+  using temp = sandbox();
+  const files = await credentials(temp.path, ["work"], true);
+  await using server = startDelos({ dataDir: files.dataDir, port: 0 });
+  using admin = await entry(server.url, files.admin, "admin");
+  using cli = await entry(server.url, files.cli);
+  using telegram = await entry(
+    server.url,
+    files.telegramToken("work"),
+    "telegram",
+  );
+  const issued = await admin.request({
+    type: "issueToken",
+    role: "cli",
+    name: "operator",
+  });
+  if (!issued.ok || issued.value.type !== "issuedToken")
+    throw new Error("Expected newly issued token.");
+  const { token, summary } = issued.value;
+  expect(summary).toMatchObject({ role: "cli", name: "operator" });
+  const tokenFile = join(temp.path, "issued.token");
+  await Bun.write(tokenFile, token);
+  using issuedClient = await entry(server.url, tokenFile);
+  await using secondSocket = await fakePeer(server.url);
+  await authenticate(secondSocket, tokenFile, "cli");
+
+  const list = await cli.request({ type: "listTokens" });
+  if (!list.ok || list.value.type !== "tokens")
+    throw new Error("Expected token summaries.");
+  const { tokens } = list.value;
+  expect(tokens).toContainEqual(summary);
+  expect(tokens.filter(({ name }) => name === "operator")).toHaveLength(2);
+  const self = tokens.find(({ role }) => role === "admin");
+  const machine = tokens.find(({ role }) => role === "motu");
+  const bot = tokens.find(({ role }) => role === "telegram");
+  if (self === undefined || machine === undefined || bot === undefined)
+    throw new Error("Expected the bootstrap credentials.");
+
+  const forbidden = { ok: false, error: { code: "forbidden" } };
+  expect(await telegram.request({ type: "listTokens" })).toMatchObject(
+    forbidden,
+  );
+  expect(
+    await telegram.request({ type: "issueToken", role: "cli", name: "other" }),
+  ).toMatchObject(forbidden);
+  expect(
+    await telegram.request({ type: "revokeToken", tokenId: self.id }),
+  ).toMatchObject(forbidden);
+  expect(
+    await admin.request({ type: "revokeToken", tokenId: self.id }),
+  ).toMatchObject({ ok: false, error: { code: "conflict" } });
+
+  const subscriptionId = crypto.randomUUID();
+  expect(
+    await call(secondSocket, "events.subscribe", { subscriptionId }),
+  ).toMatchObject({
+    result: { type: "ok" },
+  });
+  expect(
+    await admin.request({ type: "revokeToken", tokenId: summary.id }),
+  ).toEqual({
+    ok: true,
+    value: { type: "ok" },
+  });
+  expect(await secondSocket.closed).toBe(1008);
+  await issuedClient.closed;
+  expect(await connectDelos({ url: server.url, tokenFile })).toMatchObject(
+    forbidden,
+  );
+  expect(await cli.request({ type: "listTokens" })).toEqual({
+    ok: true,
+    value: {
+      type: "tokens",
+      tokens: tokens.filter(({ id }) => id !== summary.id),
+    },
+  });
+  await using subscriber = await fakePeer(server.url);
+  await authenticate(subscriber, files.cli, "cli");
+  expect(
+    await call(subscriber, "events.subscribe", { subscriptionId }),
+  ).toMatchObject({
+    result: { type: "ok" },
+  });
+
+  await using motu = await fakePeer(server.url);
+  await authenticate(motu, files.motu, "motu");
+  await register(motu);
+  await ready(motu);
+  expect(await cli.request({ type: "machines" })).toMatchObject({
+    ok: true,
+    value: { machines: [{ name: "desk", online: true }] },
+  });
+  expect(
+    await cli.request({ type: "revokeToken", tokenId: machine.id }),
+  ).toMatchObject({ ok: true });
+  expect(await cli.request({ type: "machines" })).toMatchObject({
+    ok: true,
+    value: { machines: [{ name: "desk", online: false }] },
+  });
+  expect(await motu.closed).toBe(1008);
+
+  expect(await telegram.subscribeChat(() => undefined)).toMatchObject({
+    ok: true,
+  });
+  expect(
+    await cli.request({ type: "revokeToken", tokenId: bot.id }),
+  ).toMatchObject({ ok: true });
+  await telegram.closed;
+});
+
+test("admin controls chat sessions across bots without a Telegram actor", async () => {
+  using temp = sandbox();
+  const files = await credentials(temp.path, ["work"], true);
+  await using server = startDelos({ dataDir: files.dataDir, port: 0 });
+  using admin = await entry(server.url, files.admin, "admin");
+  using telegram = await entry(
+    server.url,
+    files.telegramToken("work"),
+    "telegram",
+  );
+  await using motu = await fakePeer(server.url);
+  await authenticate(motu, files.motu, "motu");
+  await register(motu);
+  await ready(motu);
+  const forbidden = { ok: false, error: { code: "forbidden" } };
+  for (const scope of [
+    chatScope("work", "12", "private"),
+    chatScope("other", "-34", "group"),
+  ]) {
+    const status = { type: "chatStatus", scope } as const;
+    const startNew = { type: "chatNew", scope } as const;
+    const change = { type: "chatSwitch", scope, model: "admin-model" } as const;
+    expect(await admin.request(status)).toMatchObject({
+      ok: false,
+      error: { code: "notFound" },
+    });
+    const switched = await admin.request(change);
+    if (!switched.ok || switched.value.type !== "chatSession")
+      throw new Error("Expected switched chat session.");
+    expect(switched.value.session).toMatchObject({
+      scope,
+      model: "admin-model",
+    });
+    expect(await admin.request(status)).toEqual(switched);
+    const reset = await admin.request(startNew);
+    if (!reset.ok || reset.value.type !== "chatSession")
+      throw new Error("Expected a new chat session.");
+    expect(reset.value.session.id).not.toBe(switched.value.session.id);
+    expect(await admin.request(status)).toEqual(reset);
+    expect(await telegram.request(status)).toMatchObject(forbidden);
+    expect(await telegram.request(startNew)).toMatchObject(forbidden);
+    expect(await telegram.request(change)).toMatchObject(forbidden);
+    expect(
+      await admin.request({ type: "chatSend", scope, text: "Blocked" }),
+    ).toMatchObject(forbidden);
+  }
+  expect(await admin.subscribeChat(() => undefined)).toMatchObject({
+    ok: true,
+  });
+  expect(await admin.request(dispatch)).toMatchObject({
+    ok: true,
+    value: { type: "work", work: { origin: { role: "admin", name: "web" } } },
+  });
+});
+
+test("active private Archon calls inherit the Telegram origin and disconnect frees the turn", async () => {
+  using temp = sandbox();
+  const files = await credentials(temp.path, ["work"]);
+  await using server = startDelos({ dataDir: files.dataDir, port: 0 });
+  using cli = await entry(server.url, files.cli);
+  const actor = { channel: "telegram", account: "12345" } as const;
+  const scope = chatScope("work", actor.account, "private");
+  using telegram = await entry(
+    server.url,
+    files.telegramToken("work"),
+    "telegram",
+  );
+  const replies: ChatNotification[] = [];
+  const events: EventRecord[] = [];
+  expect(
+    await telegram.subscribeChat((reply) => {
+      replies.push(reply);
+    }),
+  ).toMatchObject({ ok: true });
+  const say = { type: "chatSend", scope, actor, text: "Start a work" } as const;
+  const forbidden = { ok: false, error: { code: "forbidden" } };
+  expect(await telegram.request(say)).toMatchObject(forbidden);
+  expect(
+    await cli.request({ type: "createBinding", ...actor, bot: "work" }),
+  ).toMatchObject({ ok: true });
+  expect(
+    await telegram.request({
+      ...say,
+      scope: chatScope("work", "54321", "private"),
+    }),
+  ).toMatchObject(forbidden);
+  expect(
+    await telegram.subscribe({ origin: "self", actor }, (event) => {
+      events.push(event);
+    }),
+  ).toMatchObject({ ok: true });
+  let pending: Awaited<ReturnType<typeof chatExecution>>;
+  {
+    await using motu = await fakePeer(server.url);
+    await authenticate(motu, files.motu, "motu");
+    await register(motu);
+    await ready(motu);
+    expect(await telegram.request(say)).toMatchObject({ ok: true });
+    pending = await chatExecution(motu);
+    const { sessionId, turnId } = pending;
+    expect(pending.mode).toBe("archon");
+    for (const command of [
+      { type: "listTokens" },
+      { type: "issueToken", role: "cli", name: "other" },
+      { type: "revokeToken", tokenId: crypto.randomUUID() },
+    ]) {
+      expect(
+        await call(motu, "motu.archonCall", { sessionId, turnId, command }),
+      ).toMatchObject({ error: { code: -32602 } });
+    }
+    expect(
+      await call(motu, "motu.archonCall", {
+        sessionId,
+        turnId: crypto.randomUUID(),
+        command: { type: "machines" },
+      }),
+    ).toMatchObject({
+      error: { data: { code: "forbidden" } },
+    });
+    const requestId = crypto.randomUUID();
+    motu.send({
+      jsonrpc: "2.0",
+      id: requestId,
+      method: "motu.archonCall",
+      params: { sessionId, turnId, command: dispatch },
+    });
+    const work = await motuCommand(motu, "start");
+    expect(RpcResponseSchema.parse(await motu.next())).toMatchObject({
+      id: requestId,
+      result: {
+        type: "work",
+        work: {
+          id: work.workId,
+          origin: { role: "telegram", name: "work" },
+        },
+      },
+    });
+    await report(motu, {
+      motuSeq: 1,
+      event: { type: "started", workId: work.workId },
+    });
+    expect(await until(() => events[0])).toMatchObject({
+      event: { type: "started", workId: work.workId },
+    });
+    const approval = {
+      type: "answerApproval",
+      workId: work.workId,
+      approvalId: crypto.randomUUID(),
+      answer: "allow",
+    };
+    expect(
+      await call(motu, "motu.archonCall", {
+        sessionId,
+        turnId,
+        command: approval,
+      }),
+    ).toMatchObject({
+      error: { code: -32602 },
+    });
+  }
+  expect(await until(() => replies[0])).toEqual({
+    sessionId: pending.sessionId,
+    turnId: pending.turnId,
+    scope,
+    error: "interrupted",
+  });
+  await using replacement = await fakePeer(server.url);
+  await authenticate(replacement, files.motu, "motu");
+  await register(replacement);
+  await ready(replacement);
+  expect(await telegram.request({ ...say, text: "Try again" })).toMatchObject({
+    ok: true,
+  });
+  const resumed = await chatExecution(replacement);
+  expect(resumed).toMatchObject({
+    sessionId: pending.sessionId,
+    resetNativeSession: true,
+    handoff: [{ role: "user", text: "Start a work" }],
+  });
+  expect(
+    await call(replacement, "motu.archonCall", {
+      sessionId: resumed.sessionId,
+      turnId: pending.turnId,
+      command: { type: "machines" },
+    }),
+  ).toMatchObject({
+    error: { data: { code: "forbidden" } },
+  });
+  expect(
+    await call(replacement, "motu.chatReport", {
+      sessionId: resumed.sessionId,
+      turnId: resumed.turnId,
+      event: { type: "completed", reply: "Done" },
+    }),
+  ).toMatchObject({
+    result: { type: "ok" },
+  });
+  expect(await until(() => replies[1])).toMatchObject({ text: "Done" });
 });

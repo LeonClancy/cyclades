@@ -5,9 +5,11 @@ import {
   ClientMethods,
   type DomainErrorSchema,
   type MachineId,
+  MotuArchonCallParamsSchema,
+  MotuChatReportParamsSchema,
   MotuRegisterParamsSchema,
   MotuReportParamsSchema,
-  type Role,
+  type Result,
   type RpcCall,
   RpcCallSchema,
   RpcCode,
@@ -16,15 +18,14 @@ import {
 } from "@cyclades/contract";
 import type { ServerWebSocket } from "bun";
 import { z } from "zod";
-import type { createDelos } from "../control/delos";
+import { type createDelos, hashCredential } from "../control/delos";
 import type { DelosConfigSchema } from "./config";
-import { tokenHash } from "./credentials";
-import { decodeFrame } from "./wire";
+import { decodeFrame, encodeFrame } from "./wire";
 
 type Delos = ReturnType<typeof createDelos>;
 type Peer = Parameters<Delos["query"]>[0];
 type SocketData = {
-  auth: { role: Role; name: string } | undefined;
+  auth: ReturnType<Delos["authenticate"]>;
   authDeadline: AbortController;
   replayDeadline: AbortController;
   machineId: MachineId | undefined;
@@ -49,6 +50,12 @@ function domainFailure(
   message: string,
 ) {
   return { error: { code: RpcCode.domain, message, data: { code } } };
+}
+
+function resultReply(result: Result) {
+  return result.ok
+    ? { result: result.value }
+    : domainFailure(result.error.code, result.error.message);
 }
 
 export function listen(
@@ -81,6 +88,19 @@ export function listen(
       closeOnBackpressureLimit: true,
       open(socket) {
         socket.data.peer = {
+          close() {
+            try {
+              disconnect(socket);
+            } finally {
+              socket.close(1008, "Token revoked");
+            }
+          },
+          sendChatReply(params) {
+            return send(socket, { method: "chat.reply", params });
+          },
+          sendChatCommand({ type, ...params }) {
+            return send(socket, { method: `exec.${type}`, params });
+          },
           sendEvent(subscriptionId, record) {
             return send(socket, {
               method: "events.push",
@@ -104,6 +124,7 @@ export function listen(
         );
       },
       message(socket, frame) {
+        if (socket.data.peer === undefined) return;
         try {
           const decoded = decodeFrame(frame);
           const call = decoded.ok
@@ -131,14 +152,17 @@ export function listen(
           socket.close(1011, "Internal error");
         }
       },
-      close(socket) {
-        const { authDeadline, replayDeadline, peer, machineId } = socket.data;
-        authDeadline.abort();
-        replayDeadline.abort();
-        if (peer !== undefined) delos.disconnect(peer, machineId);
-      },
+      close: disconnect,
     },
   });
+
+  function disconnect(socket: ServerWebSocket<SocketData>) {
+    const { authDeadline, replayDeadline, peer, machineId } = socket.data;
+    socket.data.peer = undefined;
+    authDeadline.abort();
+    replayDeadline.abort();
+    if (peer !== undefined) delos.disconnect(peer, machineId);
+  }
 
   function handleCall(
     socket: ServerWebSocket<SocketData>,
@@ -155,7 +179,10 @@ export function listen(
         return domainFailure("forbidden", "Authentication required.");
       const input = AuthParamsSchema.safeParse(params);
       if (!input.success) return invalidParams;
-      const identity = delos.authenticate(tokenHash(input.data.token));
+      const identity = delos.authenticate(
+        peer,
+        hashCredential(input.data.token),
+      );
       if (identity === undefined)
         return domainFailure("forbidden", "Delos rejected the token.");
       socket.data.auth = identity;
@@ -169,10 +196,27 @@ export function listen(
     if (
       method === "motu.register" ||
       method === "motu.report" ||
-      method === "motu.replayDone"
+      method === "motu.replayDone" ||
+      method === "motu.chatReport" ||
+      method === "motu.archonCall"
     ) {
       if (!delos.allows(auth.role, "report"))
         return domainFailure("forbidden", "Role cannot call this method.");
+      if (method === "motu.chatReport" || method === "motu.archonCall") {
+        if (!request) return wrongCallKind;
+        if (machineId === undefined)
+          return domainFailure("forbidden", "Machine registration required.");
+        if (method === "motu.chatReport") {
+          const input = MotuChatReportParamsSchema.safeParse(params);
+          return input.success
+            ? resultReply(delos.chatReport(machineId, input.data))
+            : invalidParams;
+        }
+        const input = MotuArchonCallParamsSchema.safeParse(params);
+        return input.success
+          ? resultReply(delos.archonCall(machineId, input.data))
+          : invalidParams;
+      }
       if (method === "motu.report") {
         if (!request) return wrongCallKind;
         const input = MotuReportParamsSchema.safeParse(params);
@@ -237,10 +281,7 @@ export function listen(
         : ({ type: "subscribe", ...command.data } as const);
     if (query.type === "subscribe" && !("subscriptionId" in query))
       return invalidParams;
-    const result = delos.query(peer, auth, actor, query);
-    return result.ok
-      ? { result: result.value }
-      : domainFailure(result.error.code, result.error.message);
+    return resultReply(delos.query(peer, auth, actor, query));
   }
 
   function onReplayTimeout(socket: ServerWebSocket<SocketData>, id: MachineId) {
@@ -255,5 +296,5 @@ export function listen(
 }
 
 function send(socket: ServerWebSocket<SocketData>, message: object): boolean {
-  return socket.send(JSON.stringify({ jsonrpc: "2.0", ...message })) !== 0;
+  return socket.send(encodeFrame(message)) !== 0;
 }

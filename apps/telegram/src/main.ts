@@ -9,6 +9,7 @@ import {
   type TelegramConfig,
   TelegramConfigSchema,
 } from "./io/config";
+import { botCommands } from "./logic/commands";
 import { openTelegramStore } from "./store/store";
 
 export async function startTelegram(
@@ -17,8 +18,15 @@ export async function startTelegram(
 ) {
   const config = TelegramConfigSchema.parse(input);
   const bot = await openBotApi(config.botTokenFile, apiBaseUrl);
-  await mkdir(config.dataDir, { mode: 0o700, recursive: true });
   const shutdown = new AbortController();
+  const identity = await bot.getMe(shutdown.signal);
+  try {
+    await bot.setCommands(botCommands, shutdown.signal);
+  } catch {
+    if (shutdown.signal.aborted) throw new Error("Telegram startup canceled.");
+    console.warn("Telegram bot commands could not be registered.");
+  }
+  await mkdir(config.dataDir, { mode: 0o700, recursive: true });
   const done = (async () => {
     using store = openTelegramStore(
       join(config.dataDir, `telegram-${config.bot}.sqlite`),
@@ -32,6 +40,7 @@ export async function startTelegram(
           signal,
         }),
       bot,
+      { ...identity, name: config.bot },
       store,
       shutdown.signal,
     );

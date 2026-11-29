@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   ApprovalIdSchema,
+  ClientCommandSchema,
   ClientMethods,
   type Machine,
   MachineIdSchema,
@@ -108,35 +109,69 @@ test("dispatch checks machine ambiguity, online state and repo registration", ()
 });
 
 test("roles can only call their own methods", () => {
-  const clientOperations = [
+  const archonOperations = [
     "machines",
     "works",
     "status",
     "start",
     "send",
-    "answerDecision",
-    "answerApproval",
     "stop",
     "events",
+  ] as const;
+  const workClientOperations = [
+    ...archonOperations,
+    "answerDecision",
+    "answerApproval",
     "subscribe",
     "unsubscribe",
   ] as const;
-  const operations = [
-    ...clientOperations,
+  const managementOperations = [
+    ...workClientOperations,
     "createPairing",
-    "redeemPairing",
     "revokePairing",
+    "chatList",
+    "chatHistory",
+    "createBinding",
+    "listBindings",
+    "upsertGroup",
+    "removeGroup",
+    "listGroups",
+    "listTokens",
+    "issueToken",
+    "revokeToken",
+  ] as const;
+  const operations = Object.keys(ClientMethods);
+  const expected = {
+    motu: ["report"],
+    cli: managementOperations,
+    admin: [
+      ...managementOperations,
+      "chatSwitch",
+      "chatNew",
+      "chatStatus",
+      "chatSubscribe",
+    ],
+    telegram: [
+      ...workClientOperations,
+      "redeemPairing",
+      "chatSend",
+      "chatSwitch",
+      "chatNew",
+      "chatStatus",
+      "chatSubscribe",
+      "listGroups",
+    ],
+    archon: archonOperations,
+  };
+  const methods = [
+    ...ClientCommandSchema.options.map((schema) => schema.shape.type.value),
     "report",
   ] as const;
-  expect(Object.keys(ClientMethods)).toEqual(operations.slice(0, -1));
+  expect(new Set(operations)).toEqual(new Set(methods.slice(0, -1)));
   for (const role of RoleSchema.options) {
-    expect(operations.filter((operation) => allows(role, operation))).toEqual(
-      role === "motu"
-        ? ["report"]
-        : role === "cli"
-          ? [...clientOperations, "createPairing", "revokePairing"]
-          : [...clientOperations, "redeemPairing"],
-    );
+    expect(
+      new Set<string>(methods.filter((operation) => allows(role, operation))),
+    ).toEqual(new Set(expected[role]));
   }
 });
 

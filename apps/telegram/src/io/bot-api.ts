@@ -16,8 +16,14 @@ const ReplySchema = z.discriminatedUnion("ok", [
   }),
 ]);
 const MessageSchema = z.object({ message_id: z.int().positive() });
+const BotSchema = z.object({
+  id: z.int().positive(),
+  username: z.string().regex(/^[a-zA-Z0-9_]{1,32}$/),
+});
 
 type Method =
+  | "getMe"
+  | "setMyCommands"
   | "getUpdates"
   | "sendMessage"
   | "editMessageReplyMarkup"
@@ -84,7 +90,13 @@ export async function openBotApi(
   }
 
   return {
-    async poll(offset, signal) {
+    getMe(signal) {
+      return call("getMe", {}, BotSchema, signal);
+    },
+    async setCommands(commands, signal) {
+      await call("setMyCommands", { commands }, z.literal(true), signal);
+    },
+    async poll(offset, identity, signal) {
       return readUpdates(
         await call(
           "getUpdates",
@@ -96,26 +108,31 @@ export async function openBotApi(
           z.array(z.unknown()),
           signal,
         ),
+        identity,
       );
     },
-    async send(account, text, markup) {
+    async send(chatId, text, markup, replyToMessageId) {
       const message = await call(
         "sendMessage",
         {
-          chat_id: Number(account),
+          chat_id: chatId,
           text,
           reply_markup: markup,
+          reply_parameters:
+            replyToMessageId === undefined
+              ? undefined
+              : { message_id: replyToMessageId },
           link_preview_options: { is_disabled: true },
         },
         MessageSchema,
       );
       return message.message_id;
     },
-    async clearButtons(account, messageId) {
+    async clearButtons(chatId, messageId) {
       await call(
         "editMessageReplyMarkup",
         {
-          chat_id: Number(account),
+          chat_id: chatId,
           message_id: messageId,
           reply_markup: { inline_keyboard: [] },
         },

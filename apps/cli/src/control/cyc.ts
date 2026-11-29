@@ -2,6 +2,7 @@ import type {
   ClientInput,
   EventRecord,
   Result,
+  TelegramGroup,
   Work,
   WorkId,
 } from "@cyclades/contract";
@@ -67,6 +68,14 @@ function workSummary(work: Work) {
   return `${work.id} ${work.repo} ${work.state} agent=${work.agent} model=${work.model ?? "default"} effort=${work.effort ?? "default"}`;
 }
 
+function groupSummary(group: TelegramGroup): string {
+  const title =
+    group.title === null
+      ? ""
+      : ` ${JSON.stringify(group.title.replace(/[\p{Cc}\p{Cf}]/gu, ""))}`;
+  return `${group.channel} bot=${group.bot} chat=${group.chatId} trigger=${group.trigger} agent=${group.defaultAgent} model=${group.defaultModel ?? "default"} effort=${group.defaultEffort ?? "default"} machine=${group.machine ?? "default"}${title}`;
+}
+
 function printResult(
   result: Result,
   command: Request,
@@ -114,7 +123,34 @@ function printResult(
       ports.print(`${value.code} (expires ${value.expiresAt})`);
       break;
     case "ok":
+      if (command.type === "removeGroup")
+        ports.print(
+          `Removed ${command.channel} bot=${command.bot} chat=${command.chatId}`,
+        );
       break;
+    case "binding":
+      ports.print(
+        `${value.binding.channel} bot=${value.binding.bot} account=${value.binding.account}`,
+      );
+      break;
+    case "bindings":
+      for (const { channel, bot, account } of value.bindings)
+        ports.print(`${channel} bot=${bot} account=${account}`);
+      break;
+    case "group":
+      ports.print(groupSummary(value.group));
+      break;
+    case "groups":
+      for (const group of value.groups) ports.print(groupSummary(group));
+      break;
+    case "chatTurn":
+    case "chatSession":
+    case "chatSessions":
+    case "chatHistory":
+    case "tokens":
+    case "issuedToken":
+      ports.error("Unexpected delos response.");
+      return false;
     default: {
       const unreachable: never = value;
       return unreachable;

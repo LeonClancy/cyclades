@@ -1,3 +1,7 @@
+export function encodeFrame(message: object): string {
+  return JSON.stringify({ jsonrpc: "2.0", ...message });
+}
+
 export function decodeFrame(frame: unknown) {
   if (typeof frame !== "string") return { ok: false } as const;
   try {

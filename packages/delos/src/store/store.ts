@@ -3,33 +3,66 @@ import { isAbsolute, join } from "node:path";
 import {
   type Actor,
   type ApprovalId,
+  type ChatMessage,
+  ChatMessageSchema,
+  type ChatNotification,
+  ChatNotificationSchema,
+  type ChatScope,
+  ChatScopeSchema,
+  type ChatSession,
+  ChatSessionSchema,
+  type ChatTurnId,
+  ChatTurnIdSchema,
   type DecisionId,
   type EventRecord,
   EventRecordSchema,
+  type IdentityBinding,
+  IdentityBindingSchema,
   isTerminal,
   type Machine,
   type MachineId,
+  MachineNameSchema,
   MachineSchema,
   type PublishedEvent,
   type QuestionState,
   QuestionStateSchema,
-  type Role,
-  RoleSchema,
+  type SessionId,
+  type TelegramGroup,
+  TelegramGroupSchema,
+  type TokenId,
+  TokenIdSchema,
+  type TokenRole,
+  TokenRoleSchema,
+  type TokenSummary,
+  TokenSummarySchema,
   type Work,
   type WorkId,
   type WorkOrigin,
   WorkSchema,
   type WorkState,
 } from "@cyclades/contract";
-import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  sql,
+} from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 import {
+  chatMessages,
+  chatSessions,
   events,
   identityBindings,
   machines,
   pairingCodes,
   questions,
+  telegramGroups,
   tokens,
   works,
 } from "./schema";
@@ -37,6 +70,42 @@ import {
 type Question =
   | { id: DecisionId; kind: "decision" }
   | { id: ApprovalId; kind: "approval" };
+
+function bindingFromRow({
+  createdAt,
+  ...identity
+}: typeof identityBindings.$inferSelect): IdentityBinding {
+  return IdentityBindingSchema.parse({
+    ...identity,
+    createdAt: new Date(createdAt).toISOString(),
+  });
+}
+
+function groupKey({
+  channel,
+  bot,
+  chatId,
+}: Pick<TelegramGroup, "channel" | "bot" | "chatId">) {
+  return and(
+    eq(telegramGroups.channel, channel),
+    eq(telegramGroups.bot, bot),
+    eq(telegramGroups.chatId, chatId),
+  );
+}
+
+function sessionFromRow({
+  channel,
+  bot,
+  chatId,
+  kind,
+  machine: _machine,
+  ...session
+}: typeof chatSessions.$inferSelect): ChatSession {
+  return ChatSessionSchema.parse({
+    ...session,
+    scope: { channel, bot, chatId, kind },
+  });
+}
 
 export function openStore(path: string) {
   if (path !== ":memory:" && !isAbsolute(path)) {
@@ -54,6 +123,25 @@ export function openStore(path: string) {
     migrate(database, {
       migrationsFolder: join(import.meta.dir, "migrations"),
     });
+    // Old rows have no issuance date. Stamp them once when assigning their IDs.
+    database.transaction(
+      (transaction) => {
+        const legacy = transaction
+          .select({ hash: tokens.hash })
+          .from(tokens)
+          .where(isNull(tokens.id))
+          .all();
+        const createdAt = Date.now();
+        for (const { hash } of legacy) {
+          transaction
+            .update(tokens)
+            .set({ id: crypto.randomUUID(), createdAt })
+            .where(eq(tokens.hash, hash))
+            .run();
+        }
+      },
+      { behavior: "immediate" },
+    );
   } catch (cause) {
     sqlite.close();
     throw new Error("Unable to initialize delos storage", { cause });
@@ -65,14 +153,58 @@ export function openStore(path: string) {
     },
     token(hash: string) {
       const token = database
-        .select()
+        .select({ id: tokens.id, role: tokens.role, name: tokens.name })
         .from(tokens)
         .where(eq(tokens.hash, hash))
         .get();
-      return token && { role: RoleSchema.parse(token.role), name: token.name };
+      if (token === undefined) return undefined;
+      const role = TokenRoleSchema.safeParse(token.role);
+      return role.success
+        ? {
+            id: TokenIdSchema.parse(token.id),
+            role: role.data,
+            name: token.name,
+          }
+        : undefined;
     },
-    issueToken(hash: string, role: Role, name: string) {
-      database.insert(tokens).values({ hash, role, name }).run();
+    listTokens(): TokenSummary[] {
+      return database
+        .select({
+          id: tokens.id,
+          role: tokens.role,
+          name: tokens.name,
+          createdAt: tokens.createdAt,
+        })
+        .from(tokens)
+        .orderBy(desc(tokens.createdAt), asc(tokens.id))
+        .all()
+        .map(({ id, role, name, createdAt }) =>
+          TokenSummarySchema.parse({
+            id,
+            role,
+            // CLI allowed arbitrary display names. Keep the stored identity for existing works.
+            name: MachineNameSchema.safeParse(name).data ?? `legacy-${id}`,
+            createdAt: new Date(createdAt).toISOString(),
+          }),
+        );
+    },
+    issueToken(
+      id: TokenId,
+      hash: string,
+      role: TokenRole,
+      name: string,
+      createdAt: number,
+    ) {
+      database.insert(tokens).values({ id, hash, role, name, createdAt }).run();
+    },
+    revokeToken(id: TokenId): boolean {
+      return (
+        database
+          .delete(tokens)
+          .where(eq(tokens.id, id))
+          .returning({ id: tokens.id })
+          .get() !== undefined
+      );
     },
     createPairing(hash: string, bot: string, expiresAt: number) {
       database.insert(pairingCodes).values({ hash, bot, expiresAt }).run();
@@ -119,6 +251,267 @@ export function openStore(path: string) {
           )
           .get() !== undefined
       );
+    },
+    createBinding(
+      identity: Omit<IdentityBinding, "createdAt">,
+      now: number,
+    ): IdentityBinding {
+      const { channel, bot, account } = identity;
+      const row =
+        database
+          .insert(identityBindings)
+          .values({ ...identity, createdAt: now })
+          .onConflictDoNothing()
+          .returning()
+          .get() ??
+        database
+          .select()
+          .from(identityBindings)
+          .where(
+            and(
+              eq(identityBindings.channel, channel),
+              eq(identityBindings.bot, bot),
+              eq(identityBindings.account, account),
+            ),
+          )
+          .get();
+      if (row === undefined)
+        throw new Error("Unable to create identity binding");
+      return bindingFromRow(row);
+    },
+    listBindings(): IdentityBinding[] {
+      return database
+        .select()
+        .from(identityBindings)
+        .orderBy(
+          asc(identityBindings.channel),
+          asc(identityBindings.bot),
+          asc(identityBindings.account),
+        )
+        .all()
+        .map(bindingFromRow);
+    },
+    group(
+      scope: Pick<TelegramGroup, "channel" | "bot" | "chatId">,
+    ): TelegramGroup | undefined {
+      const row = database
+        .select()
+        .from(telegramGroups)
+        .where(groupKey(scope))
+        .get();
+      return row && TelegramGroupSchema.parse(row);
+    },
+    upsertGroup(group: TelegramGroup): TelegramGroup {
+      const { channel, bot, chatId, ...settings } = group;
+      const row = database
+        .insert(telegramGroups)
+        .values(group)
+        .onConflictDoUpdate({
+          target: [
+            telegramGroups.channel,
+            telegramGroups.bot,
+            telegramGroups.chatId,
+          ],
+          set: settings,
+        })
+        .returning()
+        .get();
+      return TelegramGroupSchema.parse(row);
+    },
+    removeGroup(
+      scope: Pick<TelegramGroup, "channel" | "bot" | "chatId">,
+    ): boolean {
+      return (
+        database
+          .delete(telegramGroups)
+          .where(groupKey(scope))
+          .returning({ chatId: telegramGroups.chatId })
+          .get() !== undefined
+      );
+    },
+    listGroups(
+      channel?: TelegramGroup["channel"],
+      bot?: string,
+    ): TelegramGroup[] {
+      return database
+        .select()
+        .from(telegramGroups)
+        .where(
+          and(
+            channel === undefined
+              ? undefined
+              : eq(telegramGroups.channel, channel),
+            bot === undefined ? undefined : eq(telegramGroups.bot, bot),
+          ),
+        )
+        .orderBy(asc(telegramGroups.bot), asc(telegramGroups.chatId))
+        .all()
+        .map((row) => TelegramGroupSchema.parse(row));
+    },
+    activeChatSession({
+      channel,
+      bot,
+      chatId,
+      kind,
+    }: ChatScope): ChatSession | undefined {
+      const row = database
+        .select()
+        .from(chatSessions)
+        .where(
+          and(
+            eq(chatSessions.channel, channel),
+            eq(chatSessions.bot, bot),
+            eq(chatSessions.chatId, chatId),
+            eq(chatSessions.kind, kind),
+            eq(chatSessions.active, true),
+          ),
+        )
+        .get();
+      return row && sessionFromRow(row);
+    },
+    chatSession(id: SessionId): ChatSession | undefined {
+      const row = database
+        .select()
+        .from(chatSessions)
+        .where(eq(chatSessions.id, id))
+        .get();
+      return row && sessionFromRow(row);
+    },
+    chatMachine(id: SessionId): string | null {
+      const row = database
+        .select({ machine: chatSessions.machine })
+        .from(chatSessions)
+        .where(eq(chatSessions.id, id))
+        .get();
+      return MachineNameSchema.nullable().parse(row?.machine ?? null);
+    },
+    createChatSession(
+      { scope, ...session }: ChatSession,
+      machine: string | null,
+    ) {
+      database
+        .insert(chatSessions)
+        .values({ ...session, ...scope, machine })
+        .run();
+    },
+    updateChatSession(
+      { id, agent, model, effort, machineId, updatedAt }: ChatSession,
+      machine: string | null,
+    ) {
+      database
+        .update(chatSessions)
+        .set({ agent, model, effort, machine, machineId, updatedAt })
+        .where(eq(chatSessions.id, id))
+        .run();
+    },
+    deactivateChatSession(id: SessionId, updatedAt: string) {
+      database
+        .update(chatSessions)
+        .set({ active: false, updatedAt })
+        .where(eq(chatSessions.id, id))
+        .run();
+    },
+    listChatSessions(): ChatSession[] {
+      return database
+        .select()
+        .from(chatSessions)
+        .orderBy(desc(chatSessions.updatedAt), asc(chatSessions.id))
+        .all()
+        .map(sessionFromRow);
+    },
+    appendChatMessage(
+      message: ChatMessage,
+      turn?: { turnId: ChatTurnId; actorAccount: Actor["account"] },
+    ) {
+      database
+        .insert(chatMessages)
+        .values({
+          ...message,
+          failed: message.failed ?? null,
+          trace: message.trace ?? null,
+          ...turn,
+          pending: turn !== undefined,
+        })
+        .run();
+    },
+    listChatMessages(sessionId: SessionId, limit: number): ChatMessage[] {
+      const { id, role, speaker, text, agent, createdAt, failed, trace } =
+        chatMessages;
+      return database
+        .select({
+          id,
+          sessionId: chatMessages.sessionId,
+          role,
+          speaker,
+          text,
+          agent,
+          createdAt,
+          failed,
+          trace,
+        })
+        .from(chatMessages)
+        .where(eq(chatMessages.sessionId, sessionId))
+        .orderBy(desc(chatMessages.sequence))
+        .limit(limit)
+        .all()
+        .reverse()
+        .map((row) =>
+          ChatMessageSchema.parse({
+            ...row,
+            speaker: row.speaker ?? undefined,
+            failed: row.failed ? true : undefined,
+            trace: row.trace ?? undefined,
+          }),
+        );
+    },
+    pendingChatTurns() {
+      return database
+        .select({
+          turnId: chatMessages.turnId,
+          sessionId: chatMessages.sessionId,
+          channel: chatSessions.channel,
+          bot: chatSessions.bot,
+          chatId: chatSessions.chatId,
+          kind: chatSessions.kind,
+        })
+        .from(chatMessages)
+        .innerJoin(chatSessions, eq(chatMessages.sessionId, chatSessions.id))
+        .where(eq(chatMessages.pending, true))
+        .all()
+        .map(({ turnId, sessionId, ...scope }) => ({
+          turnId: ChatTurnIdSchema.parse(turnId),
+          sessionId: ChatMessageSchema.shape.sessionId.parse(sessionId),
+          scope: ChatScopeSchema.parse(scope),
+        }));
+    },
+    finishChatTurn(notification: ChatNotification) {
+      database
+        .update(chatMessages)
+        .set({ notification, pending: false })
+        .where(eq(chatMessages.turnId, notification.turnId))
+        .run();
+    },
+    chatNotifications(bot: string): ChatNotification[] {
+      return database
+        .select({ notification: chatMessages.notification })
+        .from(chatMessages)
+        .innerJoin(chatSessions, eq(chatMessages.sessionId, chatSessions.id))
+        .where(
+          and(eq(chatSessions.bot, bot), isNotNull(chatMessages.notification)),
+        )
+        .orderBy(asc(chatMessages.sequence))
+        .all()
+        .map(({ notification }) => ChatNotificationSchema.parse(notification));
+    },
+    deliverChatNotification(turnId: ChatTurnId) {
+      database
+        .update(chatMessages)
+        .set({ notification: null })
+        .where(eq(chatMessages.turnId, turnId))
+        .run();
+    },
+    transaction<T>(callback: () => T): T {
+      return database.transaction(callback);
     },
     revokePairing(
       channel: Actor["channel"],

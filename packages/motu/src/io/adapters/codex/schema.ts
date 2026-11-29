@@ -22,6 +22,7 @@ export const RpcFrame = z.union([
     method: id,
     id: rpcId.optional(),
     params: z.json().optional(),
+    emittedAtMs: z.int().nonnegative().optional(),
   }),
 ]);
 export type IncomingCall = Extract<

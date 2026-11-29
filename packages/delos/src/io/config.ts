@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { parseArgs } from "node:util";
-import { MachineNameSchema } from "@cyclades/contract";
+import { MachineNameSchema, TokenRoleSchema } from "@cyclades/contract";
 import { z } from "zod";
 
 export const DelosConfigSchema = z.strictObject({
@@ -23,7 +23,7 @@ const LaunchSchema = z.union([
   }),
   z.strictObject({
     type: z.literal("issue"),
-    role: z.enum(["motu", "telegram"]),
+    role: TokenRoleSchema.exclude(["cli"]),
     name: MachineNameSchema,
     out: z.string().min(1),
   }),

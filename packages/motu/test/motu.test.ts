@@ -1,7 +1,15 @@
 import { expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import {
+  type ChatNotification,
   type EventRecord,
   type ExecutionEvent,
   MotuRegisterParamsSchema,
@@ -10,16 +18,19 @@ import {
   RpcRequestSchema,
   WorkIdSchema,
 } from "@cyclades/contract";
+import { z } from "zod";
 import { connectDelos } from "../../delos/src/io/client";
 import { startDelos } from "../../delos/src/main";
 import { createMotu } from "../src/control/motu";
 import type {
   AdapterFactory,
+  ArchonMcpEndpoint,
   MotuPorts,
   MotuSettings,
 } from "../src/control/ports";
 import {
   claudeCapabilities,
+  createClaudeChatSession,
   createClaudeSession,
 } from "../src/io/adapters/claude/session";
 import {
@@ -97,7 +108,7 @@ async function until<T>(
 async function token(
   path: string,
   dataDir: string,
-  role: "cli" | "motu",
+  role: "cli" | "motu" | "telegram",
   name: string,
 ) {
   const config = join(path, "delos.json");
@@ -1458,3 +1469,434 @@ test.each([
     expect(attemptedPublish).toBe(false);
   },
 );
+
+test("real delos and motu resume three fake chat adapters, hand off history and close Archon resources", async () => {
+  using temp = fixture();
+  const dataDir = join(temp.path, "delos");
+  const cliPath = await token(temp.path, dataDir, "cli", "operator");
+  const motuPath = await token(temp.path, dataDir, "motu", "desk");
+  const telegramPath = await token(temp.path, dataDir, "telegram", "work");
+  const binaryPath = join(temp.path, "chat-fixture");
+  await Bun.write(
+    binaryPath,
+    `#!${process.execPath}\nimport ${JSON.stringify(join(import.meta.dir, "fake-chat.ts"))};\n`,
+  );
+  chmodSync(binaryPath, 0o700);
+  const settings: MotuSettings = {
+    ...config(temp.path),
+    agents: {
+      claude: { enabled: true },
+      codex: { enabled: true, binaryPath },
+      gemini: { enabled: true, binaryPath },
+    },
+    environment: {
+      HOME: temp.path,
+      EXTRA: "private-fixture",
+      PATH: process.env.PATH,
+    },
+  };
+  const reports: ChatNotification[] = [];
+  const claudePrompts: string[] = [];
+  let claudeLaunches = 0;
+  let claudeClosed = 0;
+  let claudeMcp: ArchonMcpEndpoint | undefined;
+  let finalPid = 0;
+  let finalUrl: string | undefined;
+  let finalPath: string | undefined;
+
+  await using server = startDelos({ dataDir, port: 0 });
+  {
+    await using _motu = await startMotu(
+      settings,
+      server.url,
+      (await Bun.file(motuPath).text()).trim(),
+      () => {
+        throw new Error("Fixture work has no provider.");
+      },
+      {
+        claude: (session) =>
+          createClaudeChatSession(
+            claudeEffortOptions,
+            session,
+            ({ options, prompt }) => {
+              if (typeof prompt === "string")
+                throw new Error("Expected Claude streaming input.");
+              claudeLaunches++;
+              const endpoint = session.archonMcp;
+              const localCwd = z.string().parse(options?.cwd);
+              expect(readdirSync(localCwd)).toEqual([]);
+              expect(options?.tools).toEqual(["WebSearch", "WebFetch"]);
+              expect(options?.strictMcpConfig).toBe(true);
+              expect(options?.persistSession).toBe(false);
+              expect(options?.outputFormat).toBeUndefined();
+              expect(options?.env?.EXTRA).toBeUndefined();
+              expect(options?.mcpServers).toEqual(
+                endpoint === undefined
+                  ? {}
+                  : {
+                      cyclades: {
+                        type: "http",
+                        url: endpoint.url,
+                        headers: { Authorization: `Bearer ${endpoint.token}` },
+                      },
+                    },
+              );
+              expect(options?.mcpServersDelivery).toBe("initialize");
+              claudeMcp = endpoint;
+              return {
+                close() {
+                  claudeClosed++;
+                },
+                async setModel() {},
+                async setMaxThinkingTokens() {},
+                async applyFlagSettings() {},
+                async *[Symbol.asyncIterator]() {
+                  yield {
+                    type: "system",
+                    subtype: "init",
+                    tools:
+                      endpoint === undefined
+                        ? ["WebSearch", "WebFetch"]
+                        : [
+                            "WebSearch",
+                            "WebFetch",
+                            "mcp__cyclades__cyclades_list_machines",
+                          ],
+                  };
+                  let round = 0;
+                  for await (const input of prompt) {
+                    round++;
+                    claudePrompts.push(z.string().parse(input.message.content));
+                    if (endpoint !== undefined) {
+                      expect(
+                        await callArchonTool(
+                          endpoint,
+                          "cyclades_list_machines",
+                        ),
+                      ).toMatchObject({ result: { isError: false } });
+                      expect(
+                        await callArchonTool(endpoint, "cyclades_start_work", {
+                          repo: "demo",
+                          prompt: "Fixture work",
+                        }),
+                      ).toMatchObject({
+                        result: { isError: false },
+                      });
+                    }
+                    if (round === 1) {
+                      const hook = options?.hooks?.PreToolUse?.[0]?.hooks?.[0];
+                      if (hook) {
+                        await hook(
+                          {
+                            session_id: "fixture",
+                            transcript_path: "",
+                            cwd: localCwd,
+                            hook_event_name: "PreToolUse",
+                            tool_name: "WebSearch",
+                            tool_use_id: "call-web-1",
+                            tool_input: { query: "status private-fixture" },
+                          },
+                          "call-web-1",
+                          { signal: new AbortController().signal },
+                        );
+                      }
+                      yield {
+                        type: "user",
+                        message: {
+                          content: [
+                            {
+                              type: "tool_result",
+                              tool_use_id: "call-web-1",
+                              is_error: false,
+                            },
+                          ],
+                        },
+                      };
+                    }
+                    yield {
+                      type: "result",
+                      subtype: "success",
+                      is_error: false,
+                      result: `claude reply ${round}\x1b[31m private-fixture`,
+                      num_turns: round,
+                      total_cost_usd: 0.001 * round,
+                      modelUsage: {
+                        "claude-sonnet-4-5": {
+                          inputTokens: 100 * round,
+                          outputTokens: 25 * round,
+                          costUSD: 0.001 * round,
+                        },
+                      },
+                    };
+                  }
+                },
+              };
+            },
+          ),
+      },
+    );
+    const operator = await connectDelos({
+      url: server.url,
+      tokenFile: cliPath,
+    });
+    const entry = await connectDelos({
+      url: server.url,
+      tokenFile: telegramPath,
+      role: "telegram",
+    });
+    if (!operator.ok || !entry.ok)
+      throw new Error("Could not connect test clients.");
+    using cli = operator.value;
+    using telegram = entry.value;
+    await until(async () => {
+      const snapshot = await cli.request({ type: "machines" });
+      if (snapshot.ok && snapshot.value.type === "machines")
+        return snapshot.value.machines.find(({ online }) => online);
+    });
+    const owner = { channel: "telegram", account: "123" } as const;
+    const group = {
+      channel: "telegram",
+      bot: "work",
+      chatId: "-987",
+      kind: "group",
+    } as const;
+    const direct = {
+      channel: "telegram",
+      bot: "work",
+      chatId: owner.account,
+      kind: "private",
+    } as const;
+    expect(
+      await cli.request({ type: "createBinding", ...owner, bot: "work" }),
+    ).toMatchObject({ ok: true });
+    const { kind: _kind, ...groupKey } = group;
+    expect(
+      await cli.request({
+        type: "upsertGroup",
+        ...groupKey,
+        trigger: "mention",
+        defaultAgent: "claude",
+      }),
+    ).toMatchObject({ ok: true });
+    expect(
+      await telegram.subscribeChat((reply) => {
+        reports.push(reply);
+      }),
+    ).toMatchObject({ ok: true });
+
+    async function begin(scope: typeof group | typeof direct, text: string) {
+      const result = await telegram.request({
+        type: "chatSend",
+        scope,
+        actor: owner,
+        text,
+      });
+      if (!result.ok || result.value.type !== "chatTurn")
+        throw new Error("Test chat was rejected.");
+      return result.value;
+    }
+    async function say(
+      scope: typeof group | typeof direct,
+      text: string,
+      reply: string,
+    ) {
+      const turn = await begin(scope, text);
+      expect(
+        await until(() =>
+          reports.find((result) => result.turnId === turn.turnId),
+        ),
+      ).toMatchObject({ text: reply });
+      return turn;
+    }
+    const change = (
+      scope: typeof group | typeof direct,
+      agent: "claude" | "codex" | "gemini",
+    ) => telegram.request({ type: "chatSwitch", scope, actor: owner, agent });
+
+    const firstTurn = await say(group, "first", "claude reply 1 [redacted]");
+    await say(group, "second", "claude reply 2 [redacted]");
+    expect(claudeLaunches).toBe(1);
+    expect(claudePrompts).toEqual(["123: first", "123: second"]);
+    expect(claudeMcp).toBeUndefined();
+    const history = await cli.request({
+      type: "chatHistory",
+      sessionId: firstTurn.sessionId,
+      limit: 10,
+    });
+    expect(history).toMatchObject({
+      ok: true,
+      value: {
+        type: "chatHistory",
+        messages: [
+          { role: "user", text: "first" },
+          {
+            role: "assistant",
+            text: "claude reply 1 [redacted]",
+            trace: {
+              agent: "claude",
+              model: "claude-sonnet-4-5",
+              mode: "chat",
+              machine: "desk",
+              turns: 1,
+              usage: { inputTokens: 100, outputTokens: 25 },
+              calls: [
+                {
+                  name: "WebSearch",
+                  summary: "status [redacted]",
+                  status: "ok",
+                },
+              ],
+            },
+          },
+          { role: "user", text: "second" },
+          {
+            role: "assistant",
+            text: "claude reply 2 [redacted]",
+            trace: {
+              agent: "claude",
+              model: "claude-sonnet-4-5",
+              turns: 1,
+              usage: { inputTokens: 100, outputTokens: 25 },
+              calls: [],
+            },
+          },
+        ],
+      },
+    });
+
+    expect(await change(group, "codex")).toMatchObject({ ok: true });
+    await say(group, "third", "codex reply 1");
+    const codexFirst = await chatTrace(temp.path, "codex");
+    expect(codexFirst.text).toContain('"text":"first"');
+    expect(codexFirst.text).toContain("Current message:\n123: third");
+    expect(codexFirst.url).toBeUndefined();
+    await say(group, "fourth", "codex reply 2");
+    expect(await chatTrace(temp.path, "codex")).toMatchObject({
+      pid: codexFirst.pid,
+      round: 2,
+      text: "123: fourth",
+    });
+
+    expect(await change(group, "gemini")).toMatchObject({ ok: true });
+    const geminiTurn = await say(group, "fifth", "gemini reply 1");
+    const geminiFirst = await chatTrace(temp.path, "gemini");
+    expect(geminiFirst.text).toContain('"text":"fourth"');
+    expect(geminiFirst.url).toBeUndefined();
+    await say(group, "sixth", "gemini reply 2");
+    expect(await chatTrace(temp.path, "gemini")).toMatchObject({
+      pid: geminiFirst.pid,
+      round: 2,
+      text: "123: sixth",
+    });
+    await deadChatChild(codexFirst.pid);
+    expect(claudeClosed).toBe(1);
+    const waiting = await begin(group, "hold");
+    await until(async () =>
+      (await chatTrace(temp.path, "gemini")).round === 3 ? true : undefined,
+    );
+    expect(
+      await telegram.request({ type: "chatNew", scope: group, actor: owner }),
+    ).toMatchObject({ ok: true });
+    expect(
+      await until(() =>
+        reports.find(({ turnId }) => turnId === waiting.turnId),
+      ),
+    ).toMatchObject({ error: "interrupted" });
+    await deadChatChild(geminiFirst.pid);
+    expect(
+      existsSync(join(settings.dataDir, "chats", geminiTurn.sessionId)),
+    ).toBe(false);
+
+    await say(direct, "dispatch from Archon", "claude reply 1 [redacted]");
+    const endpoint = claudeMcp;
+    if (endpoint === undefined) throw new Error("Missing private Archon MCP.");
+    expect(await cli.request({ type: "works" })).toMatchObject({
+      ok: true,
+      value: {
+        type: "works",
+        works: [{ origin: { role: "telegram", name: "work" } }],
+      },
+    });
+    expect(
+      await callArchonTool(endpoint, "cyclades_list_machines"),
+    ).toMatchObject({ result: { isError: true } });
+    expect(await change(direct, "codex")).toMatchObject({ ok: true });
+    await say(direct, "continue Archon", "codex reply 1");
+    await expect(
+      callArchonTool(endpoint, "cyclades_list_machines"),
+    ).rejects.toThrow();
+    const codexArchon = await chatTrace(temp.path, "codex");
+    if (codexArchon.url === undefined)
+      throw new Error("Codex did not receive Archon MCP.");
+
+    expect(await change(direct, "gemini")).toMatchObject({ ok: true });
+    await say(direct, "continue again", "gemini reply 1");
+    await deadChatChild(codexArchon.pid);
+    await expect(fetch(codexArchon.url)).rejects.toThrow();
+    await begin(direct, "hold");
+    const final = await until(async () => {
+      const trace = await chatTrace(temp.path, "gemini");
+      return trace.round === 2 ? trace : undefined;
+    });
+    finalPid = final.pid;
+    finalPath = final.cwd;
+    finalUrl = final.url;
+    if (finalUrl === undefined)
+      throw new Error("Gemini did not receive Archon MCP.");
+  }
+  await deadChatChild(finalPid);
+  if (finalPath === undefined || finalUrl === undefined)
+    throw new Error("Missing disposal fixtures.");
+  expect(existsSync(finalPath)).toBe(false);
+  await expect(fetch(finalUrl)).rejects.toThrow();
+}, 15_000);
+
+async function callArchonTool(
+  endpoint: ArchonMcpEndpoint,
+  name: string,
+  arguments_: object = {},
+) {
+  const response = await fetch(endpoint.url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${endpoint.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: arguments_ },
+    }),
+  });
+  const raw: unknown = await response.json();
+  return raw;
+}
+
+async function chatTrace(path: string, agent: "codex" | "gemini") {
+  return z
+    .object({
+      pid: z.int().positive(),
+      round: z.int().positive(),
+      text: z.string(),
+      url: z.string().optional(),
+      cwd: z.string(),
+    })
+    .parse(await Bun.file(join(path, `${agent}-chat.json`)).json());
+}
+
+async function deadChatChild(pid: number) {
+  expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
+  await until(() => {
+    try {
+      process.kill(pid, 0);
+      return undefined;
+    } catch (error) {
+      if (
+        !(error instanceof Error && "code" in error && error.code === "ESRCH")
+      )
+        throw error;
+      return true;
+    }
+  });
+}

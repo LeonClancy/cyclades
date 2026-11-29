@@ -13,7 +13,7 @@
 
 ## 套件結構
 
-- `packages/contract`、`packages/delos`、`packages/motu` 是套件，`apps/cli`、`apps/telegram` 是入口。依賴方向與理由見 `docs/decisions/packages.md`，違反時先停下來問使用者。
+- `packages/contract`、`packages/delos`、`packages/motu` 是套件，`apps/cli`、`apps/telegram`、`apps/web` 是入口。依賴方向與理由見 `docs/decisions/packages.md`，違反時先停下來問使用者。
 - 入口只能用 `@cyclades/delos` 的 client；不能 import delos 服務內部或 motu。
 - 各家 SDK 只能出現在 `packages/motu` 的 adapter 內。
 - 身分驗證由 delos 服務判斷，不寫在入口。
@@ -36,7 +36,8 @@
 - `delos`：控制平面
 - `motu`：每台機器上的常駐程式
 - `herald`：對話入口；預設沒有人格（人格屬於使用者個人設定，不屬於系統設計）
-- `kybernetes`：替使用者做細部決定的角色（派工設定、依政策處理能力要求、代答需求決策），是 delos 的 client；不能核准不可逆或對外的動作。程式識別字可縮寫為 `kyber`。尚未實作，邊界見 `docs/open-questions.md`
+- `archon`：私訊聊天的調度角色（執政官），透過 delos 的 `archon` 角色權限查詢機器與工作、派工、傳話與停止；沒有本機檔案／shell 工具，也不能核准不可逆或對外的動作
+- `kybernetes`：進階自動化政策角色（依政策代答需求決策與能力要求，尚未實作，邊界見 `docs/open-questions.md`）
 - `cyclades-tools`：獨立於本 repo 的 MCP 工具箱（尚未建立），以獨立行程掛載給各家 SDK，供聊天與開發流程共用自製工具（例如讀影片、瀏覽社群）
 - Mouseion：記憶專案（另一個專案，中文暱稱「圖書館」）
 

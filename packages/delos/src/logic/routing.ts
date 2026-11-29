@@ -22,11 +22,48 @@ export function allows(
       return role === "motu";
     case "createPairing":
     case "revokePairing":
-      return role === "cli";
+    case "createBinding":
+    case "listBindings":
+    case "upsertGroup":
+    case "removeGroup":
+    case "chatList":
+    case "chatHistory":
+    case "listTokens":
+    case "issueToken":
+    case "revokeToken":
+      return role === "cli" || role === "admin";
     case "redeemPairing":
+    case "chatSend":
       return role === "telegram";
-    default:
-      return role === "cli" || role === "telegram";
+    case "chatSwitch":
+    case "chatNew":
+    case "chatStatus":
+    case "chatSubscribe":
+      return role === "telegram" || role === "admin";
+    case "listGroups":
+      return role === "cli" || role === "telegram" || role === "admin";
+    case "machines":
+    case "works":
+    case "status":
+    case "start":
+    case "send":
+    case "stop":
+    case "events":
+      return (
+        role === "cli" ||
+        role === "telegram" ||
+        role === "admin" ||
+        role === "archon"
+      );
+    case "answerDecision":
+    case "answerApproval":
+    case "subscribe":
+    case "unsubscribe":
+      return role === "cli" || role === "telegram" || role === "admin";
+    default: {
+      const unreachable: never = operation;
+      return unreachable;
+    }
   }
 }
 
@@ -58,6 +95,15 @@ export function dispatchTarget(
   if (!machine.online) return failure("offline", "Machine is offline.");
   if (!machine.repos.includes(repo))
     return failure("notFound", "Repo is not registered on this machine.");
+  return agentTarget(machine, agent, model, effort);
+}
+
+export function agentTarget(
+  machine: Machine,
+  agent: Agent,
+  model?: ModelName,
+  effort?: Effort,
+) {
   const capability = machine.capabilities[agent];
   if (capability === undefined)
     return failure("invalid", "Agent is unavailable on this machine.");

@@ -2,17 +2,22 @@ import { createMotu } from "./control/motu";
 import type { AdapterFactory, MotuPorts, MotuSettings } from "./control/ports";
 import {
   claudeCapabilities,
+  createClaudeChatSession,
   createClaudeSession,
 } from "./io/adapters/claude/session";
 import {
   codexCapabilities,
+  createCodexChatSession,
   createCodexSession,
 } from "./io/adapters/codex/session";
 import {
+  createGeminiChatSession,
   createGeminiSession,
   geminiCapabilities,
 } from "./io/adapters/gemini/session";
+import { createArchonMcp } from "./io/archon-mcp";
 import { openAudit } from "./io/audit";
+import { prepareChatWorkspace } from "./io/chat-workspace";
 import { readMotuConfig } from "./io/config";
 import { linkDelos } from "./io/delos";
 import { prepareWorktree, pushWorktree } from "./io/git";
@@ -30,10 +35,28 @@ export async function startMotu(
   url: string,
   token: string,
   adapters?: AdapterFactory | Partial<MotuPorts["adapters"]>,
+  chatAdapters?: NonNullable<MotuPorts["chat"]>["adapters"],
 ) {
   const stop = new AbortController();
   const audit = await openAudit(settings.dataDir);
   const motu = createMotu(settings, {
+    chat: {
+      prepare: (sessionId) => prepareChatWorkspace(settings.dataDir, sessionId),
+      createArchonMcp,
+      adapters: {
+        claude:
+          settings.agents === undefined || settings.agents.claude?.enabled
+            ? createClaudeChatSession.bind(undefined, claudeEffortOptions)
+            : undefined,
+        codex: settings.agents?.codex?.enabled
+          ? createCodexChatSession.bind(undefined, codexEffort)
+          : undefined,
+        gemini: settings.agents?.gemini?.enabled
+          ? createGeminiChatSession
+          : undefined,
+        ...chatAdapters,
+      },
+    },
     adapters: {
       claude:
         settings.agents === undefined || settings.agents.claude?.enabled

@@ -1,10 +1,15 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import type { Effort } from "@cyclades/contract";
-import type {
-  Session,
-  SessionSettings,
-  Turn,
-  TurnResult,
+import { type Effort, ModelNameSchema } from "@cyclades/contract";
+import { z } from "zod";
+import {
+  type ChatSession,
+  type ChatSessionSettings,
+  type ChatTurn,
+  type Session,
+  type SessionSettings,
+  summarizeChatToolInput,
+  type Turn,
+  type TurnResult,
 } from "../../../control/ports";
 import { spawnCodexRpc } from "./rpc";
 import {
@@ -532,6 +537,330 @@ export function createCodexSession(
       rpc[Symbol.asyncDispose]().catch(() =>
         console.warn("motu: Codex shutdown failed"),
       );
+    },
+    [Symbol.asyncDispose]: rpc[Symbol.asyncDispose],
+  };
+}
+
+const ChatThread = z.object({
+  thread: z.object({ id: z.string().min(1) }),
+  sandbox: z.object({
+    type: z.literal("readOnly"),
+    networkAccess: z.literal(false),
+  }),
+  approvalPolicy: z.literal("never"),
+  model: z.string().min(1),
+  reasoningEffort: z
+    .enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+    .nullish(),
+});
+const ChatMcpItem = z.looseObject({
+  server: z.literal("cyclades"),
+  tool: z.string().startsWith("cyclades_"),
+  arguments: z.unknown().optional(),
+  status: z.string().optional(),
+  error: z.unknown().optional(),
+});
+const ChatWebSearchItem = z.looseObject({
+  query: z.string().optional(),
+  action: z.unknown().optional(),
+  status: z.string().optional(),
+});
+const localChatItems = new Set([
+  "commandExecution",
+  "fileChange",
+  "imageGeneration",
+  "dynamicToolCall",
+  "collabAgentToolCall",
+]);
+const archonTokenEnv = "CYCLADES_ARCHON_MCP_TOKEN";
+
+export function createCodexChatSession(
+  effortFor: (effort: Effort | undefined) => string | undefined,
+  settings: ChatSessionSettings,
+): ChatSession {
+  const { cwd, allowWeb, archonMcp } = settings;
+  const protocol = new AbortController();
+  let thread: z.infer<typeof ChatThread> | undefined;
+  let usageTotal = { inputTokens: 0, outputTokens: 0 };
+  let active:
+    | {
+        id: string | undefined;
+        reply: string | undefined;
+        onCall: ChatTurn["onCall"];
+        calls: Map<
+          string,
+          { name: string; summary?: string; startedAt: number }
+        >;
+        usage: { inputTokens: number; outputTokens: number };
+        hasUsage: boolean;
+        result: PromiseWithResolvers<string | undefined>;
+      }
+    | undefined;
+  const flags = [
+    'sandbox_mode="read-only"',
+    'approval_policy="never"',
+    allowWeb ? 'web_search="live"' : 'web_search="disabled"',
+    "allow_login_shell=false",
+    "features.shell_tool=false",
+    "features.shell_snapshot=false",
+    "features.view_image=false",
+    "features.apply_patch_freeform=false",
+    "features.browser_use=false",
+    "features.default_mode_request_user_input=false",
+    "features.request_permissions_tool=false",
+    "features.hooks=false",
+    "features.apps=false",
+    "features.plugins=false",
+    "features.multi_agent=false",
+    "features.multi_agent_v2=false",
+    "features.skip_host_skill_discovery=true",
+    `projects={${JSON.stringify(cwd)}={trust_level="untrusted"}}`,
+  ];
+  const rpc = spawnCodexRpc(
+    [
+      settings.binaryPath ?? "codex",
+      "app-server",
+      "--stdio",
+      "--strict-config",
+      ...flags.flatMap((flag) => ["-c", flag]),
+    ],
+    cwd,
+    {
+      ...settings.environment,
+      ...(settings.configDir === undefined
+        ? {}
+        : { CODEX_HOME: settings.configDir }),
+      ...(archonMcp === undefined ? {} : { [archonTokenEnv]: archonMcp.token }),
+    },
+    (frame) => {
+      if (frame.id !== undefined) {
+        rpc.reject(frame.id, -32601);
+        return;
+      }
+      const state = active;
+      if (
+        thread === undefined ||
+        state === undefined ||
+        !notificationMethods.has(frame.method)
+      )
+        return;
+      const event = Notifications.parse(frame);
+      if (event.params.threadId !== thread.thread.id) return;
+      if (event.method === "turn/started") {
+        state.id ??= event.params.turn.id;
+        return;
+      }
+      if (event.method === "thread/tokenUsage/updated") {
+        if (event.params.turnId !== state.id) return;
+        const total = event.params.tokenUsage.total;
+        state.usage.inputTokens += Math.max(
+          0,
+          total.inputTokens - usageTotal.inputTokens,
+        );
+        state.usage.outputTokens += Math.max(
+          0,
+          total.outputTokens - usageTotal.outputTokens,
+        );
+        state.hasUsage = true;
+        usageTotal = total;
+        return;
+      }
+      if (
+        event.method === "item/started" ||
+        event.method === "item/completed"
+      ) {
+        if (event.params.turnId !== state.id) return;
+        const item = event.params.item;
+        if (
+          localChatItems.has(item.type) ||
+          (!allowWeb && item.type === "webSearch") ||
+          (item.type === "mcpToolCall" &&
+            (archonMcp === undefined || !ChatMcpItem.safeParse(item).success))
+        )
+          throw new Error("Codex attempted a disabled chat tool.");
+        if (item.type === "webSearch" || item.type === "mcpToolCall") {
+          const parsedMcp =
+            item.type === "mcpToolCall" ? ChatMcpItem.parse(item) : undefined;
+          const parsedWeb =
+            item.type === "webSearch"
+              ? ChatWebSearchItem.safeParse(item).data
+              : undefined;
+          const name = parsedMcp ? parsedMcp.tool : "web_search";
+          const summary = parsedMcp
+            ? summarizeChatToolInput(parsedMcp.arguments)
+            : summarizeChatToolInput(parsedWeb?.query ?? parsedWeb?.action);
+          if (event.method === "item/started") {
+            state.calls.set(item.id, {
+              name,
+              ...(summary === undefined ? {} : { summary }),
+              startedAt: Date.now(),
+            });
+          } else {
+            const started = state.calls.get(item.id);
+            state.calls.delete(item.id);
+            const failed =
+              (parsedMcp !== undefined &&
+                (parsedMcp.status === "failed" || parsedMcp.error != null)) ||
+              parsedWeb?.status === "failed";
+            const resolvedSummary = summary ?? started?.summary;
+            state.onCall?.({
+              name,
+              ...(resolvedSummary === undefined
+                ? {}
+                : { summary: resolvedSummary }),
+              status: failed ? "error" : "ok",
+              ...(started === undefined
+                ? {}
+                : { durationMs: Math.max(0, Date.now() - started.startedAt) }),
+            });
+          }
+        }
+        if (item.type === "agentMessage" && event.method === "item/completed") {
+          const message = AgentMessage.parse(item);
+          if (message.phase == null || message.phase === "final_answer")
+            state.reply = message.text;
+        }
+      }
+      if (
+        event.method === "turn/completed" &&
+        event.params.turn.id === state.id
+      ) {
+        state.result.resolve(
+          event.params.turn.status === "completed" ? state.reply : undefined,
+        );
+      }
+    },
+    () => protocol.abort(),
+  );
+  rpc.exited.then(
+    () => protocol.abort(),
+    () => protocol.abort(),
+  );
+
+  return {
+    async run(turn) {
+      const signal = AbortSignal.any([turn.signal, protocol.signal]);
+      signal.throwIfAborted();
+      const result = Promise.withResolvers<string | undefined>();
+      const abort = () => result.resolve(undefined);
+      signal.addEventListener("abort", abort, { once: true });
+      const state: NonNullable<typeof active> = {
+        result,
+        id: undefined,
+        reply: undefined,
+        onCall: turn.onCall,
+        calls: new Map(),
+        usage: { inputTokens: 0, outputTokens: 0 },
+        hasUsage: false,
+      };
+      active = state;
+      let completed = false;
+      try {
+        if (thread === undefined) {
+          const startup = AbortSignal.any([
+            signal,
+            AbortSignal.timeout(15_000),
+          ]);
+          await rpc.request(
+            "initialize",
+            {
+              clientInfo: { name: "cyclades", version: "0.1.0" },
+              capabilities: {
+                experimentalApi: true,
+                requestAttestation: false,
+              },
+            },
+            Initialized,
+            startup,
+          );
+          rpc.notify("initialized");
+          const { config } = await rpc.request(
+            "config/read",
+            { cwd },
+            ConfigRead,
+            startup,
+          );
+          const disabled = Object.fromEntries(
+            Object.entries(config.mcp_servers).map(([name, server]) => [
+              name,
+              { ...server, enabled: false },
+            ]),
+          );
+          if (archonMcp !== undefined && Object.hasOwn(disabled, "cyclades"))
+            throw new Error("Codex config already uses the Cyclades MCP name.");
+          thread = await rpc.request(
+            "thread/start",
+            {
+              cwd,
+              ephemeral: true,
+              environments: [],
+              sandbox: "read-only",
+              approvalPolicy: "never",
+              developerInstructions: settings.instructions,
+              config: {
+                mcp_servers:
+                  archonMcp === undefined
+                    ? disabled
+                    : {
+                        ...disabled,
+                        cyclades: {
+                          url: archonMcp.url,
+                          bearer_token_env_var: archonTokenEnv,
+                          required: true,
+                        },
+                      },
+              },
+            },
+            ChatThread,
+            startup,
+          );
+        }
+        const started = await rpc.request(
+          "turn/start",
+          {
+            threadId: thread.thread.id,
+            model: turn.model ?? thread.model,
+            effort:
+              effortFor(turn.effort) ?? thread.reasoningEffort ?? undefined,
+            input: textInput(turn.text),
+          },
+          TurnStarted,
+          signal,
+        );
+        if (state.id !== undefined && started.turn.id !== state.id)
+          throw new Error("Codex chat turn ID changed.");
+        state.id = started.turn.id;
+        const reply = await result.promise;
+        signal.throwIfAborted();
+        if (reply === undefined) throw new Error("Codex chat failed.");
+        completed = true;
+        const resolvedModel = ModelNameSchema.safeParse(
+          turn.model ?? thread.model,
+        ).data;
+        return {
+          reply,
+          ...(resolvedModel === undefined ? {} : { model: resolvedModel }),
+          ...(state.hasUsage ? { usage: state.usage } : {}),
+        };
+      } finally {
+        if (!completed) {
+          const now = Date.now();
+          for (const pending of state.calls.values()) {
+            state.onCall?.({
+              name: pending.name,
+              ...(pending.summary === undefined
+                ? {}
+                : { summary: pending.summary }),
+              status: "error",
+              durationMs: Math.max(0, now - pending.startedAt),
+            });
+          }
+        }
+        state.calls.clear();
+        signal.removeEventListener("abort", abort);
+        active = undefined;
+      }
     },
     [Symbol.asyncDispose]: rpc[Symbol.asyncDispose],
   };

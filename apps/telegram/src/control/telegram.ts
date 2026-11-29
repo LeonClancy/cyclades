@@ -1,40 +1,72 @@
 import {
   type Actor,
+  type ChatScope,
   DefaultLimits,
   type EventRecord,
   type RequestId,
   type Result,
   type TelegramAccount,
+  type TelegramChatId,
+  TelegramChatIdSchema,
 } from "@cyclades/contract";
 import type { connectDelos, DelosClient } from "@cyclades/delos/client";
 import { parseCallback } from "../logic/callback";
-import { parseCommand } from "../logic/commands";
+import { type BotCommand, parseCommand } from "../logic/commands";
 import {
   awaiting,
   boundedText,
+  chatError,
   eventMessage,
   help,
   type Markup,
   machineSummary,
+  sessionSummary,
   shortId,
   workSummary,
 } from "../logic/messages";
 import type { openTelegramStore } from "../store/store";
 
-type Input = { actor: Actor } & (
-  | { type: "command"; text: string }
-  | { type: "reply"; text: string; messageId: number }
+type Input = { actor: Actor; chatId: TelegramChatId } & (
+  | {
+      type: "message";
+      chatKind: ChatScope["kind"];
+      text: string;
+      speaker: string;
+      mentioned: boolean;
+      repliedToBot: boolean;
+      replyToMessageId: number | undefined;
+    }
   | { type: "button"; messageId: number; data: string; callbackId: string }
 );
+type Answer =
+  | Extract<Input, { type: "button" }>
+  | {
+      type: "reply";
+      actor: Actor;
+      chatId: TelegramChatId;
+      messageId: number;
+      text: string;
+    };
 export type Update = { seq: number; input?: Input };
+export type BotIdentity = { id: number; username: string };
 export type BotPort = {
-  poll(offset: number | undefined, signal: AbortSignal): Promise<Update[]>;
+  getMe(signal: AbortSignal): Promise<BotIdentity>;
+  setCommands(
+    commands: readonly BotCommand[],
+    signal: AbortSignal,
+  ): Promise<void>;
+  poll(
+    offset: number | undefined,
+    identity: BotIdentity,
+    signal: AbortSignal,
+  ): Promise<Update[]>;
   send(
-    account: TelegramAccount,
+    chatId: TelegramChatId,
     text: string,
     markup?: Markup,
+    replyToMessageId?: number,
   ): Promise<number>;
-  clearButtons(account: TelegramAccount, messageId: number): Promise<void>;
+  clearButtons(chatId: TelegramChatId, messageId: number): Promise<void>;
   answerCallback(id: string, text: string): Promise<void>;
 };
 
@@ -56,6 +88,7 @@ const errors = {
 export async function runTelegram(
   connect: Connect,
   bot: BotPort,
+  identity: BotIdentity & { name: string },
   store: Store,
   signal: AbortSignal,
 ) {
@@ -63,7 +96,7 @@ export async function runTelegram(
     const connected = await connect(signal);
     if (connected.ok) {
       using client = connected.value;
-      await runSession(client, bot, store, signal);
+      await runSession(client, bot, identity, store, signal);
     } else if (connected.error.code !== "unavailable") {
       throw new Error("Telegram could not authenticate to delos.");
     }
@@ -74,6 +107,7 @@ export async function runTelegram(
 async function runSession(
   client: DelosClient,
   bot: BotPort,
+  identity: BotIdentity & { name: string },
   store: Store,
   signal: AbortSignal,
 ) {
@@ -82,6 +116,17 @@ async function runSession(
   void client.closed.then(() => reconnect.abort());
   const subscriptions = new Map<TelegramAccount, RequestId>();
   let deliveries = Promise.resolve();
+
+  function enqueueDelivery(deliver: () => Promise<unknown>, failure: string) {
+    deliveries = deliveries
+      .then(async () => {
+        if (!session.aborted) await deliver();
+      })
+      .catch(() => {
+        console.warn(failure);
+        reconnect.abort();
+      });
+  }
 
   async function subscribe(actor: Actor) {
     const { account } = actor;
@@ -94,14 +139,10 @@ async function runSession(
     const result = await client.subscribe(
       { actor, origin: "self", afterSeq },
       (record) => {
-        deliveries = deliveries
-          .then(async () => {
-            if (!session.aborted) await deliver(actor, record);
-          })
-          .catch(() => {
-            console.warn("Telegram event delivery failed.");
-            reconnect.abort();
-          });
+        enqueueDelivery(
+          () => deliver(actor, record),
+          "Telegram event delivery failed.",
+        );
       },
       session,
     );
@@ -111,7 +152,7 @@ async function runSession(
   }
 
   async function request(actor: Actor, command: Request) {
-    const result = await client.request({ ...command, actor });
+    const result = await client.request({ ...command, actor }, session);
     if (!result.ok && result.error.code === "forbidden") {
       store.forgetAccount(actor.account);
       subscriptions.delete(actor.account);
@@ -139,7 +180,7 @@ async function runSession(
     if (reconnect.signal.aborted) return;
     // shortcut: a crash between Telegram acknowledgement and SQLite commit may replay the message.
     const messageId = await bot.send(
-      account,
+      TelegramChatIdSchema.parse(account),
       boundedText(message.text, event.workId),
       message.markup,
     );
@@ -151,10 +192,49 @@ async function runSession(
   }
 
   async function handle(input: Input) {
-    const { actor } = input;
+    const { actor, chatId } = input;
     const { account } = actor;
+    const groupChat = input.type === "message" && input.chatKind === "group";
+    const scope: ChatScope = {
+      kind: groupChat ? "group" : "private",
+      channel: "telegram",
+      bot: identity.name,
+      chatId,
+    };
     const command =
-      input.type === "command" ? parseCommand(input.text) : undefined;
+      input.type === "message" ? parseCommand(input.text) : undefined;
+    if (groupChat) {
+      const listed = await client.request(
+        { type: "listGroups", channel: scope.channel, bot: scope.bot },
+        session,
+      );
+      if (!listed.ok || listed.value.type !== "groups") return;
+      const group = listed.value.groups.find(
+        (entry) => entry.chatId === chatId,
+      );
+      if (group === undefined || command?.type === "pair") return;
+      if (command?.type === "chat") {
+        if (
+          group.trigger === "mention" &&
+          !input.mentioned &&
+          !input.repliedToBot
+        )
+          return;
+        const leadingMention = /^@([a-z0-9_]+)/i.exec(command.text);
+        const text =
+          input.mentioned &&
+          leadingMention?.[1]?.toLowerCase() === identity.username.toLowerCase()
+            ? command.text.slice(leadingMention[0].length).trimStart()
+            : command.text;
+        await chat(actor, {
+          type: "chatSend",
+          scope,
+          text,
+          speaker: input.speaker,
+        });
+        return;
+      }
+    }
     if (command?.type === "pair") {
       const result = await request(actor, {
         type: "redeemPairing",
@@ -164,7 +244,7 @@ async function runSession(
         store.addAccount(account);
         await subscribe(actor);
       }
-      await bot.send(account, result.ok ? "配對成功。" : "配對失敗。");
+      await bot.send(chatId, result.ok ? "配對成功。" : "配對失敗。");
       return;
     }
 
@@ -172,35 +252,96 @@ async function runSession(
     if (!works.ok) {
       if (input.type === "button")
         await bot.answerCallback(input.callbackId, errors[works.error.code]);
-      else await bot.send(account, errors[works.error.code]);
+      else await bot.send(chatId, errors[works.error.code]);
       return;
     }
     if (works.value.type !== "works")
       throw new Error("Unexpected delos work list.");
     if (store.cursor(account) === undefined) {
+      // A direct CLI binding may start its first Work through Archon.
       store.addAccount(account);
       await subscribe(actor);
     }
 
-    if (input.type !== "command") {
+    if (input.type === "button") {
       await answer(input);
       return;
     }
+    if (!groupChat && input.replyToMessageId !== undefined) {
+      const messageId = input.replyToMessageId;
+      const question = store.question(account, messageId);
+      const work = works.value.works.find(({ id }) => id === question?.workId);
+      if (
+        question !== undefined &&
+        work !== undefined &&
+        (question.kind === "needsDecision"
+          ? work.state === "awaitingDecision"
+          : work.state === "awaitingApproval" || work.state === "paused")
+      ) {
+        const history = await request(actor, {
+          type: "events",
+          workId: work.id,
+        });
+        if (!history.ok) {
+          await bot.send(chatId, errors[history.error.code]);
+          return;
+        }
+        if (history.value.type !== "events")
+          throw new Error("Unexpected delos event list.");
+        const latest = history.value.events.findLast(
+          ({ event }) => event.type === question.kind,
+        )?.event;
+        const questionId =
+          latest?.type === "needsDecision"
+            ? latest.decisionId
+            : latest?.type === "needsApproval"
+              ? latest.approvalId
+              : undefined;
+        if (questionId === question.questionId) {
+          await answer({
+            type: "reply",
+            actor,
+            chatId,
+            text: input.text,
+            messageId,
+          });
+          return;
+        }
+      }
+    }
     if (command === undefined) return;
     switch (command.type) {
+      case "chat":
+        await chat(actor, {
+          type: "chatSend",
+          scope,
+          text: command.text,
+          speaker: input.speaker,
+        });
+        return;
+      case "switch":
+        await chat(actor, { ...command, type: "chatSwitch", scope });
+        return;
+      case "new":
+      case "session":
+        await chat(actor, {
+          type: command.type === "new" ? "chatNew" : "chatStatus",
+          scope,
+        });
+        return;
       case "help":
-        await bot.send(account, help);
+        await bot.send(chatId, help);
         return;
       case "machines": {
         const result = await request(actor, { type: "machines" });
         if (!result.ok) {
-          await bot.send(account, errors[result.error.code]);
+          await bot.send(chatId, errors[result.error.code]);
           return;
         }
         if (result.value.type !== "machines")
           throw new Error("Unexpected delos machine list.");
         const text = result.value.machines.map(machineSummary).join("\n");
-        await bot.send(account, boundedText(text || "目前沒有機器。"));
+        await bot.send(chatId, boundedText(text || "目前沒有機器。"));
         return;
       }
       case "works": {
@@ -210,10 +351,10 @@ async function runSession(
               `${workSummary(work)}${awaiting(work) ? "（等你回答）" : ""}`,
           )
           .join("\n");
-        await bot.send(account, boundedText(text || "目前沒有工作。"));
+        await bot.send(chatId, boundedText(text || "目前沒有工作。"));
         return;
       }
-      case "new": {
+      case "work": {
         const result = await request(actor, {
           type: "start",
           repo: command.repo,
@@ -228,13 +369,13 @@ async function runSession(
         });
         if (!result.ok)
           await bot.send(
-            account,
+            chatId,
             result.error.code === "invalid"
               ? boundedText(result.error.message)
               : errors[result.error.code],
           );
         else if (result.value.type === "work")
-          await bot.send(account, `已派工 ${shortId(result.value.work.id)}。`);
+          await bot.send(chatId, `已派工 ${shortId(result.value.work.id)}。`);
         else throw new Error("Unexpected delos start result.");
         return;
       }
@@ -247,7 +388,7 @@ async function runSession(
         const [work] = matches;
         if (work === undefined || matches.length !== 1) {
           await bot.send(
-            account,
+            chatId,
             work === undefined
               ? "找不到這件工作。"
               : "有多件工作符合，請使用完整工作 ID。",
@@ -262,7 +403,7 @@ async function runSession(
               : { type: "stop", workId: work.id },
           );
           await bot.send(
-            account,
+            chatId,
             result.ok ? "已送出。" : errors[result.error.code],
           );
           return;
@@ -272,7 +413,7 @@ async function runSession(
           workId: work.id,
         });
         if (!result.ok) {
-          await bot.send(account, errors[result.error.code]);
+          await bot.send(chatId, errors[result.error.code]);
           return;
         }
         if (result.value.type !== "events")
@@ -280,18 +421,23 @@ async function runSession(
         const events = result.value.events.map(({ event }) => event);
         const summary = events
           .flatMap((event) => {
+            if (
+              groupChat &&
+              (event.type === "needsDecision" || event.type === "needsApproval")
+            )
+              return [];
             const message = eventMessage(event);
             return message === undefined ? [] : [message.text];
           })
           .slice(-5);
         await bot.send(
-          account,
+          chatId,
           boundedText(
             [`工作 ${workSummary(work)}`, ...summary].join("\n\n"),
             work.id,
           ),
         );
-        if (!awaiting(work)) return;
+        if (groupChat || !awaiting(work)) return;
         const event = events.findLast(
           (item) =>
             item.type === "needsDecision" || item.type === "needsApproval",
@@ -305,7 +451,7 @@ async function runSession(
         const message = eventMessage(event);
         if (message === undefined) return;
         const messageId = await bot.send(
-          account,
+          chatId,
           boundedText(message.text, work.id),
           message.markup,
         );
@@ -319,21 +465,53 @@ async function runSession(
     }
   }
 
-  async function answer(input: Extract<Input, { type: "reply" | "button" }>) {
-    const { actor, messageId } = input;
+  async function chat(
+    actor: Actor,
+    command: Extract<
+      Request,
+      { type: "chatSend" | "chatSwitch" | "chatNew" | "chatStatus" }
+    > & { scope: ChatScope },
+  ) {
+    if (command.type === "chatSend" && command.text.length === 0) return;
+    const { scope } = command;
+    const result = await client.request({ ...command, actor }, session);
+    if (!result.ok) {
+      if (
+        result.error.code === "forbidden" &&
+        scope.kind === "group" &&
+        command.type === "chatSend"
+      )
+        return;
+      await bot.send(
+        scope.chatId,
+        result.error.code === "forbidden"
+          ? denied
+          : chatError(result.error.code),
+      );
+      return;
+    }
+    if (result.value.type === "chatSession") {
+      await bot.send(scope.chatId, sessionSummary(result.value.session));
+      return;
+    }
+    if (result.value.type !== "chatTurn")
+      throw new Error("Unexpected delos chat result.");
+  }
+
+  async function answer(input: Answer) {
+    const { actor, chatId, messageId } = input;
     const { account } = actor;
     const question = store.question(account, messageId);
     if (question === undefined) {
       if (input.type === "button")
         await bot.answerCallback(input.callbackId, "找不到這個問題。");
-      else await bot.send(account, "請回覆指定的工作提問。");
       return;
     }
     const { workId } = question;
     let command: Request;
     if (input.type === "reply") {
       if (question.kind === "needsApproval") {
-        await bot.send(account, "請使用核准訊息上的按鈕。");
+        await bot.send(chatId, "請使用核准訊息上的按鈕。");
         return;
       }
       const text = input.text.trim();
@@ -373,24 +551,42 @@ async function runSession(
     try {
       if (input.type === "button")
         await bot.answerCallback(input.callbackId, text);
-      else await bot.send(account, text);
+      else await bot.send(chatId, text);
     } finally {
       if (
         (result.ok || result.error.code === "alreadyAnswered") &&
         (question.kind === "needsApproval" || question.options.length > 0)
       )
-        await bot.clearButtons(account, messageId);
+        await bot.clearButtons(chatId, messageId);
     }
   }
 
   try {
     for (const account of store.accounts())
       await subscribe({ channel: "telegram", account });
+    const chatSubscribed = await client.subscribeChat((notification) => {
+      if (notification.scope.bot !== identity.name) return;
+      enqueueDelivery(
+        () =>
+          bot.send(
+            notification.scope.chatId,
+            "text" in notification
+              ? boundedText(notification.text) || chatError()
+              : chatError(),
+          ),
+        "Telegram chat delivery failed.",
+      );
+    }, session);
+    if (!chatSubscribed.ok) {
+      if (chatSubscribed.error.code !== "unavailable")
+        throw new Error("Telegram could not subscribe to chat replies.");
+      return;
+    }
     let offset = store.offset();
     while (!session.aborted) {
       let updates: Update[];
       try {
-        updates = await bot.poll(offset, session);
+        updates = await bot.poll(offset, identity, session);
       } catch {
         if (session.aborted) break;
         console.warn("Telegram polling failed.");

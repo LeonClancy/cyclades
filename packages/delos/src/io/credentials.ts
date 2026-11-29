@@ -1,18 +1,20 @@
-import { randomBytes } from "node:crypto";
 import { closeSync, openSync, unlinkSync, writeFileSync } from "node:fs";
-import type { Role } from "@cyclades/contract";
-
-export function tokenHash(token: string): string {
-  return new Bun.CryptoHasher("sha256").update(token).digest("hex");
-}
+import type { TokenId, TokenRole } from "@cyclades/contract";
+import { createToken } from "../control/delos";
 
 export function issueToken(
   path: string,
-  role: Role,
+  role: TokenRole,
   name: string,
-  save: (hash: string, role: Role, name: string) => void,
+  save: (
+    id: TokenId,
+    hash: string,
+    role: TokenRole,
+    name: string,
+    createdAt: number,
+  ) => void,
 ) {
-  const token = randomBytes(32).toString("hex");
+  const { id, token, hash, createdAt } = createToken();
   const file = openSync(path, "wx", 0o600);
   try {
     try {
@@ -20,7 +22,7 @@ export function issueToken(
     } finally {
       closeSync(file);
     }
-    save(tokenHash(token), role, name);
+    save(id, hash, role, name, createdAt);
   } catch (cause) {
     try {
       unlinkSync(path);

@@ -1,4 +1,10 @@
-import type { Machine, PublishedEvent, Work } from "@cyclades/contract";
+import type {
+  ChatSession,
+  Machine,
+  PublishedEvent,
+  Result,
+  Work,
+} from "@cyclades/contract";
 import { approvalButton, decisionButton } from "./callback";
 
 export type Markup =
@@ -24,7 +30,12 @@ const failureReasons = {
 
 export const help = [
   "/pair <配對碼>",
-  "/new [--agent claude|codex|gemini] [--model <名稱>] [--effort off|low|medium|high] [--web] <repo> <提示>",
+  "/work [--agent claude|codex|gemini] [--model <名稱>] [--effort off|low|medium|high] [--web] <repo> <提示>",
+  "/new 開啟新的聊天",
+  "/provider <claude|codex|gemini>",
+  "/model <名稱|default>",
+  "/effort <off|low|medium|high|default>",
+  "/session 查看聊天設定",
   "/works",
   "/show <工作 ID>",
   "/send <工作 ID> <訊息>",
@@ -32,6 +43,30 @@ export const help = [
   "/machines",
   "/help",
 ].join("\n");
+
+export function sessionSummary(session: ChatSession): string {
+  return [
+    `聊天 ${session.id.slice(0, 8)}（${session.mode === "archon" ? "Archon" : "群聊"}）`,
+    `Agent　${session.agent}`,
+    `Model　${session.model ?? "預設"}`,
+    `Effort　${session.effort ?? "預設"}`,
+  ].join("\n");
+}
+
+export function chatError(
+  code?: Extract<Result, { ok: false }>["error"]["code"],
+): string {
+  switch (code) {
+    case "conflict":
+      return "上一則聊天訊息還在處理，請稍後再試。";
+    case "notFound":
+      return "目前沒有聊天。請先傳訊息或用 /new 開啟聊天。";
+    case "invalid":
+      return "目前沒有相容的聊天設定。請確認供應商、模型或 effort。";
+    default:
+      return "聊天暫時無法完成，請稍後再試。";
+  }
+}
 
 export function shortId(id: Work["id"]): string {
   return id.slice(0, 8);
@@ -78,7 +113,7 @@ export function boundedText(text: string, workId?: Work["id"]): string {
   if (safe.length <= 4096) return safe;
   const suffix =
     workId === undefined
-      ? "\n…（已截斷，可用 cyc show <工作 ID> 查看完整內容。）"
+      ? "\n…（內容已截斷）"
       : `\n…（已截斷，可用 cyc show ${workId} 查看完整內容。）`;
   return (
     safe.slice(0, 4096 - suffix.length).replace(/[\uD800-\uDBFF]$/, "") + suffix

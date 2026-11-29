@@ -1,5 +1,10 @@
 import { z } from "zod";
 import {
+  ChatExecuteSchema,
+  ChatNotificationSchema,
+  ChatStopSchema,
+} from "./chat";
+import {
   AnswerApprovalSchema,
   MachineIdSchema,
   RepoNameSchema,
@@ -7,7 +12,11 @@ import {
   StartWorkSchema,
   StopSchema,
 } from "./execution";
-import { EventRecordSchema, RequestIdSchema, RoleSchema } from "./protocol";
+import {
+  EventRecordSchema,
+  RequestIdSchema,
+  TokenRoleSchema,
+} from "./protocol";
 
 const version = z.literal("2.0");
 const call = {
@@ -42,7 +51,7 @@ export const RpcCode = {
   domain: -32000,
 } as const;
 
-export const AuthResultSchema = z.strictObject({ role: RoleSchema });
+export const AuthResultSchema = z.strictObject({ role: TokenRoleSchema });
 export const MotuRegisterResultSchema = z.strictObject({
   machineId: MachineIdSchema,
 });
@@ -53,6 +62,11 @@ export const EventPushSchema = z.strictObject({
     subscriptionId: RequestIdSchema,
     record: EventRecordSchema,
   }),
+});
+export const ChatReplySchema = z.strictObject({
+  jsonrpc: version,
+  method: z.literal("chat.reply"),
+  params: ChatNotificationSchema,
 });
 
 const motuCursor = { motuSeq: z.int().nonnegative() };
@@ -84,3 +98,16 @@ export const ExecCommandSchema = z.discriminatedUnion("method", [
   }),
 ]);
 export type ExecCommand = z.infer<typeof ExecCommandSchema>;
+export const ExecChatCommandSchema = z.discriminatedUnion("method", [
+  z.strictObject({
+    jsonrpc: version,
+    method: z.literal("exec.chat"),
+    params: ChatExecuteSchema.omit({ type: true }),
+  }),
+  z.strictObject({
+    jsonrpc: version,
+    method: z.literal("exec.chatStop"),
+    params: ChatStopSchema.omit({ type: true }),
+  }),
+]);
+export type ExecChatCommand = z.infer<typeof ExecChatCommandSchema>;

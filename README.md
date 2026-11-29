@@ -113,17 +113,76 @@ bun run telegram -- --config "$run_dir/private/telegram.json"
 bun run cyc -- --config "$run_dir/private/cyc.json" pair telegram --bot work
 ```
 
-4. 在手機私訊 bot `/pair <配對碼>` 完成綁定，接著送出以下指令驗證決策、核准與 push（決策按選項、核准按「拒絕」）：
+4. 在手機私訊 bot `/pair <配對碼>` 完成綁定。已知本人 Telegram 帳號 ID 時，可用 `cyc bind telegram --bot work --account 12345` 直接綁定，並用 `cyc bindings` 查看。完成綁定後，直接傳文字即可跟 Archon 聊天，例如「目前有哪些機器可以派工？」。Archon 可以查詢、派工、傳話與停止，工作決策與核准仍要本人在私訊處理。
+
+5. 用 `/provider claude|codex|gemini` 切換供應商，切換時會帶入近期對話。用 `/model <名稱|default>`、`/effort <off|low|medium|high|default>` 調整設定，或用 `/session` 查看設定。用 `/new` 開啟新對話並保留設定。
+
+6. 用 `/work [--agent claude|codex|gemini] [--model <名稱>] [--effort off|low|medium|high] [--web] <repo> <提示>` 手動派工。以下指令可用來驗證決策、核准與 push（決策按選項、核准按「拒絕」）：
 
 ```text
-/new demo Ask whether the README introduction should be formal or casual with these two choices, then wait. After the answer, edit the README and commit the change in the work branch. Next request approval for exactly one Bash call to curl --max-time 1 -X POST http://127.0.0.1:1/cyclades-demo. If denied, finish without running it. Do not push.
+/work demo Ask whether the README introduction should be formal or casual with these two choices, then wait. After the answer, edit the README and commit the change in the work branch. Next request approval for exactly one Bash call to curl --max-time 1 -X POST http://127.0.0.1:1/cyclades-demo. If denied, finish without running it. Do not push.
 ```
 
-5. 收到完成通知後，以通知中的 `$work_branch` 確認 bare repo 已有新 commit，且原 demo repo 的 HEAD 維持初始 commit。解除綁定可用 `cyc unpair telegram --bot work`（同時作廢該 bot 未使用的配對碼）：
+7. 收到完成通知後，以通知中的 `$work_branch` 確認 bare repo 已有新 commit，且原 demo repo 的 HEAD 維持初始 commit。解除綁定可用 `cyc unpair telegram --bot work`（同時作廢該 bot 未使用的配對碼）：
 
 ```sh
 git --git-dir "$run_dir/demo.git" log -1 "refs/heads/$work_branch"
 git -C "$run_dir/demo" log -1 HEAD
+```
+
+### Telegram 群聊白名單
+
+將 bot 加入群組後，用該群組的負數 chat ID 設定白名單。
+
+```sh
+cyc group add telegram --bot work --chat -1001234567890 --title "開發討論" --trigger mention --agent claude
+cyc groups --bot work
+cyc group remove telegram --bot work --chat -1001234567890
+```
+
+白名單預設使用 `mention`，提及 `@bot_username` 或回覆 bot 的訊息才會觸發聊天。`always` 會處理收到的所有一般文字。如果要讓 bot 收到群組的一般文字（包含單純的 `@bot_username` 提及），請用 BotFather 的 `/setprivacy` 關閉 Privacy Mode，再把 bot 重新加入群組。 [Telegram Privacy Mode 說明](https://core.telegram.org/bots/features#privacy-mode)
+
+未綁定的群組成員也可以聊天。切換設定、開新 session、派工及查詢工作等控制指令僅限已綁定的本人。群聊使用純聊天模式，工作核准按鈕和非同步工作通知會送到本人私訊。若群組有多隻 bot，可用 `/provider@bot_username codex` 指定要操作的 bot。
+
+## Web Admin
+
+Web Admin 預設只監聽 `127.0.0.1:7822`。登入後可查看機器與工作、回覆決策或核准、管理聊天 Session、Telegram 綁定與群組白名單，以及簽發或撤銷 delos token。
+
+1. 沿用前面手動測試的 `run_dir` 和 delos 設定，簽發 Web Admin 專用的 `admin` token。指令會建立權限為 `0600` 的檔案。
+
+```sh
+bun run delos -- token issue --role admin --name web \
+  --out "$run_dir/private/web.token" --config "$run_dir/private/delos.json"
+```
+
+2. 建立管理密碼檔。在下一行的終端機輸入密碼後按 Enter，輸入時畫面不會顯示字元。密碼檔也可使用 `Bun.password.hash()` 產生的 Argon2 或 bcrypt 雜湊。
+
+```sh
+read -rs web_password
+(umask 077; printf '%s\n' "$web_password" > "$run_dir/private/web.password")
+unset web_password
+chmod 600 "$run_dir/private/web.password"
+```
+
+3. 建立 `web.json`。兩個憑證路徑都使用絕對路徑。下列範例沿用本機 delos port，並設定登入後 12 小時到期。
+
+```sh
+cat > "$run_dir/private/web.json" <<EOF
+{
+  "host": "127.0.0.1",
+  "port": 7822,
+  "delosUrl": "ws://127.0.0.1:7821",
+  "delosTokenFile": "$run_dir/private/web.token",
+  "adminPasswordFile": "$run_dir/private/web.password",
+  "sessionTtlMs": 43200000
+}
+EOF
+```
+
+4. 啟動 delos 後，在另一個終端機啟動 Web Admin。開啟 `http://127.0.0.1:7822/`，輸入管理密碼登入。重啟 Web Admin 會清除所有登入。
+
+```sh
+bun run web -- --config "$run_dir/private/web.json"
 ```
 
 ## 文件
@@ -134,4 +193,6 @@ git -C "$run_dir/demo" log -1 HEAD
 - [開發計畫](docs/plans/)
   - [M1：核心與 CLI](docs/plans/m1-core-cli.md)（已完成）
   - [M2：Telegram 私人聊天入口](docs/plans/m2-telegram.md)（實作完成，待手機驗收）
-  - [M3：多廠家訂閱 SDK 與參數控制](docs/plans/m3-multi-sdk.md)（實作完成，待本機三家驗收）
+  - [M3：多廠家訂閱 SDK 與參數控制](docs/plans/m3-multi-sdk.md)（已完成）
+  - [M4：聊天 Session、Telegram 私聊／群聊與 Archon](docs/plans/m4-chat-archon-telegram.md)（實作完成，待真機驗收）
+  - [M5：Web Admin 管理入口](docs/plans/m5-web-admin.md)（實作完成，待本機驗收）
