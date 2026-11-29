@@ -7,11 +7,13 @@ import {
   ApprovalIdSchema,
   ChatMessageIdSchema,
   ChatScopeSchema,
+  type ChatTrace,
   ChatTurnIdSchema,
   DecisionIdSchema,
   MachineIdSchema,
   SessionIdSchema,
   TelegramAccountSchema,
+  TelegramChatIdSchema,
   TokenIdSchema,
   TokenSummarySchema,
   type Work,
@@ -20,9 +22,9 @@ import {
 } from "@cyclades/contract";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
-import { sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
-import { events, identityBindings, machines } from "./schema";
+import { chatMessages, events, identityBindings, machines } from "./schema";
 import { openStore } from "./store";
 
 test("migration, machine identity, replay sequence, deduplication and answering use SQLite", () => {
@@ -95,6 +97,24 @@ test("migration, machine identity, replay sequence, deduplication and answering 
   expect(store.events(work.id, 0)).toEqual([first, third]);
 });
 
+async function copyMigrationsThrough(path: string, count: number) {
+  const migrations = join(import.meta.dir, "migrations");
+  const journal = z
+    .looseObject({
+      entries: z.array(z.looseObject({ tag: z.string() })),
+    })
+    .parse(await Bun.file(join(migrations, "meta", "_journal.json")).json());
+  const initial = journal.entries.slice(0, count);
+  mkdirSync(join(path, "meta"));
+  await Bun.write(
+    join(path, "meta", "_journal.json"),
+    JSON.stringify({ ...journal, entries: initial }),
+  );
+  for (const { tag } of initial) {
+    copyFileSync(join(migrations, `${tag}.sql`), join(path, `${tag}.sql`));
+  }
+}
+
 test.each([1, 2, 3, 4])(
   "upgrading a milestone %i database preserves works, events and revocable tokens",
   async (milestone) => {
@@ -117,23 +137,7 @@ test.each([1, 2, 3, 4])(
       ...(milestone >= 3 ? { model: text(), effort: text() } : {}),
     });
     try {
-      const migrations = join(import.meta.dir, "migrations");
-      const journal = z
-        .looseObject({
-          entries: z.array(z.looseObject({ tag: z.string() })),
-        })
-        .parse(
-          await Bun.file(join(migrations, "meta", "_journal.json")).json(),
-        );
-      const initial = journal.entries.slice(0, milestone);
-      mkdirSync(join(path, "meta"));
-      await Bun.write(
-        join(path, "meta", "_journal.json"),
-        JSON.stringify({ ...journal, entries: initial }),
-      );
-      for (const { tag } of initial) {
-        copyFileSync(join(migrations, `${tag}.sql`), join(path, `${tag}.sql`));
-      }
+      await copyMigrationsThrough(path, milestone);
       const machineId = MachineIdSchema.parse(crypto.randomUUID());
       const workId = WorkIdSchema.parse(crypto.randomUUID());
       const work = {
@@ -238,6 +242,102 @@ test.each([1, 2, 3, 4])(
   },
 );
 
+test("upgrading a pre-fast database defaults chat settings to false and preserves chat data", async () => {
+  const path = mkdtempSync(join(tmpdir(), "cyclades-legacy-chat-"));
+  const filename = join(path, "delos.sqlite");
+  const oldGroups = sqliteTable("telegram_groups", {
+    channel: text().notNull(),
+    bot: text().notNull(),
+    chatId: text("chat_id").notNull(),
+    title: text(),
+    trigger: text().notNull(),
+    defaultAgent: text("default_agent").notNull(),
+    defaultModel: text("default_model"),
+    defaultEffort: text("default_effort"),
+    machine: text(),
+  });
+  const oldSessions = sqliteTable("chat_sessions", {
+    id: text().primaryKey(),
+    channel: text().notNull(),
+    bot: text().notNull(),
+    chatId: text("chat_id").notNull(),
+    kind: text().notNull(),
+    agent: text().notNull(),
+    model: text(),
+    effort: text(),
+    machine: text(),
+    machineId: text("machine_id"),
+    mode: text().notNull(),
+    active: integer({ mode: "boolean" }).notNull(),
+    updatedAt: text("updated_at").notNull(),
+  });
+  const groupKey = {
+    channel: "telegram",
+    bot: "work",
+    chatId: TelegramChatIdSchema.parse("-63"),
+  } as const;
+  const scope = ChatScopeSchema.parse({ ...groupKey, kind: "group" });
+  const group = {
+    ...groupKey,
+    title: "Team chat",
+    trigger: "mention",
+    defaultAgent: "codex",
+    defaultModel: "vendor/model",
+    defaultEffort: "high",
+    machine: "desk",
+  } as const;
+  const session = {
+    id: SessionIdSchema.parse(crypto.randomUUID()),
+    agent: "codex",
+    model: group.defaultModel,
+    effort: group.defaultEffort,
+    machineId: null,
+    mode: "chat",
+    active: true,
+    updatedAt: new Date(0).toISOString(),
+  } as const;
+  const trace: ChatTrace = {
+    agent: session.agent,
+    mode: "chat",
+    durationMs: 7,
+    calls: [],
+  };
+  const reply = {
+    id: ChatMessageIdSchema.parse(crypto.randomUUID()),
+    sessionId: session.id,
+    role: "assistant",
+    text: "Hi",
+    agent: session.agent,
+    createdAt: session.updatedAt,
+    trace,
+  } as const;
+  try {
+    await copyMigrationsThrough(path, 6);
+    {
+      using sqlite = new Database(filename);
+      const database = drizzle(sqlite);
+      migrate(database, { migrationsFolder: path });
+      database.insert(oldGroups).values(group).run();
+      database
+        .insert(oldSessions)
+        .values({ ...session, ...scope, machine: "desk" })
+        .run();
+      database.insert(chatMessages).values(reply).run();
+    }
+    using store = openStore(filename);
+    expect(store.group(scope)).toEqual({ ...group, defaultFast: false });
+    expect(store.activeChatSession(scope)).toEqual({
+      ...session,
+      scope,
+      fast: false,
+    });
+    expect(store.chatMachine(session.id)).toBe("desk");
+    expect(store.listChatMessages(session.id, 1)).toEqual([reply]);
+  } finally {
+    rmSync(path, { recursive: true, force: true });
+  }
+});
+
 test("chat storage archives sessions and keeps history and undelivered results in order", () => {
   using store = openStore(":memory:");
   const scope = ChatScopeSchema.parse({
@@ -255,10 +355,11 @@ test("chat storage archives sessions and keeps history and undelivered results i
     defaultAgent: "codex",
     defaultModel: null,
     defaultEffort: null,
+    defaultFast: false,
     machine: null,
   } as const;
   expect(store.upsertGroup(group)).toEqual(group);
-  const updated = { ...group, trigger: "always" } as const;
+  const updated = { ...group, trigger: "always", defaultFast: true } as const;
   expect(store.upsertGroup(updated)).toEqual(updated);
   expect(store.listGroups("telegram", "work")).toEqual([updated]);
   expect(store.listGroups("telegram", "foreign")).toEqual([]);
@@ -269,6 +370,7 @@ test("chat storage archives sessions and keeps history and undelivered results i
     agent: "codex",
     model: null,
     effort: null,
+    fast: true,
     machineId: null,
     mode: "chat",
     active: true,
@@ -317,6 +419,8 @@ test("chat storage archives sessions and keeps history and undelivered results i
   store.deliverChatNotification(turnId);
   expect(store.chatNotifications("work")).toEqual([]);
   expect(store.activeChatSession(scope)).toEqual(session);
+  store.updateChatSession({ ...session, fast: false }, null);
+  expect(store.activeChatSession(scope)?.fast).toBe(false);
   store.deactivateChatSession(session.id, session.updatedAt);
   const replacement = {
     ...session,

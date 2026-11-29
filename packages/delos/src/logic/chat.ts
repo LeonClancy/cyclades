@@ -6,30 +6,43 @@ import type {
 } from "@cyclades/contract";
 import { agentTarget, failure } from "./routing";
 
-type ChatSettings = Pick<ChatSession, "agent" | "model" | "effort">;
+type ChatSettings = Pick<ChatSession, "agent" | "model" | "effort"> & {
+  fast?: boolean;
+};
 type NativeChat = Pick<ChatSession, "agent"> & { machineId: MachineId };
 
 export function chatTarget(
   machines: Machine[],
   name: string | null,
   preferredId: MachineId | null,
-  { agent, model, effort }: ChatSettings,
+  { agent, model, effort, fast }: ChatSettings,
 ) {
+  const target = (machine: Machine, fastMode?: boolean) =>
+    agentTarget(
+      machine,
+      agent,
+      model ?? undefined,
+      effort ?? undefined,
+      fastMode,
+    );
   if (name !== null) {
     const machine = machines.find((candidate) => candidate.name === name);
     if (machine === undefined) return failure("notFound", "Machine not found.");
     if (!machine.online) return failure("offline", "Machine is offline.");
-    return agentTarget(machine, agent, model ?? undefined, effort ?? undefined);
+    return target(machine, fast);
   }
-  const eligible = machines.filter(
-    (machine) =>
-      machine.online &&
-      agentTarget(machine, agent, model ?? undefined, effort ?? undefined).ok,
-  );
+  const online = machines.filter((machine) => machine.online);
+  const eligible = online.filter((machine) => target(machine, fast).ok);
   const machine = eligible.find(({ id }) => id === preferredId) ?? eligible[0];
-  return machine === undefined
-    ? failure("unavailable", "No online machine supports these chat settings.")
-    : ({ ok: true, value: machine } as const);
+  if (machine !== undefined) return { ok: true, value: machine } as const;
+  if (fast === true) {
+    const compatible = online.find((machine) => target(machine).ok);
+    if (compatible !== undefined) return target(compatible, fast);
+  }
+  return failure(
+    "unavailable",
+    "No online machine supports these chat settings.",
+  );
 }
 
 export function needsChatHandoff(

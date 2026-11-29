@@ -1,19 +1,28 @@
+import type { Agent, Machine } from "@cyclades/contract";
 import { createMotu } from "./control/motu";
-import type { AdapterFactory, MotuPorts, MotuSettings } from "./control/ports";
+import type {
+  AdapterFactory,
+  MotuPorts,
+  MotuSettings,
+  ProbeSettings,
+} from "./control/ports";
 import {
   claudeCapabilities,
   createClaudeChatSession,
   createClaudeSession,
+  probeClaudeCapabilities,
 } from "./io/adapters/claude/session";
 import {
   codexCapabilities,
   createCodexChatSession,
   createCodexSession,
+  probeCodexCapabilities,
 } from "./io/adapters/codex/session";
 import {
   createGeminiChatSession,
   createGeminiSession,
   geminiCapabilities,
+  probeGeminiCapabilities,
 } from "./io/adapters/gemini/session";
 import { createArchonMcp } from "./io/archon-mcp";
 import { openAudit } from "./io/audit";
@@ -23,6 +32,7 @@ import { linkDelos } from "./io/delos";
 import { prepareWorktree, pushWorktree } from "./io/git";
 import { parseGeminiOutput } from "./logic/gemini";
 import {
+  allowedEnvironment,
   claudeEffortOptions,
   codexEffort,
   isSecretEnvName,
@@ -39,15 +49,62 @@ export async function startMotu(
 ) {
   const stop = new AbortController();
   const audit = await openAudit(settings.dataDir);
+  const claudeEnabled =
+    settings.agents === undefined || settings.agents.claude?.enabled === true;
+  const probeEnvironment = allowedEnvironment(settings.environment, []);
+  async function discover(
+    agent: Agent,
+    enabled: boolean | undefined,
+    probe: (
+      settings: ProbeSettings,
+    ) => Promise<
+      Pick<
+        NonNullable<Machine["capabilities"][Agent]>,
+        "models" | "modelCatalog" | "fast" | "effort"
+      >
+    >,
+  ) {
+    if (
+      !enabled ||
+      (typeof adapters === "function"
+        ? agent === "claude"
+        : Object.hasOwn(adapters ?? {}, agent)) ||
+      Object.hasOwn(chatAdapters ?? {}, agent)
+    )
+      return undefined;
+    const config = settings.agents?.[agent];
+    try {
+      return await probe({
+        cwd: settings.dataDir,
+        environment: probeEnvironment,
+        binaryPath: config?.binaryPath,
+        configDir: config?.configDir,
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch {
+      console.warn(
+        `motu: ${agent} capability discovery failed; using static capabilities`,
+      );
+      return undefined;
+    }
+  }
+  const [claude, codex, gemini] = await Promise.all([
+    discover("claude", claudeEnabled, probeClaudeCapabilities),
+    discover("codex", settings.agents?.codex?.enabled, probeCodexCapabilities),
+    discover(
+      "gemini",
+      settings.agents?.gemini?.enabled,
+      probeGeminiCapabilities,
+    ),
+  ]);
   const motu = createMotu(settings, {
     chat: {
       prepare: (sessionId) => prepareChatWorkspace(settings.dataDir, sessionId),
       createArchonMcp,
       adapters: {
-        claude:
-          settings.agents === undefined || settings.agents.claude?.enabled
-            ? createClaudeChatSession.bind(undefined, claudeEffortOptions)
-            : undefined,
+        claude: claudeEnabled
+          ? createClaudeChatSession.bind(undefined, claudeEffortOptions)
+          : undefined,
         codex: settings.agents?.codex?.enabled
           ? createCodexChatSession.bind(undefined, codexEffort)
           : undefined,
@@ -58,21 +115,20 @@ export async function startMotu(
       },
     },
     adapters: {
-      claude:
-        settings.agents === undefined || settings.agents.claude?.enabled
-          ? {
-              create:
-                typeof adapters === "function"
-                  ? adapters
-                  : createClaudeSession.bind(undefined, claudeEffortOptions),
-              capabilities: claudeCapabilities,
-            }
-          : undefined,
+      claude: claudeEnabled
+        ? {
+            create:
+              typeof adapters === "function"
+                ? adapters
+                : createClaudeSession.bind(undefined, claudeEffortOptions),
+            capabilities: { ...claudeCapabilities, ...claude },
+          }
+        : undefined,
       codex:
         settings.agents?.codex?.enabled === true
           ? {
               create: createCodexSession.bind(undefined, codexEffort),
-              capabilities: codexCapabilities,
+              capabilities: { ...codexCapabilities, ...codex },
             }
           : undefined,
       gemini:
@@ -84,7 +140,7 @@ export async function startMotu(
                 shellPathWords,
                 parseOutput: parseGeminiOutput,
               }),
-              capabilities: geminiCapabilities,
+              capabilities: { ...geminiCapabilities, ...gemini },
             }
           : undefined,
       ...(typeof adapters === "function" ? undefined : adapters),

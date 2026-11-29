@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
 import {
   ApprovalIdSchema,
+  CapabilitiesSchema,
   EffortSchema,
   isTerminal,
   MachineIdSchema,
   ModelNameSchema,
+  ModelOptionSchema,
   StartWorkSchema,
   transition,
   WorkIdSchema,
@@ -84,8 +86,61 @@ test("model and effort accept supported values while old start and work payloads
       ClientCommandSchema.safeParse({ ...start, model: invalid }).success,
     ).toBe(false);
   }
-  expect(EffortSchema.safeParse("max").success).toBe(false);
+  for (const effort of ["xhigh", "max", "ultra"] as const) {
+    expect(EffortSchema.parse(effort)).toBe(effort);
+    expect(ClientCommandSchema.parse({ ...start, effort })).toMatchObject({
+      effort,
+    });
+  }
+  expect(EffortSchema.safeParse("highest").success).toBe(false);
   expect(
-    ClientCommandSchema.safeParse({ ...start, effort: "max" }).success,
+    ClientCommandSchema.safeParse({ ...start, effort: "highest" }).success,
   ).toBe(false);
+});
+
+test("model catalogs retain legacy capability fields and validate model metadata", () => {
+  const capability = {
+    auditAllToolCalls: true,
+    pausableApproval: true,
+    steer: true,
+    resume: true,
+    fork: false,
+    structuredOutput: true,
+    contextInjection: true,
+    usage: "full" as const,
+    isolation: "builtin-sandbox" as const,
+    effort: true,
+    models: ["vendor/model"],
+  };
+  const model = { id: "vendor/model", name: "Vendor Model", isDefault: true };
+  expect(CapabilitiesSchema.parse(capability)).toEqual(capability);
+  expect(
+    CapabilitiesSchema.parse({
+      ...capability,
+      modelCatalog: [model],
+      fast: true,
+    }),
+  ).toEqual({
+    ...capability,
+    modelCatalog: [{ ...model, efforts: [] }],
+    fast: true,
+  });
+  expect(
+    CapabilitiesSchema.safeParse({
+      ...capability,
+      modelCatalog: Array(101).fill(model),
+    }).success,
+  ).toBe(false);
+  for (const invalid of [
+    { id: "bad id" },
+    { name: "" },
+    { description: "a".repeat(257) },
+    { efforts: Array(11).fill("high") },
+    { supportsFast: "yes" },
+    { unknown: true },
+  ]) {
+    expect(ModelOptionSchema.safeParse({ ...model, ...invalid }).success).toBe(
+      false,
+    );
+  }
 });

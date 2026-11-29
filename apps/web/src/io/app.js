@@ -13,6 +13,9 @@ let workId;
 let workStream;
 let selectedSession;
 let sessionStream;
+let modelMachines;
+const modelPages = ["works", "sessions", "telegram"];
+const modelForms = ["dispatch", "switch-session", "group"];
 
 function node(tag, text, className) {
   const element = document.createElement(tag);
@@ -114,6 +117,9 @@ function showSignedIn(value) {
     clearPairing();
     workId = undefined;
     selectedSession = undefined;
+    modelMachines = undefined;
+    for (const id of modelForms)
+      updateModelFields(id, { model: "", effort: "", fast: false });
     $("work-detail").hidden = true;
     $("session-detail").hidden = true;
     for (const id of [
@@ -130,7 +136,7 @@ function showSignedIn(value) {
   }
 }
 
-async function openPage(next) {
+async function openPage(next, refresh = false) {
   if (next !== page) {
     closeWorkStream();
     closeSessionStream();
@@ -146,7 +152,12 @@ async function openPage(next) {
     section.hidden = section.id !== next;
   for (const tab of document.querySelectorAll("[data-page]"))
     tab.setAttribute("aria-pressed", String(tab.dataset.page === next));
-  await pages[next]();
+  await Promise.all([
+    pages[next](),
+    modelPages.includes(next) && (refresh || modelMachines === undefined)
+      ? loadMachines()
+      : undefined,
+  ]);
 }
 
 function renderList(id, entries, empty, render) {
@@ -165,8 +176,148 @@ function row(title, detail, ...buttons) {
   return item;
 }
 
+function modelFields(id) {
+  const fields = $(id).elements;
+  const group = id === "group";
+  return {
+    agent: fields.namedItem(group ? "defaultAgent" : "agent"),
+    model: fields.namedItem(group ? "defaultModel" : "model"),
+    effort: fields.namedItem(group ? "defaultEffort" : "effort"),
+    fast: fields.namedItem(group ? "defaultFast" : "fast"),
+    machine: fields.namedItem("machine"),
+  };
+}
+
+function replaceOptions(select, entries, value, defaultLabel = "預設") {
+  const options = [
+    new Option(defaultLabel, ""),
+    ...entries.map(([id, label]) => new Option(label, id)),
+  ];
+  if (value && !entries.some(([id]) => id === value))
+    options.push(new Option(`${value}（目前設定）`, value));
+  select.replaceChildren(...options);
+  select.value = value;
+}
+
+function modelLabel(model) {
+  const name =
+    model.name === model.id ? model.id : `${model.name} (${model.id})`;
+  return [name, model.isDefault && "預設", model.supportsFast && "Fast"]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function updateModelFields(id, selected = {}) {
+  const fields = modelFields(id);
+  const { agent, machine } = fields;
+  const model = selected.model ?? fields.model.value;
+  let effort = selected.effort ?? fields.effort.value;
+  const capabilities = (modelMachines ?? [])
+    .filter(
+      (entry) =>
+        entry.online &&
+        (!machine?.value.trim() || entry.name === machine.value.trim()),
+    )
+    .flatMap((entry) => {
+      const capability = entry.capabilities[agent.value];
+      return capability ? [capability] : [];
+    });
+  const options = new Map();
+  for (const capability of capabilities) {
+    if (capability.modelCatalog?.length) {
+      for (const entry of capability.modelCatalog) {
+        const previous = options.get(entry.id);
+        options.set(entry.id, {
+          ...entry,
+          isDefault: previous?.isDefault || entry.isDefault,
+          supportsFast: previous?.supportsFast || entry.supportsFast,
+        });
+      }
+    } else {
+      for (const id of capability.models ?? [])
+        if (!options.has(id)) options.set(id, { id, name: id });
+    }
+  }
+  const defaults = [...options.values()].filter(({ isDefault }) => isDefault);
+  const defaultLabel =
+    defaults.length === 1
+      ? `預設（${modelLabel({ ...defaults[0], isDefault: false })}）`
+      : "預設";
+  replaceOptions(
+    fields.model,
+    [...options.values()]
+      .filter(({ id }) => id !== "default")
+      .map((entry) => [entry.id, modelLabel(entry)]),
+    model,
+    defaultLabel,
+  );
+
+  const available = new Set();
+  const modelSupport = capabilities.flatMap((capability) => {
+    const catalog = capability.modelCatalog;
+    const option = catalog?.find((entry) =>
+      model ? entry.id === model : entry.isDefault,
+    );
+    if (
+      model &&
+      (catalog?.length
+        ? !option
+        : capability.models && !capability.models.includes(model))
+    )
+      return [];
+    const levels =
+      option?.efforts ??
+      (capability.effort === false ? [] : ["off", "low", "medium", "high"]);
+    for (const level of levels) available.add(level);
+    return [
+      {
+        levels,
+        fast: option ? option.supportsFast === true : capability.fast === true,
+      },
+    ];
+  });
+  if (selected.clearUnsupportedEffort && !available.has(effort)) effort = "";
+  replaceOptions(
+    fields.effort,
+    ["off", "low", "medium", "high", "xhigh", "max", "ultra"]
+      .filter((level) => available.has(level))
+      .map((level) => [level, level]),
+    effort,
+  );
+  if (fields.fast) {
+    const supportsFast = modelSupport.some(
+      (option) => option.fast && (!effort || option.levels.includes(effort)),
+    );
+    fields.fast.checked =
+      supportsFast && (selected.fast ?? fields.fast.checked);
+    fields.fast.disabled = !supportsFast;
+    const note = $(id).querySelector("[data-fast-note]");
+    note.hidden = supportsFast;
+    note.textContent = supportsFast
+      ? ""
+      : modelSupport.some((option) => option.fast)
+        ? "目前的模型與 Effort 組合不支援 Fast。"
+        : "目前的模型不支援 Fast。";
+  }
+}
+for (const id of modelForms) {
+  $(id).addEventListener("change", ({ target }) => {
+    const fields = modelFields(id);
+    if (target === fields.agent)
+      updateModelFields(id, { model: "", effort: "", fast: false });
+    else if ([fields.model, fields.effort, fields.machine].includes(target))
+      updateModelFields(id, {
+        clearUnsupportedEffort: target === fields.model,
+      });
+  });
+}
+
 async function loadMachines() {
+  const version = sessionVersion;
   const { machines } = await api("/machines");
+  if (version !== sessionVersion) return;
+  modelMachines = machines;
+  for (const id of modelForms) updateModelFields(id);
   renderList("machine-list", machines, "目前沒有已登錄的機器。", (machine) => {
     const card = node("article", undefined, "panel");
     const summary = node("div", undefined, "heading");
@@ -194,6 +345,13 @@ async function loadMachines() {
         capabilities.pausableApproval && "支援暫停核准",
         capabilities.web && "支援網路",
         capabilities.effort && "可調 Effort",
+        capabilities.modelCatalog &&
+          `${capabilities.modelCatalog.length} 個模型`,
+        (capabilities.fast ||
+          capabilities.modelCatalog?.some(
+            ({ supportsFast }) => supportsFast,
+          )) &&
+          "支援 Fast",
       ].filter(Boolean);
       const details = node("details");
       details.append(
@@ -378,6 +536,7 @@ function renderTrace(trace, failed) {
   summaryParts.push(trace.agent);
   if (trace.model) summaryParts.push(trace.model);
   if (trace.effort) summaryParts.push(`effort=${trace.effort}`);
+  if (trace.fast === true) summaryParts.push("fast");
   summaryParts.push(formatDuration(trace.durationMs));
   summaryParts.push(
     trace.calls.length > 0 ? `${trace.calls.length} 次工具呼叫` : "無工具呼叫",
@@ -397,6 +556,7 @@ function renderTrace(trace, failed) {
     `Agent：${trace.agent}`,
     trace.model && `Model：${trace.model}`,
     trace.effort && `Effort：${trace.effort}`,
+    trace.fast === true && "Fast：開啟",
     `Mode：${trace.mode}`,
     trace.machine && `機器：${trace.machine}`,
     `耗時：${formatDuration(trace.durationMs)}`,
@@ -469,8 +629,12 @@ async function openSession(session) {
   $("session-detail").hidden = false;
   $("messages").replaceChildren();
   $("switch-session").hidden = !session.active;
-  for (const key of ["agent", "model", "effort"])
-    $("switch-session").elements.namedItem(key).value = session[key] ?? "";
+  modelFields("switch-session").agent.value = session.agent;
+  updateModelFields("switch-session", {
+    model: session.model ?? "",
+    effort: session.effort ?? "",
+    fast: session.fast === true,
+  });
 
   let pending = false;
   let revision = 0;
@@ -549,7 +713,18 @@ async function loadTelegram() {
       `${group.bot} · ${group.chatId} · ${group.trigger} · ${group.defaultAgent}`,
       button("編輯", () => {
         for (const field of $("group").elements)
-          if (field.name) field.value = group[field.name] ?? "";
+          if (
+            field.name &&
+            !["defaultModel", "defaultEffort", "defaultFast"].includes(
+              field.name,
+            )
+          )
+            field.value = group[field.name] ?? "";
+        updateModelFields("group", {
+          model: group.defaultModel ?? "",
+          effort: group.defaultEffort ?? "",
+          fast: group.defaultFast === true,
+        });
         $("group").elements.namedItem("bot").focus();
       }),
       button(
@@ -591,7 +766,7 @@ for (const tab of document.querySelectorAll("[data-page]"))
 for (const refresh of document.querySelectorAll("[data-refresh]"))
   refresh.addEventListener(
     "click",
-    action(() => pages[page]()),
+    action(() => openPage(page, true)),
   );
 
 form("login", async ({ password }) => {
@@ -616,6 +791,7 @@ form("dispatch", async (fields) => {
     ),
   );
   $("dispatch").reset();
+  updateModelFields("dispatch");
   await loadWorks();
   await openWork(work.id);
 });
@@ -625,13 +801,14 @@ $("stop-work").addEventListener(
     if (workId) await api(`/works/${workId}/stop`, "POST");
   }),
 );
-form("switch-session", async ({ agent, model, effort }) => {
+form("switch-session", async ({ agent, model, effort, fast }) => {
   if (!selectedSession) return;
   const { session } = await api("/sessions/switch", "POST", {
     scope: selectedSession.scope,
     agent,
     model: model || null,
     effort: effort || null,
+    fast: fast === "on",
   });
   await loadSessions();
   await openSession(session);
@@ -664,16 +841,25 @@ form("pair", async (fields) => {
 });
 form(
   "group",
-  async ({ title, defaultModel, defaultEffort, machine, ...fields }) => {
+  async ({
+    title,
+    defaultModel,
+    defaultEffort,
+    defaultFast,
+    machine,
+    ...fields
+  }) => {
     await api("/groups", "POST", {
       channel: "telegram",
       ...fields,
       title: title || undefined,
       defaultModel: defaultModel || null,
       defaultEffort: defaultEffort || null,
+      defaultFast: defaultFast === "on",
       machine: machine || null,
     });
     $("group").reset();
+    updateModelFields("group");
     await loadTelegram();
   },
 );

@@ -105,8 +105,9 @@ async function run(script: string, ...args: string[]) {
 
 async function until<T>(
   read: () => T | undefined | Promise<T | undefined>,
+  timeout = 4_000,
 ): Promise<T> {
-  const deadline = AbortSignal.timeout(4_000);
+  const deadline = AbortSignal.timeout(timeout);
   while (!deadline.aborted) {
     const value = await read();
     if (value !== undefined) return value;
@@ -127,6 +128,7 @@ function fakeBot() {
   const callbacks: { id: string; text: string }[] = [];
   const cleared: number[] = [];
   const sends: number[] = [];
+  const typing: string[] = [];
   const registeredCommands: { command: string; description: string }[][] = [];
   let confirmed = 0;
   let throttle = false;
@@ -207,6 +209,13 @@ function fakeBot() {
           }
           return Response.json({ ok: true, result: { message_id: id } });
         }
+        case "sendChatAction": {
+          const { chat_id } = z
+            .object({ chat_id: TextOrNumber, action: z.literal("typing") })
+            .parse(input);
+          typing.push(String(chat_id));
+          return Response.json({ ok: true, result: true });
+        }
         case "editMessageReplyMarkup": {
           const data = z
             .object({ message_id: z.int(), reply_markup: Markup })
@@ -241,6 +250,7 @@ function fakeBot() {
     callbacks,
     cleared,
     sends,
+    typing,
     registeredCommands,
     failSetCommands() {
       failCommands = true;
@@ -684,7 +694,7 @@ test("real delos and motu drive Telegram pairing, decisions, approval and replay
     );
     api.message("/help");
     const help = await find("/work [--agent");
-    api.message("/work --effort max demo invalid");
+    api.message("/work --effort highest demo invalid");
     await find("/work [--agent", help.id);
 
     api.message("/work --agent gemini demo disabled");
@@ -1007,18 +1017,22 @@ test("Telegram routes private Archon and allowlisted group chat through real del
     hasMcp: boolean;
     model?: string;
     effort?: string;
+    fast?: boolean | undefined;
   }[] = [];
   let nativeCount = 0;
+  const releaseReply = Promise.withResolvers<void>();
+  const releaseDisconnect = Promise.withResolvers<void>();
   const chatAdapter =
     (agent: Agent): ChatAdapterFactory =>
     (settings) => {
       const native = ++nativeCount;
       return {
-        async run({ text, model, effort }) {
+        async run({ text, model, effort, fast }) {
           observed.push({
             agent,
             native,
             text,
+            fast,
             hasMcp: settings.archonMcp !== undefined,
             ...(model === undefined ? {} : { model }),
             ...(effort === undefined ? {} : { effort }),
@@ -1030,6 +1044,11 @@ test("Telegram routes private Archon and allowlisted group chat through real del
             expect(settings.archonMcp).toBeUndefined();
           else expect(settings.archonMcp).toBeDefined();
 
+          if (text === "typing reply") {
+            await releaseReply.promise;
+            return "typing 已完成";
+          }
+          if (text === "typing disconnect") await releaseDisconnect.promise;
           if (text === "fail for this chat")
             throw new Error("synthetic backend failure");
           if (text === "send a long reply") return "x".repeat(4200);
@@ -1090,7 +1109,19 @@ test("Telegram routes private Archon and allowlisted group chat through real del
         },
       },
       codex: {
-        capabilities: codexCapabilities,
+        capabilities: {
+          ...codexCapabilities,
+          modelCatalog: [
+            {
+              id: "fixture-chat",
+              name: "Fixture Chat",
+              isDefault: true,
+              efforts: ["low", "ultra"],
+              supportsFast: true,
+            },
+          ],
+          fast: true,
+        },
         create({ worktree }) {
           return {
             exited: new Promise<void>(() => {}),
@@ -1194,16 +1225,63 @@ test("Telegram routes private Archon and allowlisted group chat through real del
     expect(observed).toHaveLength(turns);
   }
 
+  const providerMenu = await say("/provider", "選擇供應商");
+  expect(providerMenu.markup?.inline_keyboard?.flat()).toContainEqual({
+    text: "✓ claude（預設）",
+    callback_data: "cp:claude",
+  });
   expect((await say("私訊前情", "claude 回覆")).account).toBe(String(account));
   expect(observed.at(-1)?.hasMcp).toBe(true);
   const firstSession = await say("/session", "Archon");
   await say("/provider codex", "Agent　codex");
-  await say("/model fixture-chat", "Model　fixture-chat");
+  const modelMenu = await say("/model", "選擇模型");
+  expect(modelMenu.markup?.inline_keyboard?.flat()).toContainEqual({
+    text: "Fixture Chat (fixture-chat)（預設）",
+    callback_data: "cm:fixture-chat",
+  });
+  const selectedModel = api.button(modelMenu.id, "cm:fixture-chat");
+  expect(
+    await until(() => api.callbacks.find(({ id }) => id === selectedModel)),
+  ).toMatchObject({ text: "已套用設定。" });
+  await until(() => (api.cleared.includes(modelMenu.id) ? true : undefined));
+  expect(
+    await until(() =>
+      api.sent.find(
+        ({ id, text }) =>
+          id > modelMenu.id && text.includes("Model　fixture-chat"),
+      ),
+    ),
+  ).toBeDefined();
+
+  const effortMenu = await say("/effort", "選擇 effort");
+  expect(
+    effortMenu.markup?.inline_keyboard
+      ?.flat()
+      .map(({ callback_data }) => callback_data),
+  ).toEqual(["ce:default", "ce:low", "ce:ultra"]);
   await say("/effort low", "Effort　low");
+  const fastMenu = await say("/fast", "快速模式");
+  expect(
+    fastMenu.markup?.inline_keyboard
+      ?.flat()
+      .map(({ callback_data }) => callback_data),
+  ).toEqual(["cf:1", "cf:0"]);
+  const enabled = api.button(fastMenu.id, "cf:1");
+  expect(
+    await until(() => api.callbacks.find(({ id }) => id === enabled)),
+  ).toMatchObject({ text: "已套用設定。" });
+  expect(
+    await until(() =>
+      api.sent.find(
+        ({ id, text }) => id > fastMenu.id && text.includes("Fast　開啟"),
+      ),
+    ),
+  ).toBeDefined();
   await say("繼續聊", "codex 回覆");
   expect(observed.at(-1)).toMatchObject({
     model: "fixture-chat",
     effort: "low",
+    fast: true,
   });
   expect(observed.at(-1)?.text).toContain("私訊前情");
   expect(observed.at(-1)?.text).toContain("claude 回覆");
@@ -1213,6 +1291,7 @@ test("Telegram routes private Archon and allowlisted group chat through real del
     native: codexNative,
     text: "同一個對話",
   });
+  await say("/fast default", "Fast　關閉");
   await say("/model default", "Model　預設");
   await say("/effort default", "Effort　預設");
   expect((await say("/new", "Archon")).text.split("（")[0]).not.toBe(
@@ -1274,6 +1353,17 @@ test("Telegram routes private Archon and allowlisted group chat through real del
   await quiet("@fixture_bot 沒有 entity", guestGroup);
   await quiet("回覆其他人", { ...guestGroup, reply: 5, replyFrom: account });
   await quiet("/provider@other_bot gemini", ownerGroup);
+  const groupMenu = await say("/provider", "選擇供應商", ownerGroup);
+  const unboundSetting = api.button(groupMenu.id, "cp:codex", guestGroup);
+  expect(
+    await until(() => api.callbacks.find(({ id }) => id === unboundSetting)),
+  ).toMatchObject({ text: "此帳號未綁定。" });
+  expect(api.cleared).not.toContain(groupMenu.id);
+  const allowedSetting = api.button(groupMenu.id, "cp:claude", ownerGroup);
+  expect(
+    await until(() => api.callbacks.find(({ id }) => id === allowedSetting)),
+  ).toMatchObject({ text: "已套用設定。" });
+  await until(() => (api.cleared.includes(groupMenu.id) ? true : undefined));
   const mentionReply = await say("@Fixture_Bot 問候", "claude 回覆", {
     ...guestGroup,
     entities: [mention],
@@ -1330,6 +1420,7 @@ test("Telegram routes private Archon and allowlisted group chat through real del
   );
   expect(groupShow.account).toBe(String(guestGroup.chat));
   expect(groupShow.text).not.toContain("Fixture approval");
+  const blockedGroup = api.button(groupApproval.id, "a:deny", ownerGroup);
   const groupAnswered = api.button(groupApproval.id, "a:deny");
   expect(
     await until(() => api.callbacks.find(({ id }) => id === groupAnswered)),
@@ -1338,6 +1429,7 @@ test("Telegram routes private Archon and allowlisted group chat through real del
     api.sent.find(({ text }) => text.includes(`工作 ${prefix} 已完成`)),
   );
   expect(groupFinished.account).toBe(String(account));
+  expect(api.callbacks.find(({ id }) => id === blockedGroup)).toBeUndefined();
 
   expect(
     await cliCommand(
@@ -1358,9 +1450,36 @@ test("Telegram routes private Archon and allowlisted group chat through real del
   expect(
     api.sent.filter(
       ({ account: id, markup }) =>
-        id === String(guestGroup.chat) && markup !== undefined,
+        id === String(guestGroup.chat) &&
+        markup?.inline_keyboard
+          ?.flat()
+          .some(({ callback_data }) => /^(?:a|d):/.test(callback_data)),
     ),
   ).toEqual([]);
+  try {
+    const first = api.typing.length;
+    api.message("typing reply");
+    await until(() => (api.typing.length > first ? true : undefined));
+    await until(
+      () => (api.typing.length > first + 1 ? true : undefined),
+      5_000,
+    );
+    expect(api.typing.slice(first)).toEqual([String(account), String(account)]);
+    releaseReply.resolve();
+    await until(() => api.sent.find(({ text }) => text === "typing 已完成"));
+    await Bun.sleep(4_200);
+    expect(api.typing).toHaveLength(first + 2);
+
+    const second = api.typing.length;
+    api.message("typing disconnect");
+    await until(() => (api.typing.length > second ? true : undefined));
+    await delos[Symbol.asyncDispose]();
+    await Bun.sleep(4_200);
+    expect(api.typing).toHaveLength(second + 1);
+  } finally {
+    releaseReply.resolve();
+    releaseDisconnect.resolve();
+  }
   expect(api.registeredCommands).toEqual([[...botCommands]]);
 }, 20_000);
 

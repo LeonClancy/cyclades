@@ -162,6 +162,7 @@ export function createMotuChats(
         text: formatChatPrompt(params.text, params.handoff),
         model: model ?? config?.model,
         effort: effort ?? config?.effort,
+        fast: params.fast,
         signal,
         onCall,
       });
@@ -175,6 +176,7 @@ export function createMotuChats(
         agent,
         ...(resolvedModel === undefined ? {} : { model: resolvedModel }),
         ...(resolvedEffort === undefined ? {} : { effort: resolvedEffort }),
+        ...(params.fast === true ? { fast: true } : {}),
         mode,
         machine: settings.name,
         ...(handoffCount === undefined ? {} : { handoffCount }),
@@ -197,6 +199,7 @@ export function createMotuChats(
         agent,
         ...(resolvedModel === undefined ? {} : { model: resolvedModel }),
         ...(resolvedEffort === undefined ? {} : { effort: resolvedEffort }),
+        ...(params.fast === true ? { fast: true } : {}),
         mode,
         machine: settings.name,
         ...(handoffCount === undefined ? {} : { handoffCount }),

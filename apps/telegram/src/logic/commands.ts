@@ -11,6 +11,8 @@ export type BotCommand = {
   readonly description: string;
 };
 
+export type ChatMenuKind = "provider" | "model" | "effort" | "fast";
+
 export const botCommands: readonly BotCommand[] = [
   { command: "new", description: "開啟新的聊天" },
   { command: "session", description: "查看目前聊天設定" },
@@ -18,8 +20,9 @@ export const botCommands: readonly BotCommand[] = [
   { command: "model", description: "切換模型或設回 default" },
   {
     command: "effort",
-    description: "調整 effort（off / low / medium / high / default）",
+    description: "調整 effort 或開啟選單",
   },
+  { command: "fast", description: "切換快速模式（on / off）" },
   { command: "work", description: "派工到指定 repo" },
   { command: "works", description: "列出所有工作" },
   { command: "show", description: "查看指定工作詳情" },
@@ -81,11 +84,13 @@ export function parseCommand(text: string) {
     case "/work":
       return parseWork(args) ?? { type: "help" as const };
     case "/provider": {
+      if (args === "") return { type: "menu", kind: "provider" } as const;
       const agent = AgentSchema.safeParse(args);
       if (agent.success) return { type: "switch", agent: agent.data } as const;
       break;
     }
     case "/model": {
+      if (args === "") return { type: "menu", kind: "model" } as const;
       const model = ModelNameSchema.nullable().safeParse(
         args === "default" ? null : args,
       );
@@ -93,6 +98,7 @@ export function parseCommand(text: string) {
       break;
     }
     case "/effort": {
+      if (args === "") return { type: "menu", kind: "effort" } as const;
       const effort = EffortSchema.nullable().safeParse(
         args === "default" ? null : args,
       );
@@ -100,6 +106,11 @@ export function parseCommand(text: string) {
         return { type: "switch", effort: effort.data } as const;
       break;
     }
+    case "/fast":
+      if (args === "") return { type: "menu", kind: "fast" } as const;
+      if (args === "on" || args === "off" || args === "default")
+        return { type: "switch", fast: args === "on" } as const;
+      break;
     case "/show":
     case "/stop":
       if (/^[a-f0-9-]{8,36}$/i.test(args)) {

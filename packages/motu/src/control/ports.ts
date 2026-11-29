@@ -131,7 +131,14 @@ export type ChatSessionSettings = Pick<
   allowWeb: boolean;
   archonMcp: ArchonMcpEndpoint | undefined;
 };
+export type ProbeSettings = Pick<
+  ChatSessionSettings,
+  "cwd" | "environment" | "binaryPath" | "configDir"
+> & {
+  signal: AbortSignal;
+};
 export type ChatTurn = AgentOptions & {
+  fast?: boolean | undefined;
   text: string;
   signal: AbortSignal;
   onCall?: (call: ChatToolCall) => void;

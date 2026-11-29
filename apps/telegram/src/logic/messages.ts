@@ -1,11 +1,14 @@
-import type {
-  ChatSession,
-  Machine,
-  PublishedEvent,
-  Result,
-  Work,
+import {
+  type Agent,
+  AgentSchema,
+  type ChatSession,
+  type Machine,
+  type PublishedEvent,
+  type Result,
+  type Work,
 } from "@cyclades/contract";
-import { approvalButton, decisionButton } from "./callback";
+import { approvalButton, decisionButton, settingButton } from "./callback";
+import type { ChatMenuKind } from "./commands";
 
 export type Markup =
   | { inline_keyboard: { text: string; callback_data: string }[][] }
@@ -30,11 +33,13 @@ const failureReasons = {
 
 export const help = [
   "/pair <配對碼>",
-  "/work [--agent claude|codex|gemini] [--model <名稱>] [--effort off|low|medium|high] [--web] <repo> <提示>",
+  "/work [--agent claude|codex|gemini] [--model <名稱>] [--effort off|low|medium|high|xhigh|max|ultra] [--web] <repo> <提示>",
   "/new 開啟新的聊天",
-  "/provider <claude|codex|gemini>",
-  "/model <名稱|default>",
-  "/effort <off|low|medium|high|default>",
+  "/provider [claude|codex|gemini]",
+  "/model [名稱|default]",
+  "/effort [off|low|medium|high|xhigh|max|ultra|default]",
+  "/fast [on|off|default]",
+  "/provider、/model、/effort、/fast 不帶參數可開啟按鈕選單。",
   "/session 查看聊天設定",
   "/works",
   "/show <工作 ID>",
@@ -50,7 +55,117 @@ export function sessionSummary(session: ChatSession): string {
     `Agent　${session.agent}`,
     `Model　${session.model ?? "預設"}`,
     `Effort　${session.effort ?? "預設"}`,
+    `Fast　${session.fast ? "開啟" : "關閉"}`,
   ].join("\n");
+}
+
+export function chatMenu(
+  kind: ChatMenuKind,
+  settings: Pick<
+    ChatSession,
+    "agent" | "model" | "effort" | "fast" | "machineId"
+  >,
+  machines: Machine[],
+  pinned: string | null,
+  defaultAgent: Agent,
+): EventMessage {
+  const { agent, model, effort, fast, machineId } = settings;
+  const online = machines.filter(
+    (machine) => machine.online && (pinned === null || machine.name === pinned),
+  );
+  const inline_keyboard: { text: string; callback_data: string }[][] = [];
+  const hints: string[] = [];
+  function option(value: string, label: string, selected: boolean) {
+    const callback_data = settingButton(kind, value);
+    if (callback_data === undefined) {
+      hints.push(
+        `${selected ? "（使用中）" : ""}${label}：請用 /model ${value}`,
+      );
+      return;
+    }
+    inline_keyboard.push([
+      {
+        text: `${selected ? "✓ " : ""}${clean(label)}`
+          .slice(0, 128)
+          .toWellFormed(),
+        callback_data,
+      },
+    ]);
+  }
+  const supported = online.filter(
+    (machine) => machine.capabilities[agent] !== undefined,
+  );
+  const machine =
+    supported.find(({ id }) => id === machineId) ??
+    supported.find(({ capabilities }) => {
+      const capability = capabilities[agent];
+      if (model === null) return true;
+      return capability?.modelCatalog?.length
+        ? capability.modelCatalog.some(({ id }) => id === model)
+        : capability?.models?.includes(model) !== false;
+    });
+  const capability = machine?.capabilities[agent];
+  const catalog = capability?.modelCatalog;
+  const current = catalog?.find((entry) =>
+    model === null ? entry.isDefault === true : entry.id === model,
+  );
+  let title: string;
+  if (kind === "provider") {
+    title = "選擇供應商";
+    for (const provider of AgentSchema.options)
+      if (
+        online.some(({ capabilities }) => capabilities[provider] !== undefined)
+      )
+        option(
+          provider,
+          provider === defaultAgent ? `${provider}（預設）` : provider,
+          provider === agent,
+        );
+  } else if (kind === "model") {
+    title = "選擇模型";
+    option("default", "預設", model === null);
+    const entries = catalog?.length
+      ? catalog
+      : (capability?.models ?? []).map((id) => ({
+          id,
+          name: id,
+          isDefault: false,
+        }));
+    for (const entry of entries) {
+      if (entry.id === "default") continue;
+      const name =
+        entry.name === entry.id ? entry.id : `${entry.name} (${entry.id})`;
+      option(
+        entry.id,
+        `${name}${entry.isDefault ? "（預設）" : ""}`,
+        entry.id === model,
+      );
+    }
+    if (entries.length === 0)
+      hints.push("目前沒有可顯示的模型目錄，可用 /model <名稱> 指定。");
+  } else if (kind === "effort") {
+    title = "選擇 effort";
+    option("default", "預設", effort === null);
+    const levels =
+      current?.efforts ??
+      (capability?.effort === true ? ["off", "low", "medium", "high"] : []);
+    for (const level of levels) option(level, level, level === effort);
+  } else {
+    title = "快速模式";
+    const available =
+      current === undefined
+        ? capability?.fast === true
+        : current.supportsFast === true;
+    if (available) option("1", "開啟", fast);
+    else hints.push("目前的模型不支援快速模式。");
+    if (available || fast) option("0", "關閉（預設）", !fast);
+  }
+  if (inline_keyboard.length === 0 && hints.length === 0)
+    hints.push("目前沒有上線的供應商。");
+  return {
+    text: boundedText([title, ...hints].join("\n")),
+    ...(inline_keyboard.length === 0 ? {} : { markup: { inline_keyboard } }),
+  };
 }
 
 export function chatError(
@@ -62,7 +177,7 @@ export function chatError(
     case "notFound":
       return "目前沒有聊天。請先傳訊息或用 /new 開啟聊天。";
     case "invalid":
-      return "目前沒有相容的聊天設定。請確認供應商、模型或 effort。";
+      return "目前沒有相容的聊天設定。請確認供應商、模型、effort 或快速模式。";
     default:
       return "聊天暫時無法完成，請稍後再試。";
   }

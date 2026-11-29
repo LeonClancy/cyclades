@@ -100,6 +100,9 @@ export const telegramGroups = sqliteTable(
     defaultAgent: text("default_agent").notNull(),
     defaultModel: text("default_model"),
     defaultEffort: text("default_effort"),
+    defaultFast: integer("default_fast", { mode: "boolean" })
+      .default(sql`0`)
+      .notNull(),
     machine: text(),
   },
   (table) => [
@@ -118,6 +121,7 @@ export const chatSessions = sqliteTable(
     agent: text().notNull(),
     model: text(),
     effort: text(),
+    fast: integer({ mode: "boolean" }).default(sql`0`).notNull(),
     machine: text(),
     machineId: text("machine_id").references(() => machines.id),
     mode: text().notNull(),

@@ -26,6 +26,7 @@ type Method =
   | "setMyCommands"
   | "getUpdates"
   | "sendMessage"
+  | "sendChatAction"
   | "editMessageReplyMarkup"
   | "answerCallbackQuery";
 
@@ -127,6 +128,14 @@ export async function openBotApi(
         MessageSchema,
       );
       return message.message_id;
+    },
+    async sendTyping(chatId, signal) {
+      await call(
+        "sendChatAction",
+        { chat_id: chatId, action: "typing" },
+        z.literal(true),
+        signal,
+      );
     },
     async clearButtons(chatId, messageId) {
       await call(

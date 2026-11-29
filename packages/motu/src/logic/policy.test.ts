@@ -262,19 +262,29 @@ test("untrusted repo filtering matches agent configuration paths even for a dire
   expect(untrustedAgentFiles(true, paths)).toEqual([]);
 });
 
-test("Claude effort maps off to disabled thinking and preserves supported effort levels", () => {
+test("Claude effort maps off to disabled thinking and rejects unsupported ultra", () => {
   expect(claudeEffortOptions(undefined)).toEqual({});
   expect(claudeEffortOptions("off")).toEqual({
     thinking: { type: "disabled" },
   });
-  for (const effort of ["low", "medium", "high"] as const)
+  for (const effort of ["low", "medium", "high", "xhigh", "max"] as const)
     expect(claudeEffortOptions(effort)).toEqual({ effort });
+  expect(() => claudeEffortOptions("ultra")).toThrow(
+    "Claude does not support ultra effort.",
+  );
 });
 
 test("Codex effort uses none for off and preserves the supported levels", () => {
   expect(codexEffort(undefined)).toBeUndefined();
   expect(codexEffort("off")).toBe("none");
-  for (const effort of ["low", "medium", "high"] as const)
+  for (const effort of [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+  ] as const)
     expect(codexEffort(effort)).toBe(effort);
 });
 

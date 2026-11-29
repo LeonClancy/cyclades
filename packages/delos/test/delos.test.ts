@@ -1038,8 +1038,20 @@ test("allowlisted groups accept guests, enforce owner controls and hand off acro
     ...registration,
     repos: [],
     capabilities: {
-      claude,
-      codex: { ...claude, effort: true, models: ["test-model"] },
+      claude: { ...claude, fast: true },
+      codex: {
+        ...claude,
+        effort: true,
+        modelCatalog: [
+          {
+            id: "test-model",
+            name: "Test Model",
+            efforts: ["high"],
+            supportsFast: true,
+          },
+          { id: "standard", name: "Standard", isDefault: true, efforts: [] },
+        ],
+      },
     },
   });
   await ready(motu);
@@ -1073,11 +1085,15 @@ test("allowlisted groups accept guests, enforce owner controls and hand off acro
       ...group,
       trigger: "mention",
       defaultAgent: "claude",
+      defaultFast: true,
     }),
   ).toMatchObject({ ok: true });
   expect(await telegram.request({ type: "listGroups" })).toMatchObject({
     ok: true,
-    value: { type: "groups", groups: [{ ...group, trigger: "mention" }] },
+    value: {
+      type: "groups",
+      groups: [{ ...group, trigger: "mention", defaultFast: true }],
+    },
   });
   expect(await other.request({ type: "listGroups" })).toMatchObject({
     ok: true,
@@ -1132,6 +1148,7 @@ test("allowlisted groups accept guests, enforce owner controls and hand off acro
   });
   expect(first).toMatchObject({
     agent: "claude",
+    fast: true,
     mode: "chat",
     text: "Ada: Hello",
     resetNativeSession: true,
@@ -1192,12 +1209,23 @@ test("allowlisted groups accept guests, enforce owner controls and hand off acro
         agent: "codex",
         model: "test-model",
         effort: "high",
+        fast: false,
       },
     },
   });
   expect(ExecChatCommandSchema.parse(await motu.next())).toMatchObject({
     method: "exec.chatStop",
     params: { sessionId },
+  });
+  const fastSwitch = {
+    type: "chatSwitch",
+    scope,
+    actor: owner,
+    fast: true,
+  } as const;
+  expect(await telegram.request(fastSwitch)).toMatchObject({
+    ok: true,
+    value: { type: "chatSession", session: { fast: true } },
   });
   expect(await telegram.request({ ...say, text: "Continue" })).toMatchObject({
     ok: true,
@@ -1208,6 +1236,7 @@ test("allowlisted groups accept guests, enforce owner controls and hand off acro
     agent: "codex",
     model: "test-model",
     effort: "high",
+    fast: true,
     resetNativeSession: true,
     handoff: [
       { role: "user", speaker: "Ada", text: "Hello" },
@@ -1229,7 +1258,11 @@ test("allowlisted groups accept guests, enforce owner controls and hand off acro
     ok: true,
     value: {
       type: "chatSession",
-      session: { id: expect.not.stringContaining(sessionId), active: true },
+      session: {
+        id: expect.not.stringContaining(sessionId),
+        active: true,
+        fast: true,
+      },
     },
   });
   expect(ExecChatCommandSchema.parse(await motu.next())).toMatchObject({
@@ -1242,18 +1275,24 @@ test("allowlisted groups accept guests, enforce owner controls and hand off acro
     turnId: second.turnId,
     error: "interrupted",
   });
-  expect(
-    await telegram.request({
-      type: "chatSwitch",
-      scope,
-      actor: owner,
-      model: null,
-      effort: null,
-      machine: null,
-    }),
-  ).toMatchObject({
+  const changeModel = {
+    type: "chatSwitch",
+    scope,
+    actor: owner,
+    model: null,
+    effort: null,
+    machine: null,
+  } as const;
+  expect(await telegram.request({ ...changeModel, fast: true })).toMatchObject({
+    ok: false,
+    error: { code: "invalid", message: expect.stringContaining("Fast mode") },
+  });
+  expect(await telegram.request(changeModel)).toMatchObject({
     ok: true,
-    value: { type: "chatSession", session: { model: null, effort: null } },
+    value: {
+      type: "chatSession",
+      session: { model: null, effort: null, fast: false },
+    },
   });
   expect(
     await cli.request({ type: "chatHistory", sessionId, limit: 3 }),
@@ -1268,7 +1307,7 @@ test("allowlisted groups accept guests, enforce owner controls and hand off acro
           role: "assistant",
           text: "interrupted",
           failed: true,
-          trace: { error: "interrupted" },
+          trace: { error: "interrupted", fast: true },
         },
       ],
     },

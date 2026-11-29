@@ -15,6 +15,9 @@ export function untrustedAgentFiles(
 }
 
 export function claudeEffortOptions(effort: Effort | undefined) {
+  // shortcut: Claude SDK 0.3.332 has no ultra effort, remove once the SDK supports it.
+  if (effort === "ultra")
+    throw new Error("Claude does not support ultra effort.");
   if (effort === "off") return { thinking: { type: "disabled" } } as const;
   return effort === undefined ? {} : { effort };
 }

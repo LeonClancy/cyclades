@@ -10,6 +10,7 @@ import {
   WorkIdSchema,
 } from "@cyclades/contract";
 import {
+  agentTarget,
   allows,
   answerTransition,
   canRedeemPairing,
@@ -106,6 +107,83 @@ test("dispatch checks machine ambiguity, online state and repo registration", ()
     ok: false,
     error: { code: "invalid", message: expect.stringContaining("Model") },
   });
+});
+
+test("agent routing uses model catalogs before the legacy model, effort and fast fields", () => {
+  const capability = {
+    auditAllToolCalls: true,
+    pausableApproval: false,
+    steer: true,
+    resume: true,
+    fork: false,
+    structuredOutput: false,
+    contextInjection: true,
+    usage: "none",
+    isolation: "builtin-sandbox",
+    effort: false,
+    fast: true,
+  } as const;
+  const machine: Machine = {
+    id: MachineIdSchema.parse(crypto.randomUUID()),
+    name: "desk",
+    capabilities: {},
+    online: true,
+    repos: [],
+  };
+  const legacy = {
+    ...machine,
+    capabilities: {
+      codex: { ...capability, models: ["legacy"], modelCatalog: [] },
+    },
+  };
+  const catalog: Machine = {
+    ...machine,
+    capabilities: {
+      codex: {
+        ...capability,
+        models: ["legacy"],
+        modelCatalog: [
+          {
+            id: "advanced",
+            name: "Advanced",
+            isDefault: true,
+            efforts: ["ultra"],
+            supportsFast: true,
+          },
+          { id: "standard", name: "Standard", efforts: [] },
+        ],
+      },
+    },
+  };
+  expect(agentTarget(catalog, "codex", "advanced", "ultra", true).ok).toBe(
+    true,
+  );
+  expect(agentTarget(catalog, "codex", undefined, "ultra", true).ok).toBe(true);
+  expect(agentTarget(catalog, "codex", "standard", undefined, false).ok).toBe(
+    true,
+  );
+  expect(agentTarget(catalog, "codex", "legacy")).toMatchObject({
+    ok: false,
+    error: { code: "invalid", message: expect.stringContaining("Model") },
+  });
+  for (const [model, effort] of [
+    [undefined, "max"],
+    ["standard", "high"],
+  ] as const) {
+    expect(agentTarget(catalog, "codex", model, effort)).toMatchObject({
+      ok: false,
+      error: { code: "invalid", message: expect.stringContaining("effort") },
+    });
+  }
+  expect(
+    agentTarget(catalog, "codex", "standard", undefined, true),
+  ).toMatchObject({
+    ok: false,
+    error: { code: "invalid", message: expect.stringContaining("Fast mode") },
+  });
+  expect(agentTarget(legacy, "codex", "legacy", undefined, true).ok).toBe(true);
+  expect(agentTarget(legacy, "codex", "advanced").ok).toBe(false);
+  expect(agentTarget(legacy, "codex", undefined, "ultra").ok).toBe(false);
 });
 
 test("roles can only call their own methods", () => {

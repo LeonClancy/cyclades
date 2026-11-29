@@ -41,8 +41,8 @@
               <label>Repo<input name="repo" required></label>
               <label>機器<input name="machine" placeholder="自動選擇"></label>
               <label>Agent<select name="agent"><option>claude</option><option>codex</option><option>gemini</option></select></label>
-              <label>Model<input name="model" placeholder="預設"></label>
-              <label>Effort<select name="effort"><option value="">預設</option><option>off</option><option>low</option><option>medium</option><option>high</option></select></label>
+              <label>Model<select name="model"><option value="">預設</option></select></label>
+              <label>Effort<select name="effort"><option value="">預設</option></select></label>
             </div>
             <label>工作提示<textarea name="prompt" required rows="3"></textarea></label>
             <button type="submit" class="primary">派工</button>
@@ -66,8 +66,9 @@
               <form id="switch-session">
                 <div class="fields">
                   <label>Agent<select name="agent"><option>claude</option><option>codex</option><option>gemini</option></select></label>
-                  <label>Model<input name="model" placeholder="預設"></label>
-                  <label>Effort<select name="effort"><option value="">預設</option><option>off</option><option>low</option><option>medium</option><option>high</option></select></label>
+                  <label>Model<select name="model"><option value="">預設</option></select></label>
+                  <label>Effort<select name="effort"><option value="">預設</option></select></label>
+                  <div class="fast-control"><label><input type="checkbox" name="fast" aria-describedby="switch-session-fast-note" disabled> Fast</label><small id="switch-session-fast-note" class="muted" data-fast-note>目前的模型不支援 Fast。</small></div>
                 </div>
                 <div class="actions"><button type="submit" class="primary">套用設定</button><button type="button" id="new-session">開新 Session</button></div>
               </form>
@@ -101,8 +102,9 @@
               <label>名稱<input name="title" maxlength="256"></label>
               <label>觸發模式<select name="trigger"><option value="mention">被提及時</option><option value="always">每則訊息</option></select></label>
               <label>Agent<select name="defaultAgent"><option>claude</option><option>codex</option><option>gemini</option></select></label>
-              <label>Model<input name="defaultModel" placeholder="預設"></label>
-              <label>Effort<select name="defaultEffort"><option value="">預設</option><option>off</option><option>low</option><option>medium</option><option>high</option></select></label>
+              <label>Model<select name="defaultModel"><option value="">預設</option></select></label>
+              <label>Effort<select name="defaultEffort"><option value="">預設</option></select></label>
+              <div class="fast-control"><label><input type="checkbox" name="defaultFast" aria-describedby="group-fast-note" disabled> Fast</label><small id="group-fast-note" class="muted" data-fast-note>目前的模型不支援 Fast。</small></div>
               <label>機器<input name="machine" placeholder="自動選擇"></label>
             </div>
             <button type="submit" class="primary">儲存群組</button>

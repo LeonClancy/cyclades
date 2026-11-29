@@ -395,12 +395,12 @@ export function openStore(path: string) {
         .run();
     },
     updateChatSession(
-      { id, agent, model, effort, machineId, updatedAt }: ChatSession,
+      { id, agent, model, effort, fast, machineId, updatedAt }: ChatSession,
       machine: string | null,
     ) {
       database
         .update(chatSessions)
-        .set({ agent, model, effort, machine, machineId, updatedAt })
+        .set({ agent, model, effort, fast, machine, machineId, updatedAt })
         .where(eq(chatSessions.id, id))
         .run();
     },

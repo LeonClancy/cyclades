@@ -332,6 +332,7 @@ export function createDelos(store: Store) {
             agent,
             model: session.model ?? undefined,
             effort: session.effort ?? undefined,
+            fast: session.fast || undefined,
             mode: session.mode,
             durationMs: 0,
             calls: [],
@@ -359,6 +360,7 @@ export function createDelos(store: Store) {
       agent: defaults?.defaultAgent ?? "claude",
       model: defaults?.defaultModel ?? null,
       effort: defaults?.defaultEffort ?? null,
+      fast: defaults?.defaultFast ?? false,
       machineId: null,
       mode: scope.kind === "private" ? "archon" : "chat",
       active: true,
@@ -473,14 +475,35 @@ export function createDelos(store: Store) {
       command.type === "chatSwitch" && command.machine !== undefined
         ? command.machine
         : machine;
-    const target = chatTarget(machines(), pin, session.machineId, {
+    const requestedFast =
+      command.type === "chatSwitch" ? command.fast : undefined;
+    let fast = requestedFast ?? (!changedAgent && session.fast);
+    const onlineMachines = machines();
+    const settings = { agent, model, effort };
+    let target = chatTarget(onlineMachines, pin, session.machineId, {
+      ...settings,
+      fast,
+    });
+    if (
+      !target.ok &&
+      fast &&
+      requestedFast === undefined &&
+      model !== session.model
+    ) {
+      fast = false;
+      target = chatTarget(onlineMachines, pin, session.machineId, settings);
+    }
+    if (!target.ok) return target;
+    const machineId = target.value.id;
+    const next = {
+      ...session,
       agent,
       model,
       effort,
-    });
-    if (!target.ok) return target;
-    const machineId = target.value.id;
-    const next = { ...session, agent, model, effort, machineId, updatedAt };
+      fast,
+      machineId,
+      updatedAt,
+    };
     const resetNativeSession = needsChatHandoff(
       nativeChats.get(session.id),
       next,
@@ -537,6 +560,7 @@ export function createDelos(store: Store) {
       agent,
       model: model ?? undefined,
       effort: effort ?? undefined,
+      fast: next.fast,
       mode: next.mode,
       text:
         scope.kind === "group"
@@ -690,6 +714,7 @@ export function createDelos(store: Store) {
           title: command.title ?? null,
           defaultModel: command.defaultModel ?? null,
           defaultEffort: command.defaultEffort ?? null,
+          defaultFast: command.defaultFast ?? false,
           machine: command.machine ?? null,
         });
         return { ok: true, value: { type: "group", group } };

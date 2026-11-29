@@ -1,10 +1,16 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { type Effort, ModelNameSchema } from "@cyclades/contract";
+import {
+  type Effort,
+  EffortSchema,
+  ModelNameSchema,
+  ModelOptionSchema,
+} from "@cyclades/contract";
 import { z } from "zod";
 import {
   type ChatSession,
   type ChatSessionSettings,
   type ChatTurn,
+  type ProbeSettings,
   type Session,
   type SessionSettings,
   summarizeChatToolInput,
@@ -45,6 +51,92 @@ export const codexCapabilities = {
   effort: true,
   web: false,
 } as const;
+
+const ModelList = z.object({
+  data: z.array(
+    z.object({
+      model: ModelNameSchema,
+      displayName: z.string().min(1),
+      description: z.string().nullish(),
+      hidden: z.boolean().optional(),
+      isDefault: z.boolean().optional(),
+      supportedReasoningEfforts: z
+        .array(z.object({ reasoningEffort: z.unknown() }))
+        .default([]),
+      additionalSpeedTiers: z.array(z.string()).nullish(),
+      serviceTiers: z.array(z.object({ id: z.string() })).nullish(),
+    }),
+  ),
+});
+
+export async function probeCodexCapabilities({
+  cwd,
+  environment,
+  binaryPath,
+  configDir,
+  signal,
+}: ProbeSettings) {
+  signal.throwIfAborted();
+  await using rpc = spawnCodexRpc(
+    [binaryPath ?? "codex", "app-server", "--stdio"],
+    cwd,
+    {
+      ...environment,
+      ...(configDir === undefined ? {} : { CODEX_HOME: configDir }),
+    },
+    ({ id }) => {
+      if (id !== undefined) rpc.reject(id, -32601);
+    },
+    () => {},
+  );
+  await rpc.request(
+    "initialize",
+    {
+      clientInfo: { name: "cyclades", version: "0.1.0" },
+      capabilities: { experimentalApi: true, requestAttestation: false },
+    },
+    Initialized,
+    signal,
+  );
+  rpc.notify("initialized");
+  const { data } = await rpc.request(
+    "model/list",
+    { includeHidden: false, limit: 100 },
+    ModelList,
+    signal,
+  );
+  const modelCatalog = data
+    .filter(({ hidden }) => hidden !== true)
+    .slice(0, 100)
+    .map((item) =>
+      ModelOptionSchema.parse({
+        id: item.model,
+        name: item.displayName.slice(0, 128),
+        description: item.description?.slice(0, 256) || undefined,
+        isDefault: item.isDefault === true,
+        efforts: [
+          ...new Set(
+            item.supportedReasoningEfforts
+              .map(
+                ({ reasoningEffort }) =>
+                  EffortSchema.safeParse(reasoningEffort).data,
+              )
+              .filter((effort) => effort !== undefined),
+          ),
+        ],
+        supportsFast: Boolean(
+          item.additionalSpeedTiers?.includes("fast") ||
+            item.serviceTiers?.some(({ id }) => id === "priority"),
+        ),
+      }),
+    );
+  if (modelCatalog.length === 0) throw new Error("No Codex models found.");
+  return {
+    models: modelCatalog.map(({ id }) => id),
+    modelCatalog,
+    fast: modelCatalog.some(({ supportsFast }) => supportsFast),
+  };
+}
 
 const executionError = { type: "failed", reason: "executionError" } as const;
 const interrupted = { type: "failed", reason: "interrupted" } as const;
@@ -551,7 +643,7 @@ const ChatThread = z.object({
   approvalPolicy: z.literal("never"),
   model: z.string().min(1),
   reasoningEffort: z
-    .enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+    .enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
     .nullish(),
 });
 const ChatMcpItem = z.looseObject({
@@ -821,6 +913,7 @@ export function createCodexChatSession(
           {
             threadId: thread.thread.id,
             model: turn.model ?? thread.model,
+            serviceTier: turn.fast ? "fast" : null,
             effort:
               effortFor(turn.effort) ?? thread.reasoningEffort ?? undefined,
             input: textInput(turn.text),

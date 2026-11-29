@@ -1,6 +1,7 @@
 import {
   type Actor,
   type ChatScope,
+  type ChatTurnId,
   DefaultLimits,
   type EventRecord,
   type RequestId,
@@ -8,6 +9,7 @@ import {
   type TelegramAccount,
   type TelegramChatId,
   TelegramChatIdSchema,
+  type TelegramGroup,
 } from "@cyclades/contract";
 import type { connectDelos, DelosClient } from "@cyclades/delos/client";
 import { parseCallback } from "../logic/callback";
@@ -16,6 +18,7 @@ import {
   awaiting,
   boundedText,
   chatError,
+  chatMenu,
   eventMessage,
   help,
   type Markup,
@@ -26,10 +29,13 @@ import {
 } from "../logic/messages";
 import type { openTelegramStore } from "../store/store";
 
-type Input = { actor: Actor; chatId: TelegramChatId } & (
+type Input = {
+  actor: Actor;
+  chatId: TelegramChatId;
+  chatKind: ChatScope["kind"];
+} & (
   | {
       type: "message";
-      chatKind: ChatScope["kind"];
       text: string;
       speaker: string;
       mentioned: boolean;
@@ -66,6 +72,7 @@ export type BotPort = {
     markup?: Markup,
     replyToMessageId?: number,
   ): Promise<number>;
+  sendTyping(chatId: TelegramChatId, signal?: AbortSignal): Promise<void>;
   clearButtons(chatId: TelegramChatId, messageId: number): Promise<void>;
   answerCallback(id: string, text: string): Promise<void>;
 };
@@ -116,6 +123,40 @@ async function runSession(
   void client.closed.then(() => reconnect.abort());
   const subscriptions = new Map<TelegramAccount, RequestId>();
   let deliveries = Promise.resolve();
+  const typing = new Map<ChatTurnId, AbortController>();
+  let pendingReplies: Set<ChatTurnId> | undefined;
+
+  function startTyping(chatId: TelegramChatId, turnId: ChatTurnId) {
+    if (session.aborted) return;
+    const stop = new AbortController();
+    const signal = AbortSignal.any([
+      session,
+      stop.signal,
+      AbortSignal.timeout(600_000),
+    ]);
+    let sending = false;
+    function refresh() {
+      if (sending || signal.aborted) return;
+      sending = true;
+      void bot
+        .sendTyping(chatId, signal)
+        .catch(() => {})
+        .finally(() => {
+          sending = false;
+        });
+    }
+    const timer = setInterval(refresh, 4_000);
+    typing.set(turnId, stop);
+    signal.addEventListener(
+      "abort",
+      () => {
+        clearInterval(timer);
+        typing.delete(turnId);
+      },
+      { once: true },
+    );
+    refresh();
+  }
 
   function enqueueDelivery(deliver: () => Promise<unknown>, failure: string) {
     deliveries = deliveries
@@ -194,7 +235,14 @@ async function runSession(
   async function handle(input: Input) {
     const { actor, chatId } = input;
     const { account } = actor;
-    const groupChat = input.type === "message" && input.chatKind === "group";
+    const groupChat = input.chatKind === "group";
+    const callback =
+      input.type === "button" ? parseCallback(input.data) : undefined;
+    if (
+      input.type === "button" &&
+      (callback === undefined || (groupChat && callback.type !== "switch"))
+    )
+      return;
     const scope: ChatScope = {
       kind: groupChat ? "group" : "private",
       channel: "telegram",
@@ -203,17 +251,16 @@ async function runSession(
     };
     const command =
       input.type === "message" ? parseCommand(input.text) : undefined;
+    let group: TelegramGroup | undefined;
     if (groupChat) {
       const listed = await client.request(
         { type: "listGroups", channel: scope.channel, bot: scope.bot },
         session,
       );
       if (!listed.ok || listed.value.type !== "groups") return;
-      const group = listed.value.groups.find(
-        (entry) => entry.chatId === chatId,
-      );
+      group = listed.value.groups.find((entry) => entry.chatId === chatId);
       if (group === undefined || command?.type === "pair") return;
-      if (command?.type === "chat") {
+      if (input.type === "message" && command?.type === "chat") {
         if (
           group.trigger === "mention" &&
           !input.mentioned &&
@@ -264,7 +311,31 @@ async function runSession(
     }
 
     if (input.type === "button") {
-      await answer(input);
+      if (callback?.type !== "switch") {
+        await answer(input);
+        return;
+      }
+      const { type: _type, ...settings } = callback;
+      const result = await client.request(
+        { ...settings, type: "chatSwitch", scope, actor },
+        session,
+      );
+      if (!result.ok) {
+        await bot.answerCallback(
+          input.callbackId,
+          result.error.code === "invalid"
+            ? boundedText(result.error.message).slice(0, 200).toWellFormed()
+            : result.error.code === "conflict"
+              ? chatError(result.error.code)
+              : errors[result.error.code],
+        );
+        return;
+      }
+      if (result.value.type !== "chatSession")
+        throw new Error("Unexpected delos chat result.");
+      await bot.answerCallback(input.callbackId, "已套用設定。");
+      await bot.clearButtons(chatId, input.messageId);
+      await bot.send(chatId, sessionSummary(result.value.session));
       return;
     }
     if (!groupChat && input.replyToMessageId !== undefined) {
@@ -319,6 +390,49 @@ async function runSession(
           speaker: input.speaker,
         });
         return;
+      case "menu": {
+        const [machines, status] = await Promise.all([
+          request(actor, { type: "machines" }),
+          client.request({ type: "chatStatus", scope, actor }, session),
+        ]);
+        if (!machines.ok || (!status.ok && status.error.code !== "notFound")) {
+          const code = !machines.ok
+            ? machines.error.code
+            : !status.ok
+              ? status.error.code
+              : undefined;
+          await bot.send(
+            chatId,
+            code === "forbidden" ? denied : chatError(code),
+          );
+          return;
+        }
+        if (
+          machines.value.type !== "machines" ||
+          (status.ok && status.value.type !== "chatSession")
+        )
+          throw new Error("Unexpected delos menu result.");
+        const defaultAgent = group?.defaultAgent ?? "claude";
+        const current =
+          status.ok && status.value.type === "chatSession"
+            ? status.value.session
+            : {
+                agent: defaultAgent,
+                model: group?.defaultModel ?? null,
+                effort: group?.defaultEffort ?? null,
+                fast: group?.defaultFast ?? false,
+                machineId: null,
+              };
+        const menu = chatMenu(
+          command.kind,
+          current,
+          machines.value.machines,
+          group?.machine ?? null,
+          defaultAgent,
+        );
+        await bot.send(chatId, menu.text, menu.markup);
+        return;
+      }
       case "switch":
         await chat(actor, { ...command, type: "chatSwitch", scope });
         return;
@@ -474,7 +588,13 @@ async function runSession(
   ) {
     if (command.type === "chatSend" && command.text.length === 0) return;
     const { scope } = command;
-    const result = await client.request({ ...command, actor }, session);
+    const completed = new Set<ChatTurnId>();
+    if (command.type === "chatSend") pendingReplies = completed;
+    const result = await client
+      .request({ ...command, actor }, session)
+      .finally(() => {
+        pendingReplies = undefined;
+      });
     if (!result.ok) {
       if (
         result.error.code === "forbidden" &&
@@ -496,6 +616,8 @@ async function runSession(
     }
     if (result.value.type !== "chatTurn")
       throw new Error("Unexpected delos chat result.");
+    if (!completed.has(result.value.turnId))
+      startTyping(scope.chatId, result.value.turnId);
   }
 
   async function answer(input: Answer) {
@@ -565,7 +687,10 @@ async function runSession(
     for (const account of store.accounts())
       await subscribe({ channel: "telegram", account });
     const chatSubscribed = await client.subscribeChat((notification) => {
-      if (notification.scope.bot !== identity.name) return;
+      if (notification.scope.bot !== identity.name || "started" in notification)
+        return;
+      typing.get(notification.turnId)?.abort();
+      pendingReplies?.add(notification.turnId);
       enqueueDelivery(
         () =>
           bot.send(

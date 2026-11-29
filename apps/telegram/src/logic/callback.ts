@@ -1,4 +1,10 @@
-import type { ClientCommand } from "@cyclades/contract";
+import {
+  AgentSchema,
+  type ClientCommand,
+  EffortSchema,
+  ModelNameSchema,
+} from "@cyclades/contract";
+import type { ChatMenuKind } from "./commands";
 
 type ApprovalAnswer = Extract<
   ClientCommand,
@@ -13,8 +19,16 @@ export function approvalButton(answer: ApprovalAnswer) {
   return `a:${answer}`;
 }
 
+const prefix = { provider: "cp", model: "cm", effort: "ce", fast: "cf" };
+
+export function settingButton(kind: ChatMenuKind, value: string) {
+  const data = `${prefix[kind]}:${value}`;
+  return parseCallback(data)?.type === "switch" ? data : undefined;
+}
+
 export function parseCallback(data: string) {
-  if (data.length > 64) return undefined;
+  if (Buffer.byteLength(data, "utf8") > 64 || data.trim() !== data)
+    return undefined;
   switch (data) {
     case "a:allow":
       return { type: "approval", answer: "allow" } as const;
@@ -22,6 +36,30 @@ export function parseCallback(data: string) {
       return { type: "approval", answer: "deny" } as const;
     case "a:stop":
       return { type: "approval", answer: "stop" } as const;
+  }
+  const value = data.slice(3);
+  switch (data.slice(0, 3)) {
+    case "cp:": {
+      const agent = AgentSchema.safeParse(value).data;
+      if (agent !== undefined) return { type: "switch", agent } as const;
+      break;
+    }
+    case "cm:": {
+      if (value === "default") return { type: "switch", model: null } as const;
+      const model = ModelNameSchema.safeParse(value).data;
+      if (model !== undefined) return { type: "switch", model } as const;
+      break;
+    }
+    case "ce:": {
+      if (value === "default") return { type: "switch", effort: null } as const;
+      const effort = EffortSchema.safeParse(value).data;
+      if (effort !== undefined) return { type: "switch", effort } as const;
+      break;
+    }
+    case "cf:":
+      if (value === "0" || value === "1")
+        return { type: "switch", fast: value === "1" } as const;
+      break;
   }
   const match = /^d:(0|[1-9][0-9]{0,8})$/.exec(data);
   const index = match?.[1];

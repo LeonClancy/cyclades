@@ -32,14 +32,17 @@ import {
   claudeCapabilities,
   createClaudeChatSession,
   createClaudeSession,
+  probeClaudeCapabilities,
 } from "../src/io/adapters/claude/session";
 import {
   codexCapabilities,
   createCodexSession,
+  probeCodexCapabilities,
 } from "../src/io/adapters/codex/session";
 import {
   createGeminiSession,
   geminiCapabilities,
+  probeGeminiCapabilities,
 } from "../src/io/adapters/gemini/session";
 import { readMotuConfig } from "../src/io/config";
 import { linkDelos } from "../src/io/delos";
@@ -477,7 +480,7 @@ test("Motu config defaults to Claude and accepts validated per-agent settings", 
   });
   await Bun.write(
     file,
-    JSON.stringify({ ...raw, agents: { claude: { effort: "max" } } }),
+    JSON.stringify({ ...raw, agents: { claude: { effort: "highest" } } }),
   );
   await expect(readMotuConfig(args)).rejects.toThrow();
 });
@@ -1225,7 +1228,16 @@ test("Gemini ACP resumes one session, handles live approvals, queues steering, a
           return result.value.machines.find((machine) => machine.online);
       })
     ).capabilities,
-  ).toEqual({ gemini: geminiCapabilities });
+  ).toMatchObject({
+    gemini: {
+      models: ["fixture-default", "fixture-model"],
+      effort: true,
+      modelCatalog: [
+        { id: "fixture-default", isDefault: true, efforts: ["low"] },
+        { id: "fixture-model", efforts: ["high"] },
+      ],
+    },
+  });
   const dispatch = {
     type: "start",
     agent: "gemini",
@@ -1240,7 +1252,11 @@ test("Gemini ACP resumes one session, handles live approvals, queues steering, a
     ok: false,
     error: { code: "invalid" },
   });
-  const started = await cli.request(dispatch);
+  const started = await cli.request({
+    ...dispatch,
+    model: "fixture-model",
+    effort: "high",
+  });
   if (!started.ok || started.value.type !== "work")
     throw new Error("Fixture dispatch failed.");
   const workId = started.value.work.id;
@@ -1470,18 +1486,159 @@ test.each([
   },
 );
 
+async function fakeChatBinary(path: string) {
+  const binaryPath = join(path, "chat-fixture");
+  await Bun.write(
+    binaryPath,
+    `#!${process.execPath}\nimport ${JSON.stringify(join(import.meta.dir, "fake-chat.ts"))};\n`,
+  );
+  chmodSync(binaryPath, 0o700);
+  return binaryPath;
+}
+
+test("Claude discovery maps default aliases and closes the SDK after a response or timeout", async () => {
+  using temp = fixture();
+  const settings = {
+    cwd: temp.path,
+    environment: { HOME: temp.path },
+    signal: AbortSignal.timeout(1_000),
+  };
+  let closed = 0;
+  const model = {
+    value: "alias",
+    resolvedModel: "wire",
+    displayName: "Claude Alias",
+    description: "Fixture",
+    supportsThinkingOff: true,
+    supportsFastMode: true,
+    supportedEffortLevels: ["xhigh", "unsupported", "max"],
+  };
+  const defaultOption = {
+    value: "default",
+    displayName: "Default",
+    resolvedModel: "wire",
+  };
+  const capabilities = await probeClaudeCapabilities(
+    settings,
+    ({ options, prompt }) => {
+      expect(typeof prompt).not.toBe("string");
+      expect(options).toMatchObject({
+        settingSources: [],
+        persistSession: false,
+        tools: [],
+      });
+      return {
+        supportedModels: async () => [defaultOption, model],
+        close: () => {
+          closed++;
+        },
+      };
+    },
+  );
+  expect(capabilities).toEqual({
+    models: ["alias"],
+    fast: true,
+    modelCatalog: [
+      {
+        id: "alias",
+        name: "Claude Alias",
+        description: "Fixture",
+        isDefault: true,
+        efforts: ["off", "xhigh", "max"],
+        supportsFast: true,
+      },
+    ],
+  });
+  expect(
+    await probeClaudeCapabilities(settings, () => ({
+      supportedModels: async () => [defaultOption],
+      close: () => {
+        closed++;
+      },
+    })),
+  ).toMatchObject({ models: ["default"], modelCatalog: [{ isDefault: true }] });
+  await expect(
+    probeClaudeCapabilities(
+      { ...settings, signal: AbortSignal.timeout(15) },
+      () => ({
+        supportedModels: () => new Promise<unknown>(() => {}),
+        close: () => {
+          closed++;
+        },
+      }),
+    ),
+  ).rejects.toMatchObject({ name: "TimeoutError" });
+  expect(closed).toBe(3);
+});
+
+test("stdio discovery maps model options and disposes probes after success, error or timeout", async () => {
+  using temp = fixture();
+  const binaryPath = await fakeChatBinary(temp.path);
+  const options = (mode: string, timeout = 1_000) => ({
+    binaryPath,
+    cwd: temp.path,
+    environment: { HOME: temp.path, PROBE_FIXTURE: mode },
+    signal: AbortSignal.timeout(timeout),
+  });
+  async function verifyCleanup(agent: "codex" | "gemini") {
+    const { cwd, pid } = z
+      .object({ cwd: z.string(), pid: z.int().positive() })
+      .parse(await Bun.file(join(temp.path, `${agent}-probe.json`)).json());
+    await deadChatChild(pid);
+    if (agent === "gemini") expect(existsSync(cwd)).toBe(false);
+  }
+
+  expect(await probeCodexCapabilities(options("success"))).toMatchObject({
+    models: ["fixture-default", "priority"],
+    fast: true,
+    modelCatalog: [
+      {
+        id: "fixture-default",
+        isDefault: true,
+        efforts: ["ultra"],
+        supportsFast: true,
+      },
+      { id: "priority", supportsFast: true },
+    ],
+  });
+  await verifyCleanup("codex");
+  for (const mode of ["success", "old"]) {
+    expect(await probeGeminiCapabilities(options(mode))).toMatchObject({
+      models: ["gemini-default", "gemini-alt"],
+      effort: true,
+      fast: false,
+      modelCatalog: [
+        {
+          id: "gemini-default",
+          isDefault: true,
+          efforts: mode === "old" ? ["low", "high"] : ["low"],
+        },
+        { id: "gemini-alt", isDefault: false, efforts: ["low", "high"] },
+      ],
+    });
+    await verifyCleanup("gemini");
+  }
+  await expect(probeCodexCapabilities(options("error"))).rejects.toThrow(
+    "Codex RPC request failed",
+  );
+  await verifyCleanup("codex");
+  await expect(probeGeminiCapabilities(options("unavailable"))).rejects.toThrow(
+    "No Gemini model options found",
+  );
+  await verifyCleanup("gemini");
+  await expect(
+    probeGeminiCapabilities(options("timeout", 400)),
+  ).rejects.toMatchObject({ name: "TimeoutError" });
+  await verifyCleanup("gemini");
+});
+
 test("real delos and motu resume three fake chat adapters, hand off history and close Archon resources", async () => {
   using temp = fixture();
   const dataDir = join(temp.path, "delos");
   const cliPath = await token(temp.path, dataDir, "cli", "operator");
   const motuPath = await token(temp.path, dataDir, "motu", "desk");
   const telegramPath = await token(temp.path, dataDir, "telegram", "work");
-  const binaryPath = join(temp.path, "chat-fixture");
-  await Bun.write(
-    binaryPath,
-    `#!${process.execPath}\nimport ${JSON.stringify(join(import.meta.dir, "fake-chat.ts"))};\n`,
-  );
-  chmodSync(binaryPath, 0o700);
+  const binaryPath = await fakeChatBinary(temp.path);
   const settings: MotuSettings = {
     ...config(temp.path),
     agents: {
@@ -1497,6 +1654,8 @@ test("real delos and motu resume three fake chat adapters, hand off history and 
   };
   const reports: ChatNotification[] = [];
   const claudePrompts: string[] = [];
+  const claudeEfforts: (string | null)[] = [];
+  const claudeFastChanges: (boolean | null)[] = [];
   let claudeLaunches = 0;
   let claudeClosed = 0;
   let claudeMcp: ArchonMcpEndpoint | undefined;
@@ -1510,8 +1669,13 @@ test("real delos and motu resume three fake chat adapters, hand off history and 
       settings,
       server.url,
       (await Bun.file(motuPath).text()).trim(),
-      () => {
-        throw new Error("Fixture work has no provider.");
+      {
+        claude: {
+          capabilities: { ...claudeCapabilities, fast: true },
+          create() {
+            throw new Error("Fixture work has no provider.");
+          },
+        },
       },
       {
         claude: (session) =>
@@ -1528,6 +1692,7 @@ test("real delos and motu resume three fake chat adapters, hand off history and 
               expect(options?.tools).toEqual(["WebSearch", "WebFetch"]);
               expect(options?.strictMcpConfig).toBe(true);
               expect(options?.persistSession).toBe(false);
+              expect(options?.settings).toMatchObject({ fastMode: false });
               expect(options?.outputFormat).toBeUndefined();
               expect(options?.env?.EXTRA).toBeUndefined();
               expect(options?.mcpServers).toEqual(
@@ -1549,7 +1714,11 @@ test("real delos and motu resume three fake chat adapters, hand off history and 
                 },
                 async setModel() {},
                 async setMaxThinkingTokens() {},
-                async applyFlagSettings() {},
+                async applyFlagSettings({ effortLevel, fastMode }) {
+                  if (effortLevel !== undefined)
+                    claudeEfforts.push(effortLevel);
+                  if (fastMode !== undefined) claudeFastChanges.push(fastMode);
+                },
                 async *[Symbol.asyncIterator]() {
                   yield {
                     type: "system",
@@ -1648,11 +1817,21 @@ test("real delos and motu resume three fake chat adapters, hand off history and 
       throw new Error("Could not connect test clients.");
     using cli = operator.value;
     using telegram = entry.value;
-    await until(async () => {
+    const machine = await until(async () => {
       const snapshot = await cli.request({ type: "machines" });
       if (snapshot.ok && snapshot.value.type === "machines")
         return snapshot.value.machines.find(({ online }) => online);
     });
+    expect(machine.capabilities).toMatchObject({
+      claude: { fast: true },
+      codex: { models: ["fixture-default", "priority"], fast: true },
+      gemini: {
+        models: ["gemini-default", "gemini-alt"],
+        effort: true,
+        fast: false,
+      },
+    });
+    expect(machine.capabilities.claude?.modelCatalog).toBeUndefined();
     const owner = { channel: "telegram", account: "123" } as const;
     const group = {
       channel: "telegram",
@@ -1714,7 +1893,18 @@ test("real delos and motu resume three fake chat adapters, hand off history and 
     ) => telegram.request({ type: "chatSwitch", scope, actor: owner, agent });
 
     const firstTurn = await say(group, "first", "claude reply 1 [redacted]");
+    expect(
+      await telegram.request({
+        type: "chatSwitch",
+        scope: group,
+        actor: owner,
+        effort: "max",
+        fast: true,
+      }),
+    ).toMatchObject({ ok: true });
     await say(group, "second", "claude reply 2 [redacted]");
+    expect(claudeEfforts).toEqual(["max"]);
+    expect(claudeFastChanges).toEqual([true]);
     expect(claudeLaunches).toBe(1);
     expect(claudePrompts).toEqual(["123: first", "123: second"]);
     expect(claudeMcp).toBeUndefined();
@@ -1756,6 +1946,7 @@ test("real delos and motu resume three fake chat adapters, hand off history and 
               agent: "claude",
               model: "claude-sonnet-4-5",
               turns: 1,
+              fast: true,
               usage: { inputTokens: 100, outputTokens: 25 },
               calls: [],
             },
@@ -1764,17 +1955,35 @@ test("real delos and motu resume three fake chat adapters, hand off history and 
       },
     });
 
-    expect(await change(group, "codex")).toMatchObject({ ok: true });
+    expect(
+      await telegram.request({
+        type: "chatSwitch",
+        scope: group,
+        actor: owner,
+        agent: "codex",
+        fast: true,
+      }),
+    ).toMatchObject({ ok: true });
     await say(group, "third", "codex reply 1");
     const codexFirst = await chatTrace(temp.path, "codex");
     expect(codexFirst.text).toContain('"text":"first"');
     expect(codexFirst.text).toContain("Current message:\n123: third");
     expect(codexFirst.url).toBeUndefined();
+    expect(codexFirst).toMatchObject({ effort: "ultra", serviceTier: "fast" });
+    expect(
+      await telegram.request({
+        type: "chatSwitch",
+        scope: group,
+        actor: owner,
+        fast: false,
+      }),
+    ).toMatchObject({ ok: true });
     await say(group, "fourth", "codex reply 2");
     expect(await chatTrace(temp.path, "codex")).toMatchObject({
       pid: codexFirst.pid,
       round: 2,
       text: "123: fourth",
+      serviceTier: null,
     });
 
     expect(await change(group, "gemini")).toMatchObject({ ok: true });
@@ -1782,18 +1991,59 @@ test("real delos and motu resume three fake chat adapters, hand off history and 
     const geminiFirst = await chatTrace(temp.path, "gemini");
     expect(geminiFirst.text).toContain('"text":"fourth"');
     expect(geminiFirst.url).toBeUndefined();
+    expect(geminiFirst).toMatchObject({
+      model: "gemini-default",
+      effort: "low",
+    });
+    expect(
+      await telegram.request({
+        type: "chatSwitch",
+        scope: group,
+        actor: owner,
+        model: "gemini-alt",
+        effort: "high",
+      }),
+    ).toMatchObject({ ok: true });
     await say(group, "sixth", "gemini reply 2");
     expect(await chatTrace(temp.path, "gemini")).toMatchObject({
       pid: geminiFirst.pid,
       round: 2,
       text: "123: sixth",
+      model: "gemini-alt",
+      effort: "high",
     });
+    expect(
+      await cli.request({
+        type: "chatHistory",
+        sessionId: geminiTurn.sessionId,
+        limit: 1,
+      }),
+    ).toMatchObject({
+      ok: true,
+      value: {
+        type: "chatHistory",
+        messages: [{ trace: { model: "gemini-alt", effort: "high" } }],
+      },
+    });
+    expect(
+      await telegram.request({
+        type: "chatSwitch",
+        scope: group,
+        actor: owner,
+        model: null,
+        effort: null,
+      }),
+    ).toMatchObject({ ok: true });
     await deadChatChild(codexFirst.pid);
     expect(claudeClosed).toBe(1);
     const waiting = await begin(group, "hold");
     await until(async () =>
       (await chatTrace(temp.path, "gemini")).round === 3 ? true : undefined,
     );
+    expect(await chatTrace(temp.path, "gemini")).toMatchObject({
+      model: "gemini-default",
+      effort: "low",
+    });
     expect(
       await telegram.request({ type: "chatNew", scope: group, actor: owner }),
     ).toMatchObject({ ok: true });
@@ -1820,6 +2070,40 @@ test("real delos and motu resume three fake chat adapters, hand off history and 
     expect(
       await callArchonTool(endpoint, "cyclades_list_machines"),
     ).toMatchObject({ result: { isError: true } });
+    expect(
+      await telegram.request({
+        type: "chatSwitch",
+        scope: direct,
+        actor: owner,
+        effort: "ultra",
+        fast: true,
+      }),
+    ).toMatchObject({ ok: true });
+    const failed = await begin(direct, "unsupported Claude effort");
+    expect(
+      await until(() => reports.find(({ turnId }) => turnId === failed.turnId)),
+    ).toMatchObject({ error: "executionError" });
+    expect(
+      await cli.request({
+        type: "chatHistory",
+        sessionId: failed.sessionId,
+        limit: 1,
+      }),
+    ).toMatchObject({
+      ok: true,
+      value: {
+        type: "chatHistory",
+        messages: [
+          {
+            failed: true,
+            trace: {
+              error: "Claude does not support ultra effort.",
+              fast: true,
+            },
+          },
+        ],
+      },
+    });
     expect(await change(direct, "codex")).toMatchObject({ ok: true });
     await say(direct, "continue Archon", "codex reply 1");
     await expect(
@@ -1881,6 +2165,9 @@ async function chatTrace(path: string, agent: "codex" | "gemini") {
       text: z.string(),
       url: z.string().optional(),
       cwd: z.string(),
+      model: z.string(),
+      effort: z.string().optional(),
+      serviceTier: z.literal("fast").nullable().optional(),
     })
     .parse(await Bun.file(join(path, `${agent}-chat.json`)).json());
 }

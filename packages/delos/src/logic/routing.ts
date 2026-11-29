@@ -103,16 +103,46 @@ export function agentTarget(
   agent: Agent,
   model?: ModelName,
   effort?: Effort,
+  fast?: boolean,
 ) {
   const capability = machine.capabilities[agent];
   if (capability === undefined)
     return failure("invalid", "Agent is unavailable on this machine.");
-  if (effort !== undefined && capability.effort === false)
-    return failure("invalid", "Agent does not support effort on this machine.");
-  if (model !== undefined && capability.models?.includes(model) === false)
+  const catalog = capability.modelCatalog;
+  const selected = catalog?.find((option) =>
+    model === undefined ? option.isDefault === true : option.id === model,
+  );
+  if (
+    model !== undefined &&
+    (catalog?.length
+      ? selected === undefined
+      : capability.models?.includes(model) === false)
+  )
     return failure(
       "invalid",
       "Model is unavailable for this agent on this machine.",
+    );
+  if (effort !== undefined) {
+    if (selected?.efforts.length) {
+      if (!selected.efforts.includes(effort))
+        return failure(
+          "invalid",
+          "Model does not support this effort on this machine.",
+        );
+    } else if (capability.effort === false) {
+      return failure(
+        "invalid",
+        "Agent does not support effort on this machine.",
+      );
+    }
+  }
+  if (
+    fast === true &&
+    (selected === undefined ? capability.fast : selected.supportsFast) !== true
+  )
+    return failure(
+      "invalid",
+      "Fast mode is unavailable for this model on this machine.",
     );
   return { ok: true, value: machine } as const;
 }

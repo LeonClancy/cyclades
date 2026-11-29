@@ -5,6 +5,7 @@ import { z } from "zod";
 
 const codex = Bun.argv.includes("app-server");
 const provider = codex ? "codex" : "gemini";
+const probing = !Bun.argv.includes(codex ? "--strict-config" : "--agent");
 const nativeId = `${provider}-${process.pid}`;
 const home = z.string().parse(process.env.HOME);
 const trace = join(home, `${provider}-chat.json`);
@@ -40,6 +41,7 @@ const CodexTurn = z.object({
   outputSchema: z.never().optional(),
   model: z.string(),
   effort: z.string().optional(),
+  serviceTier: z.literal("fast").nullable(),
 });
 const GeminiTurn = z.object({
   sessionId: z.string(),
@@ -51,6 +53,32 @@ const Frame = z.object({
   params: z.unknown().optional(),
 });
 let round = 0;
+let model = "gemini-default";
+let effort = "low";
+let initialized = false;
+const configOptions = () => [
+  {
+    id: "model",
+    currentValue: model,
+    options: [
+      { value: "gemini-default", name: "Gemini Default" },
+      { value: "gemini-alt", name: "Gemini Alt" },
+    ],
+  },
+  {
+    id: "thought_level",
+    currentValue: effort,
+    options: [
+      { value: "low", name: "Low" },
+      { value: "high", name: "High" },
+    ],
+  },
+];
+const availableModels = [
+  { modelId: "gemini-default-low" },
+  { modelId: "gemini-alt-low" },
+  { modelId: "gemini-alt-high" },
+];
 let mcp: { url: string; authorization: string } | undefined;
 const send = (frame: object) =>
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`);
@@ -83,7 +111,21 @@ for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = Frame.parse(raw);
   switch (method) {
     case "initialize": {
-      if (codex) {
+      if (probing) {
+        writeFileSync(
+          join(home, `${provider}-probe.json`),
+          JSON.stringify({
+            cwd: process.cwd(),
+            pid: process.pid,
+          }),
+        );
+        if (!codex) {
+          require(readdirSync(process.cwd()).length === 0);
+          require(
+            Bun.argv.includes("--log-file") && Bun.argv.includes("/dev/null"),
+          );
+        }
+      } else if (codex) {
         require(readdirSync(process.cwd()).length === 0);
         require(
           Bun.argv.includes("features.shell_tool=false") &&
@@ -124,6 +166,38 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     }
     case "initialized":
+      initialized = true;
+      break;
+    case "model/list":
+      require(probing && codex && initialized);
+      if (process.env.PROBE_FIXTURE === "timeout") break;
+      if (process.env.PROBE_FIXTURE === "error") {
+        send({ id, error: { code: -32000, message: "Not logged in" } });
+        break;
+      }
+      send({
+        id,
+        result: {
+          data: [
+            {
+              model: "fixture-default",
+              displayName: "Default",
+              isDefault: true,
+              supportedReasoningEfforts: [
+                { reasoningEffort: "ultra" },
+                { reasoningEffort: "invalid" },
+              ],
+              additionalSpeedTiers: ["fast"],
+            },
+            {
+              model: "priority",
+              displayName: "Priority",
+              serviceTiers: [{ id: "priority" }],
+            },
+            { model: "hidden", displayName: "Hidden", hidden: true },
+          ],
+        },
+      });
       break;
     case "config/read":
       send({
@@ -148,7 +222,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         result: {
           thread: { id: nativeId },
           model: "fixture-default",
-          reasoningEffort: null,
+          reasoningEffort: "ultra",
           approvalPolicy: "never",
           sandbox: { type: "readOnly", networkAccess: false },
         },
@@ -162,9 +236,52 @@ for await (const line of createInterface({ input: process.stdin })) {
       const http = start.mcpServers[0];
       if (http !== undefined)
         mcp = { url: http.url, authorization: http.headers[0].value };
-      const profile = readFileSync(".agents/agents/cyclades-chat.md", "utf8");
-      require(profile.includes(`inheritMcp: ${mcp !== undefined}`));
-      send({ id, result: { sessionId: nativeId } });
+      if (probing) {
+        require(http === undefined);
+        if (process.env.PROBE_FIXTURE === "timeout") break;
+        if (process.env.PROBE_FIXTURE === "error") {
+          send({ id, error: { code: -32000, message: "Not logged in" } });
+          break;
+        }
+        if (process.env.PROBE_FIXTURE === "unavailable") {
+          send({ id, result: { sessionId: nativeId, configOptions: null } });
+          break;
+        }
+      } else {
+        const profile = readFileSync(".agents/agents/cyclades-chat.md", "utf8");
+        require(profile.includes(`inheritMcp: ${mcp !== undefined}`));
+      }
+      send({
+        id,
+        result: {
+          sessionId: nativeId,
+          configOptions: configOptions(),
+          models: {
+            availableModels:
+              process.env.PROBE_FIXTURE === "old"
+                ? [{ modelId: "gemini-default" }, { modelId: "gemini-alt" }]
+                : availableModels,
+          },
+        },
+      });
+      break;
+    }
+    case "session/set_config_option": {
+      const request = z
+        .object({
+          sessionId: z.string(),
+          configId: z.enum(["model", "thought_level"]),
+          value: z.string(),
+        })
+        .parse(params);
+      require(request.sessionId === nativeId && !probing && !codex);
+      if (request.configId === "model") {
+        model = request.value;
+        effort = "low";
+      } else {
+        effort = request.value;
+      }
+      send({ id, result: { configOptions: configOptions() } });
       break;
     }
     case "session/cancel":
@@ -193,6 +310,13 @@ for await (const line of createInterface({ input: process.stdin })) {
           text,
           url: mcp?.url,
           cwd: process.cwd(),
+          ...("input" in request
+            ? {
+                model: request.model,
+                effort: request.effort,
+                serviceTier: request.serviceTier,
+              }
+            : { model, effort }),
         }),
       );
       if (codex) {

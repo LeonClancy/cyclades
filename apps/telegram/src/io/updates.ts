@@ -20,7 +20,7 @@ const Callback = z.object({
   id: z.string().min(1),
   from: User,
   message: z.object({
-    chat: Chat.extend({ type: z.literal("private") }),
+    chat: Chat,
     message_id: MessageId,
   }),
   data: z.string(),
@@ -74,7 +74,13 @@ export function readUpdates(values: unknown[], bot: BotIdentity): Update[] {
       const callback = Callback.safeParse(payload.callback_query);
       if (!callback.success) return [{ seq }];
       const { from, message, data, id: callbackId } = callback.data;
-      if (message.chat.id !== from.id) return [{ seq }];
+      const chatKind = message.chat.type === "private" ? "private" : "group";
+      if (
+        chatKind === "private"
+          ? message.chat.id !== from.id
+          : message.chat.id >= 0
+      )
+        return [{ seq }];
       const actor = ActorSchema.parse({
         channel: "telegram",
         account: String(from.id),
@@ -87,6 +93,7 @@ export function readUpdates(values: unknown[], bot: BotIdentity): Update[] {
             type: "button",
             actor,
             chatId,
+            chatKind,
             messageId: message.message_id,
             data,
             callbackId,

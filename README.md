@@ -115,9 +115,9 @@ bun run cyc -- --config "$run_dir/private/cyc.json" pair telegram --bot work
 
 4. 在手機私訊 bot `/pair <配對碼>` 完成綁定。已知本人 Telegram 帳號 ID 時，可用 `cyc bind telegram --bot work --account 12345` 直接綁定，並用 `cyc bindings` 查看。完成綁定後，直接傳文字即可跟 Archon 聊天，例如「目前有哪些機器可以派工？」。Archon 可以查詢、派工、傳話與停止，工作決策與核准仍要本人在私訊處理。
 
-5. 用 `/provider claude|codex|gemini` 切換供應商，切換時會帶入近期對話。用 `/model <名稱|default>`、`/effort <off|low|medium|high|default>` 調整設定，或用 `/session` 查看設定。用 `/new` 開啟新對話並保留設定。
+5. 輸入 `/provider`、`/model`、`/effort` 或 `/fast` 開啟按鈕選單。也可以用 `/provider claude|codex|gemini`、`/model <名稱|default>`、`/effort <off|low|medium|high|xhigh|max|ultra|default>`、`/fast <on|off|default>` 直接切換。切換供應商時會帶入近期對話。用 `/session` 查看設定，或用 `/new` 開啟新對話並保留設定。
 
-6. 用 `/work [--agent claude|codex|gemini] [--model <名稱>] [--effort off|low|medium|high] [--web] <repo> <提示>` 手動派工。以下指令可用來驗證決策、核准與 push（決策按選項、核准按「拒絕」）：
+6. 用 `/work [--agent claude|codex|gemini] [--model <名稱>] [--effort off|low|medium|high|xhigh|max|ultra] [--web] <repo> <提示>` 手動派工。以下指令可用來驗證決策、核准與 push（決策按選項、核准按「拒絕」）：
 
 ```text
 /work demo Ask whether the README introduction should be formal or casual with these two choices, then wait. After the answer, edit the README and commit the change in the work branch. Next request approval for exactly one Bash call to curl --max-time 1 -X POST http://127.0.0.1:1/cyclades-demo. If denied, finish without running it. Do not push.
@@ -196,3 +196,4 @@ bun run web -- --config "$run_dir/private/web.json"
   - [M3：多廠家訂閱 SDK 與參數控制](docs/plans/m3-multi-sdk.md)（已完成）
   - [M4：聊天 Session、Telegram 私聊／群聊與 Archon](docs/plans/m4-chat-archon-telegram.md)（實作完成，待真機驗收）
   - [M5：Web Admin 管理入口](docs/plans/m5-web-admin.md)（實作完成，待本機驗收）
+  - [聊天體驗、自動模型探測與進階選項](docs/plans/chat-ux-model-discovery.md)（實作完成，待實機驗收）

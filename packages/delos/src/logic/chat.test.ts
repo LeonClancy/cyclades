@@ -66,6 +66,39 @@ test("chat routing prefers a compatible previous machine, can fail over and hono
   expect(
     chatTarget([desk], null, null, { ...settings, agent: "claude" }).ok,
   ).toBe(false);
+  const fastDesk: Machine = {
+    ...desk,
+    capabilities: {
+      codex: {
+        ...capability,
+        modelCatalog: [
+          {
+            id: "compatible",
+            name: "Compatible",
+            isDefault: true,
+            efforts: ["max"],
+            supportsFast: true,
+          },
+        ],
+      },
+    },
+  };
+  expect(
+    chatTarget([spare, fastDesk], null, spare.id, {
+      agent: "codex",
+      model: null,
+      effort: "max",
+      fast: true,
+    }),
+  ).toEqual({ ok: true, value: fastDesk });
+  for (const name of [null, "spare"]) {
+    expect(
+      chatTarget([spare], name, null, { ...settings, fast: true }),
+    ).toMatchObject({
+      ok: false,
+      error: { code: "invalid", message: expect.stringContaining("Fast mode") },
+    });
+  }
   const native = { agent: "codex", machineId: desk.id } as const;
   expect(needsChatHandoff(undefined, native)).toBe(true);
   expect(needsChatHandoff(native, native)).toBe(false);

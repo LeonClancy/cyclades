@@ -16,12 +16,30 @@ export type DecisionId = z.infer<typeof DecisionIdSchema>;
 
 export const AgentSchema = z.enum(["claude", "codex", "gemini"]);
 export type Agent = z.infer<typeof AgentSchema>;
-export const EffortSchema = z.enum(["off", "low", "medium", "high"]);
+export const EffortSchema = z.enum([
+  "off",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+]);
 export type Effort = z.infer<typeof EffortSchema>;
 export const ModelNameSchema = z
   .string()
-  .regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$/);
+  .regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:/[\]-]{0,127}$/);
 export type ModelName = z.infer<typeof ModelNameSchema>;
+
+export const ModelOptionSchema = z.strictObject({
+  id: ModelNameSchema,
+  name: z.string().min(1).max(128),
+  description: z.string().min(1).max(256).optional(),
+  isDefault: z.boolean().optional(),
+  efforts: z.array(EffortSchema).max(10).default([]),
+  supportsFast: z.boolean().optional(),
+});
+export type ModelOption = z.infer<typeof ModelOptionSchema>;
 
 export const CapabilitiesSchema = z.strictObject({
   auditAllToolCalls: z.boolean(),
@@ -36,6 +54,8 @@ export const CapabilitiesSchema = z.strictObject({
   web: z.boolean().optional(),
   effort: z.boolean().optional(),
   models: z.array(ModelNameSchema).optional(),
+  modelCatalog: z.array(ModelOptionSchema).max(100).optional(),
+  fast: z.boolean().optional(),
 });
 export const LimitsSchema = z.strictObject({
   maxTurns: z.int().positive().optional(),

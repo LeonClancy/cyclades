@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import {
   type HookCallback,
   type HookPermissionDecision,
@@ -6,13 +7,19 @@ import {
   query,
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
-import { type Effort, ModelNameSchema } from "@cyclades/contract";
+import {
+  type Effort,
+  EffortSchema,
+  ModelNameSchema,
+  ModelOptionSchema,
+} from "@cyclades/contract";
 import { z } from "zod";
 import {
   type ChatSession,
   type ChatSessionSettings,
   type ChatTurn,
   type MotuPorts,
+  type ProbeSettings,
   type Session,
   type SessionSettings,
   summarizeChatToolInput,
@@ -36,6 +43,94 @@ export const claudeCapabilities = {
 } as const satisfies NonNullable<
   MotuPorts["adapters"]["claude"]
 >["capabilities"];
+
+const ModelInfo = z.object({
+  value: z.string().min(1),
+  resolvedModel: z.string().optional(),
+  displayName: z.string().min(1),
+  description: z.string().optional(),
+  supportsThinkingOff: z.boolean().optional(),
+  supportedEffortLevels: z.array(z.unknown()).default([]),
+  supportsFastMode: z.boolean().optional(),
+});
+
+type ModelSdk = (
+  request: Parameters<typeof query>[0],
+) => Pick<Query, "close"> & { supportedModels(): Promise<unknown> };
+
+export async function probeClaudeCapabilities(
+  { cwd, environment, binaryPath, configDir, signal }: ProbeSettings,
+  sdk: ModelSdk = query,
+) {
+  signal.throwIfAborted();
+  const driver = sdk({
+    prompt: new ReadableStream<SDKUserMessage>(),
+    options: {
+      cwd,
+      settingSources: [],
+      persistSession: false,
+      tools: [],
+      mcpServers: {},
+      strictMcpConfig: true,
+      ...(binaryPath === undefined
+        ? {}
+        : { pathToClaudeCodeExecutable: binaryPath }),
+      env: {
+        ...environment,
+        ...(configDir === undefined ? {} : { CLAUDE_CONFIG_DIR: configDir }),
+        CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
+      },
+    },
+  });
+  try {
+    const abort = Promise.withResolvers<never>();
+    using _listener = addAbortListener(signal, () =>
+      abort.reject(signal.reason),
+    );
+    const models = z
+      .array(ModelInfo)
+      .parse(await Promise.race([driver.supportedModels(), abort.promise]));
+    const defaultOption = models.find(({ value }) => value === "default");
+    const resolvedDefault = defaultOption?.resolvedModel;
+    const canonical =
+      resolvedDefault === undefined
+        ? undefined
+        : models.find(
+            ({ value, resolvedModel }) =>
+              value !== "default" &&
+              (value === resolvedDefault || resolvedModel === resolvedDefault),
+          );
+    const modelCatalog = models
+      .filter(
+        ({ value }) =>
+          (value !== "default" || canonical === undefined) &&
+          ModelNameSchema.safeParse(value).success,
+      )
+      .slice(0, 100)
+      .map((model) => {
+        const efforts = model.supportedEffortLevels
+          .map((value) => EffortSchema.safeParse(value).data)
+          .filter((value) => value !== undefined && value !== "ultra");
+        if (model.supportsThinkingOff) efforts.unshift("off");
+        return ModelOptionSchema.parse({
+          id: model.value,
+          name: model.displayName.slice(0, 128),
+          description: model.description?.slice(0, 256) || undefined,
+          isDefault: model === (canonical ?? defaultOption),
+          efforts: [...new Set(efforts)],
+          supportsFast: model.supportsFastMode === true,
+        });
+      });
+    if (modelCatalog.length === 0) throw new Error("No Claude models found.");
+    return {
+      models: modelCatalog.map(({ id }) => id),
+      modelCatalog,
+      fast: modelCatalog.some(({ supportsFast }) => supportsFast),
+    };
+  } finally {
+    driver.close();
+  }
+}
 
 const StructuredOutput = z.discriminatedUnion("status", [
   z.object({ status: z.literal("done"), summary: z.string().min(1) }),
@@ -492,6 +587,7 @@ export function createClaudeChatSession(
   let controller: ReadableStreamDefaultController<SDKUserMessage> | undefined;
   let currentModel: ChatTurn["model"];
   let currentEffort: ChatTurn["effort"];
+  let currentFast: ChatTurn["fast"];
   let currentOnCall: ChatTurn["onCall"];
   const pendingCalls = new Map<
     string,
@@ -517,7 +613,10 @@ export function createClaudeChatSession(
     pendingCalls.clear();
   }
 
-  function launch({ model, effort }: ChatTurn) {
+  function launch(
+    { model, fast }: ChatTurn,
+    effortSettings: Pick<Options, "effort" | "thinking">,
+  ) {
     const input = new ReadableStream<SDKUserMessage>({
       start(stream) {
         controller = stream;
@@ -528,7 +627,7 @@ export function createClaudeChatSession(
       options: {
         cwd,
         ...(model === undefined ? {} : { model }),
-        ...effortOptions(effort),
+        ...effortSettings,
         ...(settings.binaryPath === undefined
           ? {}
           : { pathToClaudeCodeExecutable: settings.binaryPath }),
@@ -574,6 +673,7 @@ export function createClaudeChatSession(
         },
         abortController: lifetime,
         settings: {
+          fastMode: Boolean(fast),
           autoMemoryEnabled: false,
           disableClaudeAiConnectors: true,
           disableBundledSkills: true,
@@ -648,7 +748,8 @@ export function createClaudeChatSession(
       pendingCalls.clear();
       let completed = false;
       try {
-        if (driver === undefined) launch(turn);
+        const effortSettings = effortOptions(turn.effort);
+        if (driver === undefined) launch(turn, effortSettings);
         else {
           if (turn.model !== currentModel) await driver.setModel(turn.model);
           if (turn.effort !== currentEffort) {
@@ -657,10 +758,13 @@ export function createClaudeChatSession(
                 turn.effort === "off" ? 0 : null,
               );
             await driver.applyFlagSettings({
-              effortLevel: turn.effort === "off" ? null : (turn.effort ?? null),
+              effortLevel: effortSettings.effort ?? null,
             });
           }
+          if (turn.fast !== currentFast)
+            await driver.applyFlagSettings({ fastMode: Boolean(turn.fast) });
         }
+        currentFast = turn.fast;
         currentModel = turn.model;
         currentEffort = turn.effort;
         if (controller === undefined || messages === undefined)

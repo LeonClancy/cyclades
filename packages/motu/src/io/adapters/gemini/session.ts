@@ -1,11 +1,24 @@
-import { lstat, mkdir, realpath, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  EffortSchema,
+  ModelNameSchema,
+  ModelOptionSchema,
+} from "@cyclades/contract";
 import { z } from "zod";
 import {
   type ChatSession,
   type ChatSessionSettings,
   type ChatTurn,
+  type ProbeSettings,
   type Session,
   type SessionSettings,
   summarizeChatToolInput,
@@ -135,6 +148,8 @@ export function createGeminiSession(
   const protocol = new AbortController();
   let rpc: ReturnType<typeof spawnAcp> | undefined;
   let sessionId: string | undefined;
+  let defaults: GeminiOptions = {};
+  let current: GeminiOptions = {};
   let active: Active | undefined;
   let notifications = Promise.resolve();
   let permissions = Promise.resolve();
@@ -454,11 +469,8 @@ export function createGeminiSession(
   async function run(turn: Turn): Promise<TurnResult> {
     if (closed || active !== undefined || turn.text === undefined)
       return failed;
-    if (
-      (turn.model ?? settings.model) !== undefined ||
-      (turn.effort ?? settings.effort) !== undefined
-    )
-      return failed;
+    const effort = turn.effort ?? settings.effort;
+    if (effort === "off") return failed;
     const state: Active = {
       turn,
       chunks: [],
@@ -503,11 +515,23 @@ export function createGeminiSession(
               antigravity: { systemPrompt: { append: instructions(settings) } },
             },
           },
-          NewSession,
+          GeminiNewSession,
           startup,
         );
         sessionId = session.sessionId;
+        defaults = readGeminiOptions(session.configOptions);
+        current = defaults;
       }
+      current = await setGeminiOptions(
+        connection,
+        sessionId,
+        current,
+        {
+          model: turn.model ?? settings.model ?? defaults.model,
+          effort: effort ?? defaults.effort,
+        },
+        signal,
+      );
       turn.onStarted();
       let text = turn.text;
       while (true) {
@@ -631,6 +655,145 @@ function launchGemini(
   return { args, env };
 }
 
+const ConfigOptions = z.object({
+  configOptions: z
+    .array(
+      z.object({
+        id: z.string(),
+        currentValue: z.string().nullish(),
+        options: z
+          .array(z.object({ value: z.string(), name: z.string().min(1) }))
+          .default([]),
+      }),
+    )
+    .nullish(),
+});
+const GeminiNewSession = NewSession.extend({
+  ...ConfigOptions.shape,
+  models: z
+    .object({
+      availableModels: z.array(z.object({ modelId: z.string() })),
+    })
+    .nullish(),
+});
+
+type GeminiOptions = {
+  model?: string | undefined;
+  effort?: string | undefined;
+};
+
+function readGeminiOptions(
+  options: z.infer<typeof ConfigOptions>["configOptions"],
+  current: GeminiOptions = {},
+): GeminiOptions {
+  return {
+    model:
+      options?.find(({ id }) => id === "model")?.currentValue ?? current.model,
+    effort:
+      options?.find(({ id }) => id === "thought_level")?.currentValue ??
+      current.effort,
+  };
+}
+
+async function setGeminiOptions(
+  rpc: ReturnType<typeof spawnAcp>,
+  sessionId: string,
+  current: GeminiOptions,
+  target: GeminiOptions,
+  signal: AbortSignal,
+) {
+  let applied = current;
+  for (const [key, configId] of [
+    ["model", "model"],
+    ["effort", "thought_level"],
+  ] as const) {
+    const value = target[key];
+    if (value === undefined || value === applied[key]) continue;
+    const { configOptions } = await rpc.request(
+      "session/set_config_option",
+      { sessionId, configId, value },
+      ConfigOptions,
+      signal,
+    );
+    applied = readGeminiOptions(configOptions, { ...applied, [key]: value });
+  }
+  return applied;
+}
+
+export async function probeGeminiCapabilities(settings: ProbeSettings) {
+  const { signal } = settings;
+  signal.throwIfAborted();
+  const temporary = await mkdtemp(join(tmpdir(), "cyclades-gemini-probe-"));
+  try {
+    const cwd = await realpath(temporary);
+    signal.throwIfAborted();
+    const { args, env } = launchGemini(settings);
+    args.push("--log-file", "/dev/null");
+    await using rpc = spawnAcp(
+      args,
+      cwd,
+      env,
+      ({ id }) => {
+        if (id !== undefined) rpc.reject(id, -32601);
+      },
+      () => {},
+    );
+    await rpc.request(
+      "initialize",
+      {
+        protocolVersion: 1,
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+        },
+        clientInfo: { name: "cyclades", version: "0.1.0" },
+      },
+      z.object({ protocolVersion: z.literal(1) }),
+      signal,
+    );
+    const session = await rpc.request(
+      "session/new",
+      { cwd, mcpServers: [] },
+      GeminiNewSession,
+      signal,
+    );
+    const model = session.configOptions?.find(({ id }) => id === "model");
+    if (!model?.options.length)
+      throw new Error("No Gemini model options found.");
+    const thought = session.configOptions?.find(
+      ({ id }) => id === "thought_level",
+    );
+    const available = new Set(
+      session.models?.availableModels.map(({ modelId }) => modelId),
+    );
+    const efforts = EffortSchema.options.filter((effort) => effort !== "off");
+    const hasModelEfforts = model.options.some(({ value }) =>
+      efforts.some((effort) => available.has(`${value}-${effort}`)),
+    );
+    const modelCatalog = model.options.slice(0, 100).map(({ value, name }) =>
+      ModelOptionSchema.parse({
+        id: value,
+        name: name.slice(0, 128),
+        isDefault: value === model.currentValue,
+        efforts: efforts.filter((effort) =>
+          hasModelEfforts
+            ? available.has(`${value}-${effort}`)
+            : thought?.options.some(({ value }) => value === effort),
+        ),
+        supportsFast: false,
+      }),
+    );
+    return {
+      models: modelCatalog.map(({ id }) => id),
+      modelCatalog,
+      effort: modelCatalog.some(({ efforts }) => efforts.length > 0),
+      fast: false,
+    };
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
+  }
+}
+
 const ChatInitialize = Initialize.extend({
   agentCapabilities: Initialize.shape.agentCapabilities.extend({
     mcpCapabilities: z.object({ http: z.boolean() }).optional(),
@@ -651,6 +814,8 @@ export function createGeminiChatSession(
   let rpc: ReturnType<typeof spawnAcp> | undefined;
   let sessionId: string | undefined;
   let canClose = false;
+  let defaults: GeminiOptions = {};
+  let current: GeminiOptions = {};
   let active:
     | {
         chunks: string[];
@@ -784,8 +949,10 @@ export function createGeminiChatSession(
 
   return {
     async run(turn) {
-      if (turn.model !== undefined || turn.effort !== undefined)
-        throw new Error("Gemini chat uses the configured defaults.");
+      if (turn.fast === true)
+        throw new Error("Gemini does not support fast mode.");
+      if (turn.effort === "off")
+        throw new Error("Gemini does not support off effort.");
       const signal = AbortSignal.any([turn.signal, protocol.signal]);
       signal.throwIfAborted();
       if (rpc === undefined) {
@@ -864,13 +1031,25 @@ export function createGeminiChatSession(
               antigravity: { systemPrompt: { append: settings.instructions } },
             },
           },
-          NewSession,
+          GeminiNewSession,
           startup,
         );
         sessionId = session.sessionId;
+        defaults = readGeminiOptions(session.configOptions);
+        current = defaults;
       }
       if (sessionId === undefined)
         throw new Error("Gemini chat did not initialize.");
+      current = await setGeminiOptions(
+        rpc,
+        sessionId,
+        current,
+        {
+          model: turn.model ?? defaults.model,
+          effort: turn.effort ?? defaults.effort,
+        },
+        signal,
+      );
       const state = {
         chunks: [] as string[],
         onCall: turn.onCall,
@@ -907,6 +1086,7 @@ export function createGeminiChatSession(
               };
         return {
           reply: state.chunks.join(""),
+          model: ModelNameSchema.safeParse(current.model).data,
           ...(usage === undefined ? {} : { usage }),
         };
       } finally {

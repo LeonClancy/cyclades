@@ -173,6 +173,15 @@ button {
   padding: 0.55rem 0.75rem;
   min-width: 0;
 }
+.fast-control label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.fast-control small {
+  display: block;
+  margin-top: 0.25rem;
+}
 button {
   cursor: pointer;
   justify-self: start;

@@ -10,11 +10,36 @@ const Frame = z.object({
   result: z.unknown().optional(),
   error: z.unknown().optional(),
 });
-const mode = z.string().parse(process.env.CYC_GEMINI_MODE);
-const fixture = z.string().parse(process.env.CYC_GEMINI_FIXTURE);
+const probing = Bun.argv.includes("--log-file");
+const mode = probing ? "probe" : z.string().parse(process.env.CYC_GEMINI_MODE);
+const fixture = z
+  .string()
+  .parse(probing ? process.env.HOME : process.env.CYC_GEMINI_FIXTURE);
 const sessionId = "fixture-gemini";
 let turns = 0;
 let ready = false;
+let model = "fixture-default";
+let effort = "low";
+const configuration = () => ({
+  configOptions: [
+    {
+      id: "model",
+      currentValue: model,
+      options: [
+        { value: "fixture-default", name: "Default" },
+        { value: "fixture-model", name: "Configured" },
+      ],
+    },
+    {
+      id: "thought_level",
+      currentValue: effort,
+      options: [
+        { value: "low", name: "Low" },
+        { value: "high", name: "High" },
+      ],
+    },
+  ],
+});
 const send = (frame: object) =>
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`);
 function assert(value: boolean) {
@@ -81,7 +106,7 @@ function finish(text: string) {
   });
 }
 
-writeFileSync(`${fixture}/gemini-pid`, String(process.pid));
+if (!probing) writeFileSync(`${fixture}/gemini-pid`, String(process.pid));
 if (mode === "kill")
   process.on("SIGTERM", () => writeFileSync(`${fixture}/gemini-term`, "seen"));
 
@@ -118,6 +143,22 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     case "session/new": {
       assert(!ready && call.params?.cwd === process.cwd());
+      if (probing) {
+        send({
+          id: call.id,
+          result: {
+            sessionId,
+            ...configuration(),
+            models: {
+              availableModels: [
+                { modelId: "fixture-default-low" },
+                { modelId: "fixture-model-high" },
+              ],
+            },
+          },
+        });
+        break;
+      }
       const params = z
         .object({
           mcpServers: z.array(z.never()),
@@ -134,11 +175,31 @@ for await (const line of createInterface({ input: process.stdin })) {
           instructions.includes("Work branch: cyclades/"),
       );
       ready = true;
-      send({ id: call.id, result: { sessionId } });
+      send({ id: call.id, result: { sessionId, ...configuration() } });
+      break;
+    }
+    case "session/set_config_option": {
+      assert(ready && call.params?.sessionId === sessionId);
+      if (call.params?.configId === "model") {
+        assert(call.params.value === "fixture-model" && turns === 0);
+        model = "fixture-model";
+        effort = "low";
+      } else {
+        assert(
+          call.params?.configId === "thought_level" &&
+            call.params.value === "high" &&
+            model === "fixture-model" &&
+            turns === 0,
+        );
+        effort = "high";
+      }
+      send({ id: call.id, result: configuration() });
       break;
     }
     case "session/prompt": {
       assert(ready && call.params?.sessionId === sessionId);
+      if (mode === "flow")
+        assert(model === "fixture-model" && effort === "high");
       const [prompt] = z
         .tuple([z.object({ type: z.literal("text"), text: z.string() })])
         .parse(call.params?.prompt);

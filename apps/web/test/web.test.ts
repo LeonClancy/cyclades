@@ -47,6 +47,7 @@ const registration: Omit<Register, "type"> = {
       contextInjection: true,
       usage: "full",
       isolation: "builtin-sandbox",
+      fast: true,
     },
   },
 };
@@ -371,9 +372,15 @@ test("session authentication, strict CSRF and security headers protect Web Admin
   const html = await (await unauthenticated("/")).text();
   expect(html).toContain('src="/app.js"');
   expect(html).toContain('href="/app.css"');
-  expect(await (await unauthenticated("/app.js")).text()).not.toContain(
-    "innerHTML",
-  );
+  const source = resolve(import.meta.dir, "../src");
+  for await (const path of new Bun.Glob("**/*.{js,ts,html,css}").scan({
+    cwd: source,
+  })) {
+    const text = await Bun.file(join(source, path)).text();
+    expect(text).not.toMatch(
+      /\b(innerHTML|outerHTML|insertAdjacentHTML|eval)\b|\bdocument\s*\.\s*write(?:ln)?\b/,
+    );
+  }
 
   const token = await Bun.file(delosTokenFile).text();
   const log = spyOn(console, "error");
@@ -582,7 +589,7 @@ test("Web Admin drives work, event replay, Telegram sessions and token managemen
     await value(await request("/api/groups", "POST", group)),
   ).toMatchObject({ type: "group", group });
   const title = '<img src="x" onerror="window.injected=true">';
-  const changed = { ...group, trigger: "always", title };
+  const changed = { ...group, trigger: "always", title, defaultFast: true };
   expect(
     await value(await request("/api/groups", "POST", changed)),
   ).toMatchObject({ type: "group", group: changed });
@@ -621,12 +628,13 @@ test("Web Admin drives work, event replay, Telegram sessions and token managemen
     throw new Error("Expected test chat.");
   expect(ExecChatCommandSchema.parse(await motu.next())).toMatchObject({
     method: "exec.chat",
-    params: { sessionId: chat.value.sessionId },
+    params: { sessionId: chat.value.sessionId, fast: true },
   });
   const { sessionId, turnId } = chat.value;
   const completedTrace = {
     agent: "claude" as const,
     model: "claude-sonnet-4-5",
+    fast: true,
     mode: "chat" as const,
     machine: "desk",
     durationMs: 1250,
@@ -747,11 +755,12 @@ test("Web Admin drives work, event replay, Telegram sessions and token managemen
       await request("/api/sessions/switch", "POST", {
         scope,
         model: "test-model",
+        fast: false,
       }),
     ),
   ).toMatchObject({
     type: "chatSession",
-    session: { id: sessionId, model: "test-model" },
+    session: { id: sessionId, model: "test-model", fast: false },
   });
   const reset = await value(
     await request("/api/sessions/new", "POST", { scope }),

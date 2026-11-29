@@ -9,6 +9,10 @@ test("chat and Archon describe their tools and authorization boundary", () => {
     "no local file or shell tools. Web tools are available",
   );
   expect(chatInstructions("chat", "desk")).not.toContain("cyclades_");
+  expect(chatInstructions("chat", "desk")).not.toContain("one web search");
+  expect(chatInstructions("chat", "desk", true)).toContain(
+    "prefer one web search",
+  );
   const archon = chatInstructions("archon", "desk", true);
   expect(archon.match(/cyclades_\w+/g)).toHaveLength(6);
   expect(archon).toContain("Never approve");
