@@ -10,17 +10,22 @@ import {
 import { join, resolve } from "node:path";
 import {
   type ChatNotification,
+  type ChatToolCall,
+  ChatTurnIdSchema,
   type EventRecord,
   type ExecutionEvent,
+  type MotuChatReportParams,
   MotuRegisterParamsSchema,
   MotuReportParamsSchema,
   RpcNotificationSchema,
   RpcRequestSchema,
+  SessionIdSchema,
   WorkIdSchema,
 } from "@cyclades/contract";
 import { z } from "zod";
 import { connectDelos } from "../../delos/src/io/client";
 import { startDelos } from "../../delos/src/main";
+import { createMotuChats } from "../src/control/chat";
 import { createMotu } from "../src/control/motu";
 import type {
   AdapterFactory,
@@ -40,6 +45,7 @@ import {
   probeCodexCapabilities,
 } from "../src/io/adapters/codex/session";
 import {
+  createGeminiChatSession,
   createGeminiSession,
   geminiCapabilities,
   probeGeminiCapabilities,
@@ -1632,6 +1638,123 @@ test("stdio discovery maps model options and disposes probes after success, erro
   await verifyCleanup("gemini");
 });
 
+test.each([
+  {
+    subtype: "error_during_execution",
+    is_error: true,
+    errors: ["Sandbox required: private-fixture"],
+    expected: "Sandbox required: [redacted]",
+  },
+  {
+    subtype: "error_during_execution",
+    is_error: false,
+    result: "Sandbox unavailable",
+    expected: "Sandbox unavailable",
+  },
+  {
+    subtype: "success",
+    is_error: true,
+    result: "Provider rejected the request",
+    expected: "Provider rejected the request",
+  },
+  {
+    subtype: "success",
+    is_error: false,
+    result: "Unverified reply",
+    expected: "Claude did not verify its chat tools.",
+  },
+])(
+  "Claude pre-init result is reported as $expected",
+  async ({ expected, ...result }) => {
+    using temp = fixture();
+    const chats = createMotuChats(
+      config(temp.path),
+      {
+        adapters: {
+          claude: (session) =>
+            createClaudeChatSession(claudeEffortOptions, session, () => ({
+              close() {},
+              async setModel() {},
+              async setMaxThinkingTokens() {},
+              async applyFlagSettings() {},
+              async *[Symbol.asyncIterator]() {
+                yield { type: "result", ...result };
+              },
+            })),
+        },
+        async prepare() {
+          return { path: temp.path, async [Symbol.asyncDispose]() {} };
+        },
+        createArchonMcp() {
+          throw new Error("Unexpected Archon MCP.");
+        },
+      },
+      ["private-fixture"],
+    );
+    const report = Promise.withResolvers<MotuChatReportParams>();
+    try {
+      chats.command(
+        {
+          jsonrpc: "2.0",
+          method: "exec.chat",
+          params: {
+            sessionId: SessionIdSchema.parse(crypto.randomUUID()),
+            turnId: ChatTurnIdSchema.parse(crypto.randomUUID()),
+            agent: "claude",
+            mode: "chat",
+            text: "Hello",
+            resetNativeSession: false,
+          },
+        },
+        {
+          async reportChat(params) {
+            report.resolve(params);
+          },
+          async archonCall() {
+            throw new Error("Unexpected Archon call.");
+          },
+        },
+      );
+      expect((await report.promise).event).toMatchObject({
+        type: "failed",
+        reason: "executionError",
+        trace: { error: expected },
+      });
+    } finally {
+      await chats.closeAll();
+    }
+  },
+);
+
+test.each([
+  "mcp_cyclades_shell",
+  "mcp_other_cyclades_list_machines",
+  "run_command",
+])("Gemini Archon rejects the disabled tool %s", async (name) => {
+  using temp = fixture();
+  await using session = createGeminiChatSession({
+    cwd: join(temp.path, "workspace"),
+    mode: "archon",
+    instructions: "Test chat",
+    environment: { HOME: temp.path, CHAT_FIXTURE_TOOL: name },
+    deniedPaths: [],
+    allowWeb: true,
+    archonMcp: { url: "http://127.0.0.1:1", token: "fixture" },
+    binaryPath: await fakeChatBinary(temp.path),
+  });
+  const calls: ChatToolCall[] = [];
+  const signal = AbortSignal.timeout(3_000);
+  await expect(
+    session.run({
+      text: "Hello",
+      signal,
+      onCall: (call) => calls.push(call),
+    }),
+  ).rejects.toThrow();
+  expect(signal.aborted).toBe(false);
+  expect(calls).toMatchObject([{ name, status: "error" }]);
+});
+
 test("real delos and motu resume three fake chat adapters, hand off history and close Archon resources", async () => {
   using temp = fixture();
   const dataDir = join(temp.path, "delos");
@@ -2114,7 +2237,31 @@ test("real delos and motu resume three fake chat adapters, hand off history and 
       throw new Error("Codex did not receive Archon MCP.");
 
     expect(await change(direct, "gemini")).toMatchObject({ ok: true });
-    await say(direct, "continue again", "gemini reply 1");
+    const geminiArchon = await say(direct, "continue again", "gemini reply 1");
+    expect(
+      await cli.request({
+        type: "chatHistory",
+        sessionId: geminiArchon.sessionId,
+        limit: 1,
+      }),
+    ).toMatchObject({
+      ok: true,
+      value: {
+        type: "chatHistory",
+        messages: [
+          {
+            trace: {
+              calls: [
+                {
+                  name: "mcp_cyclades_cyclades_list_machines",
+                  status: "ok",
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
     await deadChatChild(codexArchon.pid);
     await expect(fetch(codexArchon.url)).rejects.toThrow();
     await begin(direct, "hold");

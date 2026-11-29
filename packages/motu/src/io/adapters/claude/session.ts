@@ -544,8 +544,16 @@ export function createClaudeSession(
   };
 }
 
-const ChatResult = z.object({
-  type: z.literal("result"),
+const ChatResultMessage = z.object({ type: z.literal("result") });
+const ChatResultEnvelope = ChatResultMessage.extend({
+  subtype: z.string(),
+  is_error: z.boolean(),
+});
+const ChatErrorDetails = z.object({
+  errors: z.array(z.string()).optional(),
+  result: z.string().optional(),
+});
+const ChatResult = ChatResultEnvelope.extend({
   subtype: z.literal("success"),
   is_error: z.literal(false),
   result: z.string().min(1),
@@ -800,11 +808,16 @@ export function createClaudeChatSession(
             }
             continue;
           }
-          if (
-            !z.object({ type: z.literal("result") }).safeParse(item.value)
-              .success
-          )
-            continue;
+          if (!ChatResultMessage.safeParse(item.value).success) continue;
+          const result = ChatResultEnvelope.parse(item.value);
+          if (result.is_error || result.subtype !== "success") {
+            const { data } = ChatErrorDetails.safeParse(item.value);
+            throw new Error(
+              data?.errors?.[0]?.trim() ||
+                data?.result?.trim() ||
+                "Claude chat failed.",
+            );
+          }
           if (!verified)
             throw new Error("Claude did not verify its chat tools.");
           const data = ChatResult.parse(item.value);

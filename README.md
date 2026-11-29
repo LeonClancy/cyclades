@@ -73,6 +73,8 @@ bun run cyc -- watch "$work_id"
 }
 ```
 
+在 Ubuntu 24.04 等用 AppArmor 限制非特權 user namespace 的 Linux 環境，請為 `/usr/bin/bwrap` 設定允許使用 user namespace 的 AppArmor profile。缺少這項設定時，Claude Code 內建的 sandbox 無法啟動。
+
 用同一個暫存 demo repo 依序派工。每次用 `watch` 回答決策與核准，看到完成事件後按 Ctrl+C 離開觀看，再換下一家。
 
 ```sh

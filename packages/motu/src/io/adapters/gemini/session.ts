@@ -804,7 +804,7 @@ const ChatInitialize = Initialize.extend({
 });
 const ChatClose = z.object({}).or(z.null());
 const ToolName =
-  /^(?:mcp__cyclades__)?cyclades_(?:list_machines|list_works|show_work|start_work|send_work|stop_work)$/;
+  /^(?:mcp__?cyclades__?)?cyclades_(?:list_machines|list_works|show_work|start_work|send_work|stop_work)$/;
 
 export function createGeminiChatSession(
   settings: ChatSessionSettings,

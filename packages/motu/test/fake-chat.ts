@@ -330,7 +330,31 @@ for await (const line of createInterface({ input: process.stdin })) {
         });
       }
       if (text.endsWith("hold")) break;
-      if (mcp !== undefined) await mcpListMachines(mcp);
+      if (mcp !== undefined) {
+        const fixtureTool = process.env.CHAT_FIXTURE_TOOL;
+        if (codex) await mcpListMachines(mcp);
+        else {
+          const name = fixtureTool ?? "mcp_cyclades_cyclades_list_machines";
+          notify("session/update", {
+            sessionId: nativeId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: turnId,
+              name,
+              status: "in_progress",
+            },
+          });
+          if (fixtureTool === undefined) await mcpListMachines(mcp);
+          notify("session/update", {
+            sessionId: nativeId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: turnId,
+              status: "completed",
+            },
+          });
+        }
+      }
       const reply = `${provider} reply ${round}`;
       if (codex) {
         notify("item/completed", {
