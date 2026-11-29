@@ -14,6 +14,7 @@ import {
 import type { connectDelos, DelosClient } from "@cyclades/delos/client";
 import { parseCallback } from "../logic/callback";
 import { type BotCommand, parseCommand } from "../logic/commands";
+import { formatTelegramMessages } from "../logic/format";
 import {
   awaiting,
   boundedText,
@@ -71,6 +72,7 @@ export type BotPort = {
     text: string,
     markup?: Markup,
     replyToMessageId?: number,
+    options?: { parseMode?: "HTML"; fallbackText?: string },
   ): Promise<number>;
   sendTyping(chatId: TelegramChatId, signal?: AbortSignal): Promise<void>;
   clearButtons(chatId: TelegramChatId, messageId: number): Promise<void>;
@@ -691,16 +693,26 @@ async function runSession(
         return;
       typing.get(notification.turnId)?.abort();
       pendingReplies?.add(notification.turnId);
-      enqueueDelivery(
-        () =>
-          bot.send(
+      enqueueDelivery(async () => {
+        if (!("text" in notification)) {
+          await bot.send(notification.scope.chatId, chatError());
+          return;
+        }
+        const chunks = formatTelegramMessages(notification.text);
+        if (chunks.length === 0) {
+          await bot.send(notification.scope.chatId, chatError());
+          return;
+        }
+        for (const chunk of chunks) {
+          await bot.send(
             notification.scope.chatId,
-            "text" in notification
-              ? boundedText(notification.text) || chatError()
-              : chatError(),
-          ),
-        "Telegram chat delivery failed.",
-      );
+            chunk.html,
+            undefined,
+            undefined,
+            { parseMode: "HTML", fallbackText: chunk.plain },
+          );
+        }
+      }, "Telegram chat delivery failed.");
     }, session);
     if (!chatSubscribed.ok) {
       if (chatSubscribed.error.code !== "unavailable")

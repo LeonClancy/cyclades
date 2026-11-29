@@ -168,7 +168,9 @@ export function createMotuChats(
       });
       signal.throwIfAborted();
       const result = typeof raw === "string" ? { reply: raw } : raw;
-      const cleaned = cleanText(result.reply, activeSecrets());
+      const cleaned = cleanText(result.reply, activeSecrets(), {
+        maxBytes: 32_768,
+      });
       if (cleaned.trim() === "") throw new Error("Chat reply is empty.");
       const resolvedModel = result.model ?? model ?? config?.model;
       const resolvedEffort = effort ?? config?.effort;

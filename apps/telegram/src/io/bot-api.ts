@@ -53,6 +53,7 @@ export async function openBotApi(
     schema: z.ZodType<T>,
     signal?: AbortSignal,
   ): Promise<T> {
+    let lastStatus: number | undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
       let response: Response;
       let payload: unknown;
@@ -68,6 +69,7 @@ export async function openBotApi(
           signal:
             signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
         });
+        lastStatus = response.status;
         payload = await response.json();
       } catch {
         throw new Error(`Telegram ${method} request failed.`);
@@ -87,7 +89,10 @@ export async function openBotApi(
         throw new Error(`Telegram ${method} request canceled.`);
       }
     }
-    throw new Error(`Telegram ${method} response rejected.`);
+    const rejected = new Error(`Telegram ${method} response rejected.`);
+    if (lastStatus !== undefined)
+      (rejected as Error & { status?: number }).status = lastStatus;
+    throw rejected;
   }
 
   return {
@@ -112,22 +117,45 @@ export async function openBotApi(
         identity,
       );
     },
-    async send(chatId, text, markup, replyToMessageId) {
-      const message = await call(
-        "sendMessage",
-        {
-          chat_id: chatId,
-          text,
-          reply_markup: markup,
-          reply_parameters:
-            replyToMessageId === undefined
-              ? undefined
-              : { message_id: replyToMessageId },
-          link_preview_options: { is_disabled: true },
-        },
-        MessageSchema,
-      );
-      return message.message_id;
+    async send(chatId, text, markup, replyToMessageId, options) {
+      const base = {
+        chat_id: chatId,
+        reply_markup: markup,
+        reply_parameters:
+          replyToMessageId === undefined
+            ? undefined
+            : { message_id: replyToMessageId },
+        link_preview_options: { is_disabled: true },
+      };
+      try {
+        const message = await call(
+          "sendMessage",
+          {
+            ...base,
+            text,
+            ...(options?.parseMode === undefined
+              ? {}
+              : { parse_mode: options.parseMode }),
+          },
+          MessageSchema,
+        );
+        return message.message_id;
+      } catch (error) {
+        if (
+          options?.parseMode !== undefined &&
+          options.fallbackText !== undefined &&
+          error instanceof Error &&
+          (error as Error & { status?: number }).status === 400
+        ) {
+          const message = await call(
+            "sendMessage",
+            { ...base, text: options.fallbackText },
+            MessageSchema,
+          );
+          return message.message_id;
+        }
+        throw error;
+      }
     },
     async sendTyping(chatId, signal) {
       await call(

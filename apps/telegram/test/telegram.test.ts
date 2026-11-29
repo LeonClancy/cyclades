@@ -122,6 +122,7 @@ function fakeBot() {
     id: number;
     account: string;
     text: string;
+    parseMode?: string | undefined;
     markup?: z.infer<typeof Markup> | undefined;
     replyTo?: number | undefined;
   }[] = [];
@@ -133,6 +134,7 @@ function fakeBot() {
   let confirmed = 0;
   let throttle = false;
   let failCommands = false;
+  let rejectHtml = false;
   let ambiguous: string | undefined;
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -184,19 +186,33 @@ function fakeBot() {
               { status: 429 },
             );
           }
-          const { chat_id, text, reply_markup, reply_parameters } = z
-            .object({
-              chat_id: TextOrNumber,
-              text: z.string(),
-              reply_markup: Markup.optional(),
-              reply_parameters: z.object({ message_id: z.int() }).optional(),
-            })
-            .parse(input);
+          const { chat_id, text, parse_mode, reply_markup, reply_parameters } =
+            z
+              .object({
+                chat_id: TextOrNumber,
+                text: z.string(),
+                parse_mode: z.string().optional(),
+                reply_markup: Markup.optional(),
+                reply_parameters: z.object({ message_id: z.int() }).optional(),
+              })
+              .parse(input);
+          if (rejectHtml && parse_mode === "HTML") {
+            rejectHtml = false;
+            return Response.json(
+              {
+                ok: false,
+                error_code: 400,
+                description: "Bad Request: can't parse entities",
+              },
+              { status: 400 },
+            );
+          }
           const id = sent.length + 1;
           sent.push({
             id,
             account: String(chat_id),
             text,
+            parseMode: parse_mode,
             markup: reply_markup,
             replyTo: reply_parameters?.message_id,
           });
@@ -257,6 +273,9 @@ function fakeBot() {
     },
     rateLimitNextSend() {
       throttle = true;
+    },
+    rejectNextHtml() {
+      rejectHtml = true;
     },
     loseNextReplyContaining(text: string) {
       ambiguous = text;
@@ -1526,3 +1545,162 @@ test("startTelegram continues with a warning when setMyCommands fails", async ()
     ),
   ).toBeDefined();
 });
+
+test("openBotApi sends HTML parse_mode and falls back to plain text on HTTP 400", async () => {
+  using temp = fixture();
+  const botTokenFile = join(temp.path, "bot.token");
+  writeFileSync(botTokenFile, `${syntheticToken}\n`, { mode: 0o600 });
+  await using api = fakeBot();
+  const bot = await openBotApi(botTokenFile, api.url);
+  const chatId = TelegramChatIdSchema.parse(String(account));
+
+  await bot.send(chatId, "<b>天氣</b>", undefined, undefined, {
+    parseMode: "HTML",
+    fallbackText: "天氣",
+  });
+  expect(api.sent.at(-1)).toMatchObject({
+    text: "<b>天氣</b>",
+    parseMode: "HTML",
+  });
+
+  api.rejectNextHtml();
+  await bot.send(chatId, "<b>bad <tag></b>", undefined, undefined, {
+    parseMode: "HTML",
+    fallbackText: "fallback plain text",
+  });
+  expect(api.sent.at(-1)).toMatchObject({
+    text: "fallback plain text",
+    parseMode: undefined,
+  });
+});
+
+test("chat delivery formats Markdown to Telegram HTML and splits replies over 4096 chars", async () => {
+  using temp = fixture();
+  const dataDir = join(temp.path, "delos");
+  const delosTokenFile = join(temp.path, "telegram.token");
+  const botTokenFile = join(temp.path, "bot.token");
+  const motuToken = "d".repeat(64);
+  const telegramToken = "e".repeat(64);
+  const cliToken = join(temp.path, "cli.token");
+  const cliSecret = "f".repeat(64);
+  mkdirSync(dataDir);
+  {
+    using store = openStore(join(dataDir, "delos.sqlite"));
+    for (const [token, role, subject] of [
+      [motuToken, "motu", "desk"],
+      [telegramToken, "telegram", "work"],
+      [cliSecret, "cli", "owner"],
+    ] as const) {
+      store.issueToken(
+        TokenIdSchema.parse(crypto.randomUUID()),
+        new Bun.CryptoHasher("sha256").update(token).digest("hex"),
+        role,
+        subject,
+        Date.now(),
+      );
+    }
+  }
+  writeFileSync(delosTokenFile, `${telegramToken}\n`, { mode: 0o600 });
+  writeFileSync(botTokenFile, `${syntheticToken}\n`, { mode: 0o600 });
+  writeFileSync(cliToken, `${cliSecret}\n`, { mode: 0o600 });
+
+  const longLine = "測".repeat(4200);
+  const chatAdapter: ChatAdapterFactory = () => ({
+    async run({ text }) {
+      if (text === "long") return longLine;
+      return [
+        "* **11/30（週一）**",
+        "  * **天氣**：晴時多雲",
+        "資料來源：[中央氣象署 (cwa.gov.tw)](https://example.com/cwa)",
+      ].join("\n");
+    },
+    async [Symbol.asyncDispose]() {},
+  });
+
+  await using api = fakeBot();
+  await using delos = startDelos({ dataDir, port: 0 });
+  await using _motu = await startMotu(
+    {
+      name: "desk",
+      dataDir: join(temp.path, "motu"),
+      home: temp.path,
+      environment: { HOME: temp.path },
+      extraEnv: [],
+      deniedPaths: [],
+      privatePaths: [],
+      allowedDomains: [],
+      allowWeb: false,
+      repos: {},
+    },
+    delos.url,
+    motuToken,
+    {
+      claude: {
+        capabilities: claudeCapabilities,
+        create() {
+          throw new Error("unused");
+        },
+      },
+      codex: {
+        capabilities: codexCapabilities,
+        create() {
+          throw new Error("unused");
+        },
+      },
+      gemini: {
+        capabilities: geminiCapabilities,
+        create() {
+          throw new Error("unused");
+        },
+      },
+    },
+    { claude: chatAdapter, codex: chatAdapter, gemini: chatAdapter },
+  );
+
+  const cliConfig = join(temp.path, "cyc.json");
+  await Bun.write(
+    cliConfig,
+    JSON.stringify({ url: delos.url, tokenFile: cliToken }),
+  );
+  await run(
+    "cyc",
+    "--config",
+    cliConfig,
+    "bind",
+    "telegram",
+    "--bot",
+    "work",
+    "--account",
+    String(account),
+  );
+
+  await using _telegram = await startTelegram(
+    {
+      delosUrl: delos.url,
+      delosTokenFile,
+      botTokenFile,
+      bot: "work",
+      dataDir: join(temp.path, "telegram"),
+    },
+    api.url,
+  );
+
+  api.message("weather");
+  const formatted = await until(() =>
+    api.sent.find(({ text }) => text.includes("<b>11/30（週一）</b>")),
+  );
+  expect(formatted.parseMode).toBe("HTML");
+  expect(formatted.text).toContain("• <b>11/30（週一）</b>");
+  expect(formatted.text).toContain("  ◦ <b>天氣</b>：晴時多雲");
+  expect(formatted.text).toContain(
+    '<a href="https://example.com/cwa">中央氣象署 (cwa.gov.tw)</a>',
+  );
+
+  const beforeLong = api.sent.length;
+  api.message("long");
+  await until(() => (api.sent.length >= beforeLong + 2 ? true : undefined));
+  const chunks = api.sent.slice(beforeLong);
+  expect(chunks).toHaveLength(2);
+  expect(chunks.map((c) => c.text).join("")).toBe(longLine);
+  expect(chunks.every((c) => c.parseMode === "HTML")).toBe(true);
+}, 15_000);
