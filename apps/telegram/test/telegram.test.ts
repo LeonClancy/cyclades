@@ -1443,6 +1443,7 @@ test("Telegram routes private Archon and allowlisted group chat through real del
     fast?: boolean | undefined;
   }[] = [];
   let nativeCount = 0;
+  const managedGroup = { bot: "work", chatId: "-100456" };
   const releaseReply = Promise.withResolvers<void>();
   const releaseDisconnect = Promise.withResolvers<void>();
   const chatAdapter =
@@ -1466,6 +1467,44 @@ test("Telegram routes private Archon and allowlisted group chat through real del
           if (settings.mode === "chat")
             expect(settings.archonMcp).toBeUndefined();
           else expect(settings.archonMcp).toBeDefined();
+
+          if (
+            text.endsWith("檢查白名單") ||
+            text.endsWith("加入測試群組") ||
+            text.endsWith("移除測試群組")
+          ) {
+            const mcp = settings.archonMcp;
+            if (mcp === undefined) throw new Error("Missing Archon endpoint.");
+            if (text.endsWith("檢查白名單")) {
+              const groups = await archonTool(mcp, "cyclades_list_groups", {
+                bot: managedGroup.bot,
+              });
+              expect(groups).toMatchObject({ result: { isError: false } });
+              if (!("result" in groups))
+                throw new Error("Could not list groups.");
+              return groups.result.content[0]?.text ?? "";
+            }
+            const adding = text.endsWith("加入測試群組");
+            const result = await archonTool(
+              mcp,
+              adding ? "cyclades_add_group" : "cyclades_remove_group",
+              adding
+                ? {
+                    ...managedGroup,
+                    title: "測試群組",
+                    trigger: "always",
+                    agent: "codex",
+                  }
+                : managedGroup,
+            );
+            expect(result).toMatchObject({
+              result: {
+                isError: false,
+                content: [{ text: expect.stringContaining("approvalPending") }],
+              },
+            });
+            return "等待白名單核准";
+          }
 
           if (text === "typing reply") {
             await releaseReply.promise;
@@ -1730,6 +1769,73 @@ test("Telegram routes private Archon and allowlisted group chat through real del
   const failed = await say("fail for this chat", "聊天暫時無法完成");
   expect(failed.text).not.toContain("synthetic backend failure");
   await say("一般私訊", "此帳號未綁定", { from: outsider });
+
+  async function expectManagedGroups(expected: object[]) {
+    const result = await cli.request({
+      type: "listGroups",
+      bot: managedGroup.bot,
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      value: { type: "groups", groups: expected },
+    });
+  }
+  async function confirmGroupChange(
+    adding: boolean,
+    allow: boolean,
+    checkOwner = false,
+  ) {
+    const last = api.sent.length;
+    await say(adding ? "加入測試群組" : "移除測試群組", "等待白名單核准");
+    const prompt = await until(() =>
+      api.sent
+        .slice(last)
+        .find(({ text }) => text.includes(`群組 ID：${managedGroup.chatId}`)),
+    );
+    expect(prompt.account).toBe(String(account));
+    expect(prompt.text).toContain(adding ? "新增或更新" : "移除");
+    const data =
+      prompt.markup?.inline_keyboard?.[0]?.[allow ? 0 : 1]?.callback_data;
+    if (data === undefined) throw new Error("Missing confirmation button.");
+    await expectManagedGroups(adding ? [] : [managedGroup]);
+    if (checkOwner) {
+      const groupClick = api.button(prompt.id, data, {
+        chat: -100456,
+        type: "supergroup",
+      });
+      const outsiderClick = api.button(prompt.id, data, { from: outsider });
+      expect(
+        await until(() => api.callbacks.find(({ id }) => id === outsiderClick)),
+      ).toMatchObject({ text: "此帳號未綁定。" });
+      expect(api.callbacks.some(({ id }) => id === groupClick)).toBe(false);
+      await expectManagedGroups([]);
+    }
+    const click = api.button(prompt.id, data);
+    expect(
+      await until(() => api.callbacks.find(({ id }) => id === click)),
+    ).toMatchObject({
+      text: allow ? "已更新群組白名單。" : "已拒絕，白名單沒有變動。",
+    });
+    return { messageId: prompt.id, data };
+  }
+  await confirmGroupChange(true, false);
+  await expectManagedGroups([]);
+  const added = await confirmGroupChange(true, true, true);
+  await expectManagedGroups([
+    {
+      ...managedGroup,
+      title: "測試群組",
+      trigger: "always",
+      defaultAgent: "codex",
+    },
+  ]);
+  await say("檢查白名單", managedGroup.chatId);
+  await confirmGroupChange(false, false);
+  await expectManagedGroups([managedGroup]);
+  await confirmGroupChange(false, true);
+  const replay = api.button(added.messageId, added.data);
+  await until(() => api.callbacks.find(({ id }) => id === replay));
+  await expectManagedGroups([]);
 
   const dispatched = await say("查詢機器並派工", "Archon 已經派工");
   expect(dispatched.account).toBe(String(account));
