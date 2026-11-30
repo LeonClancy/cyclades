@@ -14,7 +14,11 @@ test("chat and Archon describe their tools and authorization boundary", () => {
     "prefer one web search",
   );
   const archon = chatInstructions("archon", "desk", true);
-  expect(archon.match(/cyclades_\w+/g)).toHaveLength(6);
+  expect(archon.match(/cyclades_\w+/g)).toHaveLength(9);
+  expect(archon).toContain("cyclades_list_groups");
+  expect(archon).toContain("cyclades_add_group");
+  expect(archon).toContain("cyclades_remove_group");
+  expect(archon).toContain("private Telegram confirmation buttons");
   expect(archon).toContain(
     "Decide yourself whether a message needs development work",
   );
