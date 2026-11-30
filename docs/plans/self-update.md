@@ -65,11 +65,13 @@
 | io | `src/io/config.ts`（擴充） | repo 設定加 `remote?: { url, baseBranch, sshKeyFile, knownHostsFile }`。`url` 只接受 `git@<host>:<owner>/<repo>.git`；兩個檔案路徑必須是絕對路徑且只含 `[A-Za-z0-9._/-]`，經 `realpath` 後加進拒絕讀取清單。有 `remote` 時 `pushDestination` 改為選填，兩者至少要有一個 |
 | logic | `src/logic/git-remote.ts`（新增） | 純函式：從 `remote` 設定產生 `GIT_SSH_COMMAND` 字串（`ssh -F /dev/null -i <key> -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<file>`，路徑字元已由 config 限制）；解析 `git diff --shortstat` 的輸出。branch 名稱驗證沿用 `src/logic/shell.ts` 的 `validWorkBranch` |
 | control | `src/control/ports.ts`（擴充） | `Repo` 加 `remote?`；`MotuPorts` 加 `refreshBase(repo, signal)`，回傳 `{ ok: true, base } \| { ok: false, reason: "network" \| "rejected" }` |
-| control | `src/control/motu.ts`（擴充） | 開工作前呼叫 `refreshBase`，失敗時回報 `failed`（工作尚未開始，沒有副作用）。對已完成的工作 `send` 前也呼叫；失敗時這次 `send` 回報暫時失敗，工作維持 `completed`，不打成 `failed`。`machineContext` 寫明最新 base 是 `refs/cyclades/base/<baseBranch>` |
+| control | `src/control/motu.ts`（擴充） | 開工作前呼叫 `refreshBase`，失敗時回報 `failed`（工作尚未開始，沒有副作用）。對已完成的工作 `send` 前也呼叫；失敗時照常送出（沿用舊的 base ref），只在本機稽核紀錄寫一筆警告，不改工作狀態、不新增事件（base 過期最壞只會讓合併回報 `notFastForward`）。`Worktree` 加選填的 `baseRef`，由 `prepareWorktree` 填入 |
 | io | `src/io/git.ts`（擴充） | `refreshBase`：用乾淨 git 設定，只在這一步允許 `ssh` protocol，抓 `baseBranch` 到 `refs/cyclades/base/<baseBranch>`，不動 repo 的工作目錄與使用者的 branch。`prepareWorktree` 在有 `remote` 時以這個 ref 為 base。`pushWorktree` 有 `remote` 時：本機 fetch 到暫存 bare repo 維持只允許 `file`，推到 GitHub 那一步才允許 `ssh`；回傳以目前 base ref 計算的 `diffStat`。連 GitHub 的指令 timeout 120 秒，失敗時保留遮蔽後的 stderr 寫進本機稽核紀錄，不送 delos |
 | main | `src/main.ts`（擴充） | 把 `logic/git-remote.ts` 的函式注入 `io/git.ts`（IO 層不能 import 邏輯層，見 `layers.md`） |
+| io | 各家 adapter `session.ts`（擴充） | 組工作提示、印出 Work branch 的地方，有 `baseRef` 時多印一行最新 base ref |
 
 - `refs/cyclades/base/*` 只由 motu 寫入；agent 的 sandbox 寫入範圍不變，只能讀這個 ref。
+- Telegram（`apps/telegram/src/logic/messages.ts`）：完成訊息有 commit 時顯示短 commit，有 `diffStat` 時顯示檔案數與增減行數。
 - 公開 API 不變。
 
 ### 3. 按鈕合併（第 2 步）
