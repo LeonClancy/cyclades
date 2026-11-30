@@ -24,14 +24,15 @@ export function allows(
     case "revokePairing":
     case "createBinding":
     case "listBindings":
-    case "upsertGroup":
-    case "removeGroup":
     case "chatList":
     case "chatHistory":
     case "listTokens":
     case "issueToken":
     case "revokeToken":
       return role === "cli" || role === "admin";
+    case "upsertGroup":
+    case "removeGroup":
+      return role === "cli" || role === "admin" || role === "archon";
     case "redeemPairing":
     case "chatSend":
       return role === "telegram";
@@ -41,7 +42,12 @@ export function allows(
     case "chatSubscribe":
       return role === "telegram" || role === "admin";
     case "listGroups":
-      return role === "cli" || role === "telegram" || role === "admin";
+      return (
+        role === "cli" ||
+        role === "telegram" ||
+        role === "admin" ||
+        role === "archon"
+      );
     case "machines":
     case "works":
     case "status":

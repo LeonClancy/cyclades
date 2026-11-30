@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   AgentSchema,
+  ApprovalIdSchema,
   EffortSchema,
   MachineIdSchema,
   MachineNameSchema,
@@ -14,6 +15,10 @@ export const ChatMessageIdSchema = z.uuid().brand<"ChatMessageId">();
 export const TelegramChatIdSchema = z
   .string()
   .regex(/^-?[1-9][0-9]{0,18}$/)
+  .brand<"TelegramChatId">();
+export const TelegramGroupChatIdSchema = z
+  .string()
+  .regex(/^-[1-9][0-9]{0,18}$/)
   .brand<"TelegramChatId">();
 export const ChatModeSchema = z.enum(["chat", "archon"]);
 export const GroupTriggerSchema = z.enum(["mention", "always"]);
@@ -106,10 +111,41 @@ export const ChatEventSchema = z.discriminatedUnion("type", [
   }),
 ]);
 const turn = { sessionId: SessionIdSchema, turnId: ChatTurnIdSchema };
+export const UpsertGroupSchema = TelegramGroupSchema.extend({
+  type: z.literal("upsertGroup"),
+  chatId: TelegramGroupChatIdSchema,
+  title: z.string().min(1).max(256).optional(),
+  defaultModel: ModelNameSchema.nullable().optional(),
+  defaultEffort: EffortSchema.nullable().optional(),
+  defaultFast: z.boolean().optional(),
+  machine: MachineNameSchema.nullable().optional(),
+});
+export const RemoveGroupSchema = z.strictObject({
+  type: z.literal("removeGroup"),
+  ...groupKey,
+  chatId: TelegramGroupChatIdSchema,
+});
+export const ListGroupsSchema = z.strictObject({
+  type: z.literal("listGroups"),
+  channel: TelegramChannelSchema.optional(),
+  bot: MachineNameSchema.optional(),
+});
+export const GroupChangeSchema = z.discriminatedUnion("type", [
+  UpsertGroupSchema,
+  RemoveGroupSchema,
+]);
+export type GroupChange = z.infer<typeof GroupChangeSchema>;
 const notification = { ...turn, scope: ChatScopeSchema };
 export const ChatNotificationSchema = z.union([
   z.strictObject({ ...notification, text: z.string().min(1) }),
   z.strictObject({ ...notification, error: z.string().min(1) }),
+  z.strictObject({
+    ...notification,
+    approval: z.strictObject({
+      approvalId: ApprovalIdSchema,
+      change: GroupChangeSchema,
+    }),
+  }),
   z.strictObject({ ...notification, started: z.literal(true) }),
 ]);
 export type TelegramGroup = z.infer<typeof TelegramGroupSchema>;
@@ -152,20 +188,6 @@ export const ChatCommandSchemas = [
     type: z.literal("createBinding"),
   }),
   z.strictObject({ type: z.literal("listBindings") }),
-  TelegramGroupSchema.extend({
-    type: z.literal("upsertGroup"),
-    title: z.string().min(1).max(256).optional(),
-    defaultModel: ModelNameSchema.nullable().optional(),
-    defaultEffort: EffortSchema.nullable().optional(),
-    defaultFast: z.boolean().optional(),
-    machine: MachineNameSchema.nullable().optional(),
-  }),
-  z.strictObject({ type: z.literal("removeGroup"), ...groupKey }),
-  z.strictObject({
-    type: z.literal("listGroups"),
-    channel: TelegramChannelSchema.optional(),
-    bot: MachineNameSchema.optional(),
-  }),
 ] as const;
 
 export const ChatExecuteSchema = z.strictObject({

@@ -247,7 +247,7 @@ test("roles can only call their own methods", () => {
       "chatSubscribe",
       "listGroups",
     ],
-    archon: archonOperations,
+    archon: [...archonOperations, "upsertGroup", "removeGroup", "listGroups"],
   };
   const methods = [
     ...ClientCommandSchema.options.map((schema) => schema.shape.type.value),

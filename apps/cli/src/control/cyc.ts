@@ -148,6 +148,7 @@ function printResult(
     case "groups":
       for (const group of value.groups) ports.print(groupSummary(group));
       break;
+    case "approvalPending":
     case "chatTurn":
     case "deployRequested":
     case "mergeRequested":

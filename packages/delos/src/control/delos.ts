@@ -1,5 +1,7 @@
 import {
   type Actor,
+  type ApprovalId,
+  ApprovalIdSchema,
   type ArchonCommand,
   type ChatEvent,
   ChatMessageIdSchema,
@@ -17,6 +19,7 @@ import {
   type ExecDeployCommand,
   type ExecMergeParams,
   type ExecutionEvent,
+  type GroupChange,
   isTerminal,
   type MachineId,
   MachineIdSchema,
@@ -104,11 +107,19 @@ type ChatQuery = Extract<
 >;
 type NativeChat = { agent: ChatSession["agent"]; machineId: MachineId };
 type ActiveTurn = NativeChat & { session: ChatSession; turnId: ChatTurnId };
+type WorkApproval = Extract<MotuCommand, { type: "answerApproval" }>;
 type WorkQuery =
-  | ArchonCommand
-  | Extract<ClientCommand, { type: "answerDecision" | "answerApproval" }>;
+  | Exclude<ArchonCommand, { type: "listGroups" } | GroupChange>
+  | Extract<ClientCommand, { type: "answerDecision" }>
+  | WorkApproval;
+type GroupApproval = {
+  scope: ChatScope;
+  change: GroupChange;
+  expiresAt: number;
+};
 
 const ok = { ok: true, value: { type: "ok" } } as const;
+const groupApprovalLifetime = 5 * 60 * 1_000;
 const pairingLifetime = 10 * 60 * 1_000;
 
 function sameOrigin(origin: Work["origin"], viewer: WorkOrigin): boolean {
@@ -139,6 +150,7 @@ export function createDelos(store: Store) {
     { role: "telegram"; bot: string } | { role: "admin" }
   >();
   const nativeChats = new Map<SessionId, NativeChat>();
+  const groupApprovals = new Map<ApprovalId, GroupApproval>();
   const activeTurns = new Map<SessionId, ActiveTurn>();
 
   function publish(record: EventRecord, origin: Work["origin"]) {
@@ -450,7 +462,7 @@ export function createDelos(store: Store) {
 
   function operate(
     command: Extract<
-      ClientCommand,
+      WorkQuery,
       { type: "send" | "stop" | "answerDecision" | "answerApproval" }
     >,
   ): Result {
@@ -823,6 +835,106 @@ export function createDelos(store: Store) {
     };
   }
 
+  function listGroups({
+    channel,
+    bot,
+  }: Extract<ClientCommand, { type: "listGroups" }>): Result {
+    return {
+      ok: true,
+      value: { type: "groups", groups: store.listGroups(channel, bot) },
+    };
+  }
+
+  function changeGroup(command: GroupChange): Result {
+    switch (command.type) {
+      case "upsertGroup": {
+        const { channel, bot, chatId, trigger, defaultAgent } = command;
+        const group = store.upsertGroup({
+          channel,
+          bot,
+          chatId,
+          trigger,
+          defaultAgent,
+          title: command.title ?? null,
+          defaultModel: command.defaultModel ?? null,
+          defaultEffort: command.defaultEffort ?? null,
+          defaultFast: command.defaultFast ?? false,
+          machine: command.machine ?? null,
+        });
+        return { ok: true, value: { type: "group", group } };
+      }
+      case "removeGroup":
+        return store.removeGroup(command)
+          ? ok
+          : failure("notFound", "Group not found.");
+    }
+  }
+
+  function requestGroupApproval(turn: ActiveTurn, change: GroupChange): Result {
+    const { scope, id: sessionId } = turn.session;
+    const now = Date.now();
+    for (const [id, pending] of groupApprovals) {
+      if (pending.expiresAt <= now) groupApprovals.delete(id);
+    }
+    for (const pending of groupApprovals.values()) {
+      if (
+        pending.scope.bot === scope.bot &&
+        pending.scope.chatId === scope.chatId
+      )
+        return failure(
+          "conflict",
+          "A group change is already awaiting your confirmation.",
+        );
+    }
+    const approvalId = ApprovalIdSchema.parse(crypto.randomUUID());
+    const notification: ChatNotification = {
+      sessionId,
+      turnId: turn.turnId,
+      scope,
+      approval: { approvalId, change },
+    };
+    let delivered = false;
+    for (const [peer, subscriber] of chatSubscriptions) {
+      if (subscriber.role === "telegram" && subscriber.bot === scope.bot)
+        delivered = peer.sendChatReply(notification) || delivered;
+    }
+    if (!delivered)
+      return failure(
+        "unavailable",
+        "Telegram private confirmation is unavailable.",
+      );
+    groupApprovals.set(approvalId, {
+      scope,
+      change,
+      expiresAt: now + groupApprovalLifetime,
+    });
+    return { ok: true, value: { type: "approvalPending", approvalId } };
+  }
+
+  function answerGroupApproval(
+    auth: Auth,
+    actor: Actor | undefined,
+    { approvalId, answer }: Extract<ClientCommand, { type: "answerApproval" }>,
+  ): Result {
+    if (auth.role !== "telegram" || actor === undefined)
+      return failure("forbidden", "Telegram private confirmation is required.");
+    const pending = groupApprovals.get(approvalId);
+    if (pending === undefined || pending.expiresAt <= Date.now()) {
+      groupApprovals.delete(approvalId);
+      return failure("notFound", "Group approval is no longer pending.");
+    }
+    const { scope, change } = pending;
+    if (
+      scope.bot !== auth.name ||
+      scope.channel !== actor.channel ||
+      scope.chatId !== String(actor.account) ||
+      !boundPrivateChat(scope)
+    )
+      return failure("forbidden", "Only the private chat owner can answer.");
+    groupApprovals.delete(approvalId);
+    return answer === "allow" ? changeGroup(change) : ok;
+  }
+
   function workQuery(command: WorkQuery, origin: WorkOrigin): Result {
     switch (command.type) {
       case "machines":
@@ -924,6 +1036,14 @@ export function createDelos(store: Store) {
       case "revokePairing": {
         const { channel, bot, account } = command;
         store.revokePairing(channel, bot, account);
+        for (const [id, { scope }] of groupApprovals) {
+          if (
+            scope.bot === bot &&
+            scope.channel === channel &&
+            (account === undefined || scope.chatId === String(account))
+          )
+            groupApprovals.delete(id);
+        }
         for (const [id, { binding }] of subscriptions) {
           if (
             binding?.bot === bot &&
@@ -941,9 +1061,12 @@ export function createDelos(store: Store) {
       case "send":
       case "stop":
       case "answerDecision":
-      case "answerApproval":
       case "events":
         return workQuery(command, origin);
+      case "answerApproval":
+        return command.workId === undefined
+          ? answerGroupApproval(auth, actor, command)
+          : workQuery({ ...command, workId: command.workId }, origin);
       case "merge":
         return merge(command);
       case "deployPrepare":
@@ -962,26 +1085,9 @@ export function createDelos(store: Store) {
           ok: true,
           value: { type: "bindings", bindings: store.listBindings() },
         };
-      case "upsertGroup": {
-        const { channel, bot, chatId, trigger, defaultAgent } = command;
-        const group = store.upsertGroup({
-          channel,
-          bot,
-          chatId,
-          trigger,
-          defaultAgent,
-          title: command.title ?? null,
-          defaultModel: command.defaultModel ?? null,
-          defaultEffort: command.defaultEffort ?? null,
-          defaultFast: command.defaultFast ?? false,
-          machine: command.machine ?? null,
-        });
-        return { ok: true, value: { type: "group", group } };
-      }
+      case "upsertGroup":
       case "removeGroup":
-        return store.removeGroup(command)
-          ? ok
-          : failure("notFound", "Group not found.");
+        return changeGroup(command);
       case "listGroups":
         if (
           role === "telegram" &&
@@ -989,16 +1095,10 @@ export function createDelos(store: Store) {
           command.bot !== name
         )
           return failure("forbidden", "Cannot list groups for another bot.");
-        return {
-          ok: true,
-          value: {
-            type: "groups",
-            groups: store.listGroups(
-              command.channel,
-              role === "telegram" ? name : command.bot,
-            ),
-          },
-        };
+        return listGroups({
+          ...command,
+          bot: role === "telegram" ? name : command.bot,
+        });
       case "chatSend":
       case "chatSwitch":
       case "chatNew":
@@ -1299,11 +1399,15 @@ export function createDelos(store: Store) {
         turn?.machineId !== machineId ||
         turn.turnId !== turnId ||
         turn.session.mode !== "archon" ||
+        turn.session.scope.kind !== "private" ||
         !boundPrivateChat(turn.session.scope) ||
         !allows("archon", command.type)
       ) {
         return failure("forbidden", "An active Archon turn is required.");
       }
+      if (command.type === "upsertGroup" || command.type === "removeGroup")
+        return requestGroupApproval(turn, command);
+      if (command.type === "listGroups") return listGroups(command);
       return workQuery(command, {
         role: "telegram",
         name: turn.session.scope.bot,

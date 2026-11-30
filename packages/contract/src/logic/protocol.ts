@@ -5,13 +5,17 @@ import {
   ChatMessageSchema,
   ChatSessionSchema,
   ChatTurnIdSchema,
+  ListGroupsSchema,
+  RemoveGroupSchema,
   SessionIdSchema,
   TelegramGroupSchema,
+  UpsertGroupSchema,
 } from "./chat";
 import { DeployCommandSchemas, DeploymentIdSchema } from "./deploy";
 import {
   AgentSchema,
   AnswerApprovalSchema,
+  ApprovalIdSchema,
   CapabilitiesSchema,
   DecisionIdSchema,
   EffortSchema,
@@ -123,7 +127,7 @@ export const SubscribeParamsSchema = SubscribeSchema.omit({
   subscriptionId: RequestIdSchema,
 });
 
-export const ArchonCommandSchema = z.discriminatedUnion("type", [
+const archonWorkSchemas = [
   z.strictObject({ type: z.literal("machines") }),
   z.strictObject({ type: z.literal("works") }),
   StatusSchema,
@@ -145,11 +149,21 @@ export const ArchonCommandSchema = z.discriminatedUnion("type", [
     workId: WorkIdSchema,
     afterSeq: CursorSchema.default(0),
   }),
+] as const;
+const groupSchemas = [
+  UpsertGroupSchema,
+  RemoveGroupSchema,
+  ListGroupsSchema,
+] as const;
+export const ArchonCommandSchema = z.discriminatedUnion("type", [
+  ...archonWorkSchemas,
+  ...groupSchemas,
 ]);
 export type ArchonCommand = z.infer<typeof ArchonCommandSchema>;
 
 export const ClientCommandSchema = z.discriminatedUnion("type", [
-  ...ArchonCommandSchema.options,
+  ...archonWorkSchemas,
+  ...groupSchemas,
   MergeSchema,
   ...DeployCommandSchemas,
   z.strictObject({
@@ -158,7 +172,7 @@ export const ClientCommandSchema = z.discriminatedUnion("type", [
     decisionId: DecisionIdSchema,
     text: z.string().min(1),
   }),
-  AnswerApprovalSchema,
+  AnswerApprovalSchema.partial({ workId: true }),
   SubscribeSchema,
   z.strictObject({
     type: z.literal("unsubscribe"),
@@ -316,6 +330,10 @@ export const ResponseValueSchema = z.discriminatedUnion("type", [
   z.strictObject({
     type: z.literal("bindings"),
     bindings: z.array(IdentityBindingSchema),
+  }),
+  z.strictObject({
+    type: z.literal("approvalPending"),
+    approvalId: ApprovalIdSchema,
   }),
   z.strictObject({ type: z.literal("group"), group: TelegramGroupSchema }),
   z.strictObject({
