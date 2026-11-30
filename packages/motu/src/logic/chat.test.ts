@@ -15,6 +15,9 @@ test("chat and Archon describe their tools and authorization boundary", () => {
   );
   const archon = chatInstructions("archon", "desk", true);
   expect(archon.match(/cyclades_\w+/g)).toHaveLength(6);
+  expect(archon).toContain(
+    "Decide yourself whether a message needs development work",
+  );
   expect(archon).toContain("Never approve");
   expect(archon).toContain("answer decision questions");
 });
