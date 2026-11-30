@@ -57,7 +57,7 @@ Cyclades 已部署在 Hangar 的 `cyclades` VM（Ubuntu 24.04），四個服務�
 - 部署與回滾由 `cyclades-deploy.service`（systemd oneshot）執行，不是 motu 的子行程；重啟 motu 不會殺掉部署流程。
 - 部署腳本是 bash，VM 上執行的是手動安裝的副本，不會隨部署自動換成新版。被更新的程式壞掉時，負責回滾的東西不能跟著壞。
 - 只部署 GitHub `main` 上的 commit。手動驗收時可以在 VM 的 root shell 用參數部署其他 commit，部署請求檔不能要求這件事。
-- 停服務前先備份 delos 與 telegram 的資料目錄；health check 不通過就自動還原備份與上一個 commit。
+- 停服務後、切換版本前，先備份 delos 與 telegram 的資料目錄（服務停下後才複製，避免拿到不一致的 SQLite 與 WAL）；health check 不通過就自動還原備份與上一個 commit。
 - 腳本在任何一步失敗都寫結果檔。重新啟動的 motu（新版或回滾後的舊版）讀結果檔回報 delos；腳本在停服務前就失敗時，還活著的 motu 直接回報。回滾也失敗時，腳本直接呼叫 Telegram Bot API 通知本人。
 - 部署結果在 delos 持久保存，等發起部署的入口重新連上後才送出並標記已送達。
 - 部署期間 delos 對這台機器拒絕新的派工與會喚醒工作的傳話。只有在沒有進行中的工作時才開始部署；聊天回合會被中斷。
