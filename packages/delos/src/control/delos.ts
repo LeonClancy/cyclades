@@ -11,14 +11,18 @@ import {
   type ClientCommand,
   DecisionIdSchema,
   type EventRecord,
+  type ExecMergeParams,
   type ExecutionEvent,
   isTerminal,
   type MachineId,
   MachineIdSchema,
+  MergeIdSchema,
+  type MergeUpdate,
   type MotuArchonCallParams,
   type MotuChatCommand,
   type MotuChatReportParams,
   type MotuCommand,
+  type MotuMergeReportParams,
   type Register,
   type RequestId,
   type Result,
@@ -41,6 +45,7 @@ import {
   groupChatText,
   needsChatHandoff,
 } from "../logic/chat";
+import { mergeTarget } from "../logic/merge";
 import {
   allows,
   answerTransition,
@@ -60,6 +65,8 @@ type Peer = {
   sendChatCommand(command: MotuChatCommand): boolean;
   sendEvent(subscriptionId: RequestId, record: EventRecord): boolean;
   sendCommand(command: MotuCommand, motuSeq: number): boolean;
+  sendMergeCommand(command: ExecMergeParams): boolean;
+  sendMergeUpdate(update: MergeUpdate): boolean;
 };
 type Query =
   | Exclude<ClientCommand, { type: "subscribe" }>
@@ -77,6 +84,7 @@ type Subscription = {
   workId: WorkId | undefined;
   afterSeq: number;
   origin: WorkOrigin | undefined;
+  mergeViewer?: WorkOrigin;
   binding: { bot: string; actor: Actor } | undefined;
 };
 type ChatQuery = Extract<
@@ -91,6 +99,10 @@ type WorkQuery =
 
 const ok = { ok: true, value: { type: "ok" } } as const;
 const pairingLifetime = 10 * 60 * 1_000;
+
+function sameOrigin(origin: Work["origin"], viewer: WorkOrigin): boolean {
+  return origin?.role === viewer.role && origin.name === viewer.name;
+}
 
 export function hashCredential(credential: string): string {
   return new Bun.CryptoHasher("sha256").update(credential).digest("hex");
@@ -131,6 +143,79 @@ export function createDelos(store: Store) {
         subscription.peer.sendEvent(subscriptionId, record);
       }
     }
+  }
+
+  function publishMerge(update: MergeUpdate) {
+    const origin = store.work(update.workId)?.origin ?? null;
+    const sent = new Map<Peer, boolean>();
+    for (const {
+      peer,
+      workId,
+      origin: filter,
+      mergeViewer,
+    } of subscriptions.values()) {
+      if (
+        mergeViewer === undefined ||
+        (workId !== undefined && workId !== update.workId) ||
+        (filter !== undefined && !sameOrigin(origin, filter))
+      )
+        continue;
+      const delivered = sent.get(peer) ?? peer.sendMergeUpdate(update);
+      sent.set(peer, delivered);
+      if (
+        delivered &&
+        (origin?.role !== "telegram" || sameOrigin(origin, mergeViewer))
+      )
+        store.notifyMerge(update.mergeId, Date.now());
+    }
+  }
+
+  function merge({
+    workId,
+    commit,
+  }: Extract<ClientCommand, { type: "merge" }>): Result {
+    const work = store.work(workId);
+    if (work === undefined) return failure("notFound", "Work not found.");
+    const motu = motus.get(work.machineId);
+    if (!motu?.ready) return failure("offline", "Machine is offline.");
+    const target = mergeTarget(
+      work,
+      store.machine(work.machineId)?.repoFeatures ?? {},
+      store.latestCompletion(workId),
+      commit,
+      store.hasActiveMerge(workId),
+    );
+    if (!target.ok) return target;
+    const mergeId = MergeIdSchema.parse(crypto.randomUUID());
+    if (
+      !store.requestMerge(
+        { mergeId, workId, commit, state: "requested" },
+        Date.now(),
+      )
+    )
+      return failure(
+        "conflict",
+        "Work already has a pending or successful merge.",
+      );
+    if (
+      !motu.peer.sendMergeCommand({
+        mergeId,
+        workId,
+        repo: work.repo,
+        branch: target.branch,
+        commit,
+      })
+    ) {
+      const update = store.finishMerge(
+        mergeId,
+        work.machineId,
+        "interrupted",
+        Date.now(),
+      );
+      if (update !== undefined) publishMerge(update);
+      return failure("offline", "Could not reach the machine.");
+    }
+    return { ok: true, value: { type: "mergeRequested", mergeId } };
   }
 
   function interrupt(work: Work) {
@@ -693,6 +778,8 @@ export function createDelos(store: Store) {
       case "answerApproval":
       case "events":
         return workQuery(command, origin);
+      case "merge":
+        return merge(command);
       case "createBinding": {
         const { type: _type, ...identity } = command;
         const binding = store.createBinding(identity, Date.now());
@@ -807,11 +894,26 @@ export function createDelos(store: Store) {
             return failure("unavailable", "Could not deliver event replay.");
           }
         }
+        if (command.mergeUpdates) {
+          for (const pending of store.pendingMergeUpdates(
+            command.workId,
+            filter,
+          )) {
+            if (!peer.sendMergeUpdate(pending.update))
+              return failure("unavailable", "Could not deliver merge results.");
+            if (
+              pending.origin?.role !== "telegram" ||
+              sameOrigin(pending.origin, origin)
+            )
+              store.notifyMerge(pending.update.mergeId, Date.now());
+          }
+        }
         subscriptions.set(subscriptionId, {
           peer,
           workId: command.workId,
           afterSeq: command.afterSeq,
           origin: filter,
+          ...(command.mergeUpdates ? { mergeViewer: origin } : {}),
           binding: actor === undefined ? undefined : { bot: name, actor },
         });
         return ok;
@@ -861,6 +963,7 @@ export function createDelos(store: Store) {
 
   for (const turn of store.pendingChatTurns())
     store.finishChatTurn({ ...turn, error: "interrupted" });
+  store.interruptMerges(Date.now());
 
   return {
     allows,
@@ -888,6 +991,7 @@ export function createDelos(store: Store) {
         name,
         capabilities: registration.capabilities,
         repos: registration.repos,
+        repoFeatures: registration.repoFeatures ?? {},
         online: false,
       });
       motus.set(machine.id, {
@@ -965,6 +1069,19 @@ export function createDelos(store: Store) {
       finishTurn(turn, event);
       return ok;
     },
+    mergeReport(
+      machineId: MachineId,
+      { mergeId, result }: MotuMergeReportParams,
+    ): Result {
+      const update = store.finishMerge(mergeId, machineId, result, Date.now());
+      if (update === undefined)
+        return failure(
+          "conflict",
+          "Merge is no longer pending on this machine.",
+        );
+      publishMerge(update);
+      return ok;
+    },
     archonCall(
       machineId: MachineId,
       { sessionId, turnId, command }: MotuArchonCallParams,
@@ -989,6 +1106,8 @@ export function createDelos(store: Store) {
       chatSubscriptions.delete(peer);
       if (machineId !== undefined && motus.get(machineId)?.peer === peer) {
         motus.delete(machineId);
+        for (const update of store.interruptMerges(Date.now(), machineId))
+          publishMerge(update);
         for (const [sessionId, native] of nativeChats)
           if (native.machineId === machineId) nativeChats.delete(sessionId);
         for (const turn of activeTurns.values())

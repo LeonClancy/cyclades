@@ -1,6 +1,8 @@
 import type {
   ChatNotification,
   ChatTrace,
+  Machine,
+  MergeUpdate,
   WorkOrigin,
 } from "@cyclades/contract";
 import { sql } from "drizzle-orm";
@@ -26,6 +28,10 @@ export const machines = sqliteTable("machines", {
   name: text().notNull().unique(),
   capabilities: text({ mode: "json" }).notNull(),
   repos: text({ mode: "json" }).notNull(),
+  repoFeatures: text("repo_features", { mode: "json" })
+    .$type<Machine["repoFeatures"]>()
+    .notNull()
+    .default({}),
 });
 
 export const works = sqliteTable("works", {
@@ -40,6 +46,27 @@ export const works = sqliteTable("works", {
   state: text().notNull(),
   origin: text({ mode: "json" }).$type<WorkOrigin>(),
 });
+
+export const merges = sqliteTable(
+  "merges",
+  {
+    id: text().primaryKey(),
+    workId: text("work_id")
+      .notNull()
+      .references(() => works.id),
+    commit: text().notNull(),
+    state: text().$type<MergeUpdate["state"]>().notNull(),
+    reason: text().$type<Extract<MergeUpdate, { state: "failed" }>["reason"]>(),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+    notifiedAt: integer("notified_at"),
+  },
+  (table) => [
+    uniqueIndex("merges_active_work")
+      .on(table.workId)
+      .where(sql`${table.state} in ('requested', 'merged')`),
+  ],
+);
 
 export const pairingCodes = sqliteTable("pairing_codes", {
   hash: text().primaryKey(),

@@ -58,6 +58,7 @@ export const usage = [
   "  watch [work-id|prefix]                       Stream events and answer interactively",
   "  send <work-id|prefix> <text>                 Send follow-up text or steer a work",
   "  stop <work-id|prefix>                        Stop a work",
+  "  merge <work-id|prefix>                       Confirm a fast-forward merge interactively",
   "  pair telegram --bot <name>                   Create a Telegram pairing code",
   "  unpair telegram --bot <name> [--account id]  Revoke Telegram bindings and codes",
   "  bind telegram --bot <name> --account <id>   Bind a Telegram account directly",
@@ -100,7 +101,7 @@ export type CliCommand =
       prompt: string;
       profile: WorkProfile;
     }
-  | { type: "show" | "stop"; work: WorkRef }
+  | { type: "show" | "stop" | "merge"; work: WorkRef }
   | { type: "send"; work: WorkRef; text: string }
   | { type: "watch"; work: WorkRef | undefined }
   | Extract<
@@ -223,6 +224,7 @@ function parseCommand(
       };
     }
     case "show":
+    case "merge":
     case "stop": {
       const [raw] = z.tuple([Text]).parse(rest);
       return { type, work: parseWorkRef(raw) };

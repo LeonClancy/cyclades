@@ -5,8 +5,10 @@ import type {
   ChatToolCall,
   ChatUsage,
   DiffStat,
+  ExecMergeParams,
   ExecutionEvent,
   Machine,
+  MergeResult,
   ModelName,
   MotuArchonCallParams,
   MotuChatReportParams,
@@ -19,6 +21,7 @@ import type { ToolCall, ToolDecision } from "../logic/tools";
 
 export { summarizeChatToolInput } from "../logic/chat";
 export { machineDeniedReadPaths, pathsOverlap } from "../logic/isolation";
+export type { mergeFailure } from "../logic/merge";
 export type { Report } from "../logic/outbox";
 export type { ToolCall, ToolDecision } from "../logic/tools";
 
@@ -210,6 +213,12 @@ export type MotuPorts = {
     signal: AbortSignal,
     onFailure?: GitFailure,
   ): Promise<RefreshBaseResult>;
+  fastForwardBase(
+    repo: Repo,
+    target: Pick<ExecMergeParams, "branch" | "commit">,
+    signal: AbortSignal,
+    onFailure?: GitFailure,
+  ): Promise<MergeResult>;
   publish(
     repo: Repo,
     worktree: Worktree,

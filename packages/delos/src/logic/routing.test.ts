@@ -9,6 +9,7 @@ import {
   type Work,
   WorkIdSchema,
 } from "@cyclades/contract";
+import { mergeTarget } from "./merge";
 import {
   agentTarget,
   allows,
@@ -51,6 +52,7 @@ test("dispatch checks machine ambiguity, online state and repo registration", ()
     },
     online: true,
     repos: ["project"],
+    repoFeatures: {},
   };
   expect(dispatchTarget([machine], undefined, "project", "claude")).toEqual({
     ok: true,
@@ -129,6 +131,7 @@ test("agent routing uses model catalogs before the legacy model, effort and fast
     capabilities: {},
     online: true,
     repos: [],
+    repoFeatures: {},
   };
   const legacy = {
     ...machine,
@@ -200,6 +203,7 @@ test("roles can only call their own methods", () => {
     ...archonOperations,
     "answerDecision",
     "answerApproval",
+    "merge",
     "subscribe",
     "unsubscribe",
   ] as const;
@@ -260,6 +264,52 @@ test("pairing codes expire at the deadline and can only be used once by their bo
   expect(canRedeemPairing(code, "other", 999)).toBe(false);
   expect(canRedeemPairing({ ...code, used: true }, "work", 999)).toBe(false);
   expect(canRedeemPairing(undefined, "work", 999)).toBe(false);
+});
+
+test("only the completed commit of a configured remote work branch can be merged", () => {
+  const work: Work = {
+    id: WorkIdSchema.parse(crypto.randomUUID()),
+    machineId: MachineIdSchema.parse(crypto.randomUUID()),
+    repo: "project",
+    agent: "claude",
+    model: null,
+    effort: null,
+    origin: null,
+    state: "completed",
+  };
+  const features = {
+    project: { merge: true, deploy: false, autonomous: false },
+  };
+  const branch = `cyclades/${work.id}`;
+  const commit = "a".repeat(40);
+  const completion = { branch, commit };
+  expect(mergeTarget(work, features, completion, commit, false)).toEqual({
+    ok: true,
+    branch,
+  });
+  expect(mergeTarget(work, {}, completion, commit, false).ok).toBe(false);
+  expect(
+    mergeTarget(
+      work,
+      features,
+      { ...completion, branch: `${branch}/work` },
+      commit,
+      false,
+    ).ok,
+  ).toBe(false);
+  expect(
+    mergeTarget(
+      { ...work, state: "running" },
+      features,
+      completion,
+      commit,
+      false,
+    ).ok,
+  ).toBe(false);
+  expect(
+    mergeTarget(work, features, completion, "b".repeat(40), false).ok,
+  ).toBe(false);
+  expect(mergeTarget(work, features, completion, commit, true).ok).toBe(false);
 });
 
 test("continuation and recovery enforce the work rules", () => {

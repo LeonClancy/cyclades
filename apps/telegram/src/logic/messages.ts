@@ -3,11 +3,17 @@ import {
   AgentSchema,
   type ChatSession,
   type Machine,
+  type MergeUpdate,
   type PublishedEvent,
   type Result,
   type Work,
 } from "@cyclades/contract";
-import { approvalButton, decisionButton, settingButton } from "./callback";
+import {
+  approvalButton,
+  decisionButton,
+  mergeButton,
+  settingButton,
+} from "./callback";
 import type { ChatMenuKind } from "./commands";
 
 export type Markup =
@@ -237,7 +243,26 @@ export function boundedText(text: string, workId?: Work["id"]): string {
 
 type EventMessage = { text: string; markup?: Markup };
 
-export function eventMessage(event: PublishedEvent): EventMessage | undefined {
+export function mergeMessage(update: MergeUpdate): string | undefined {
+  const work = `工作 ${shortId(update.workId)}`;
+  if (update.state === "requested") return undefined;
+  if (update.state === "merged")
+    return `${work} 已合併 ${update.commit.slice(0, 8)}。`;
+  const reason = {
+    notFastForward:
+      "預設 branch 已前進。請先將工作 rebase 到最新版本，再用新完成訊息的按鈕合併。",
+    commitMismatch: "遠端工作 branch 的最新 commit 已變更。",
+    pushFailed: "Git 操作失敗。",
+    notConfigured: "機器尚未設定此 repo 的 remote。",
+    interrupted: "機器連線中斷，可以再次按下合併。",
+  }[update.reason];
+  return `${work} 合併失敗。${reason}`;
+}
+
+export function eventMessage(
+  event: PublishedEvent,
+  canMerge = false,
+): EventMessage | undefined {
   const work = `工作 ${shortId(event.workId)}`;
   switch (event.type) {
     case "needsDecision": {
@@ -292,6 +317,15 @@ export function eventMessage(event: PublishedEvent): EventMessage | undefined {
     case "completed": {
       const { branch, commit, diffStat } = event.output;
       return {
+        ...(canMerge
+          ? {
+              markup: {
+                inline_keyboard: [
+                  [{ text: "合併到預設 branch", callback_data: mergeButton }],
+                ],
+              },
+            }
+          : {}),
         text: [
           `${work} 已完成。`,
           branch ? `Branch　${branch}` : "",

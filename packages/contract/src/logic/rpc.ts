@@ -12,6 +12,7 @@ import {
   StartWorkSchema,
   StopSchema,
 } from "./execution";
+import { ExecMergeParamsSchema, MergeUpdateSchema } from "./merge";
 import {
   EventRecordSchema,
   RequestIdSchema,
@@ -67,6 +68,16 @@ export const ChatReplySchema = z.strictObject({
   jsonrpc: version,
   method: z.literal("chat.reply"),
   params: ChatNotificationSchema,
+});
+export const MergeUpdateNotificationSchema = z.strictObject({
+  jsonrpc: version,
+  method: z.literal("merge.update"),
+  params: MergeUpdateSchema,
+});
+export const ExecMergeSchema = z.strictObject({
+  jsonrpc: version,
+  method: z.literal("exec.merge"),
+  params: ExecMergeParamsSchema,
 });
 
 const motuCursor = { motuSeq: z.int().nonnegative() };

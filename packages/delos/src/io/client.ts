@@ -11,6 +11,8 @@ import {
   DomainErrorSchema,
   EventPushSchema,
   type EventRecord,
+  type MergeUpdate,
+  MergeUpdateNotificationSchema,
   type RequestId,
   RequestIdSchema,
   ResponseValueSchema,
@@ -20,6 +22,7 @@ import {
   type RpcId,
   RpcResponseSchema,
   TokenSchema,
+  type WorkId,
 } from "@cyclades/contract";
 import { z } from "zod";
 import { decodeFrame, encodeFrame } from "./wire";
@@ -32,8 +35,11 @@ type Request = Exclude<
   { type: "subscribe" | "unsubscribe" | "chatSubscribe" }
 > &
   WithActor;
-type Subscription = Omit<Extract<ClientInput, { type: "subscribe" }>, "type"> &
-  WithActor;
+type Subscription = Omit<
+  Extract<ClientInput, { type: "subscribe" }>,
+  "type" | "mergeUpdates"
+> &
+  WithActor & { onMerge?: (update: MergeUpdate) => undefined };
 type EventListener = (record: EventRecord) => undefined;
 
 type ChatListener = (notification: ChatNotification) => undefined;
@@ -53,6 +59,12 @@ export type DelosConnectionOptions = z.input<typeof ConnectionSchema>;
 export type DelosClient = Disposable & {
   closed: Promise<void>;
   request(command: Request, signal?: AbortSignal): Promise<Result>;
+  merge(
+    workId: WorkId,
+    commit: string,
+    signal?: AbortSignal,
+    actor?: ActorInput,
+  ): Promise<Result>;
   subscribe(
     options: Subscription,
     onEvent: EventListener,
@@ -124,7 +136,14 @@ export async function connectDelos(
   }
 
   let chatListener: ChatListener | undefined;
-  const subscriptions = new Map<RequestId, EventListener>();
+  const subscriptions = new Map<
+    RequestId,
+    {
+      onEvent: EventListener;
+      onMerge: Subscription["onMerge"];
+      workId: Subscription["workId"];
+    }
+  >();
   const pending = new Map<RpcId, (result: Result) => void>();
   const connected = Promise.withResolvers<Success<DelosClient> | Failure>();
   const closed = Promise.withResolvers<void>();
@@ -202,7 +221,16 @@ export async function connectDelos(
         const push = EventPushSchema.safeParse(decoded.value);
         if (push.success) {
           const { subscriptionId, record } = push.data.params;
-          subscriptions.get(subscriptionId)?.(record);
+          subscriptions.get(subscriptionId)?.onEvent(record);
+          return;
+        }
+        const merge = MergeUpdateNotificationSchema.safeParse(decoded.value);
+        if (merge.success) {
+          const update = merge.data.params;
+          for (const { onMerge, workId } of subscriptions.values()) {
+            if (workId === undefined || workId === update.workId)
+              onMerge?.(update);
+          }
           return;
         }
         const reply = ChatReplySchema.safeParse(decoded.value);
@@ -302,12 +330,19 @@ export async function connectDelos(
         signal,
       );
     },
-    async subscribe(options, onEvent, signal) {
+    merge(workId, commit, signal, actor) {
+      return client.request({ type: "merge", workId, commit, actor }, signal);
+    },
+    async subscribe({ onMerge, ...options }, onEvent, signal) {
       const id = RequestIdSchema.parse(crypto.randomUUID());
-      subscriptions.set(id, onEvent);
+      subscriptions.set(id, { onEvent, onMerge, workId: options.workId });
       const result = await submit(
         id,
-        { type: "subscribe", ...options },
+        {
+          type: "subscribe",
+          ...options,
+          ...(onMerge === undefined ? {} : { mergeUpdates: true }),
+        },
         signal,
       );
       if (result.ok) return { ok: true, value: id };

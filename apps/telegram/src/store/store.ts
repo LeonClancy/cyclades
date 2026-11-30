@@ -3,9 +3,11 @@ import { isAbsolute, join } from "node:path";
 import {
   ApprovalIdSchema,
   DecisionIdSchema,
+  OidSchema,
   type PublishedEvent,
   type TelegramAccount,
   TelegramAccountSchema,
+  type WorkId,
   WorkIdSchema,
 } from "@cyclades/contract";
 import { and, eq, lt, sql } from "drizzle-orm";
@@ -18,7 +20,16 @@ type QuestionEvent = Extract<
   PublishedEvent,
   { type: "needsDecision" | "needsApproval" }
 >;
+type ButtonTarget =
+  | QuestionEvent
+  | { type: "merge"; workId: WorkId; commit: string };
 const QuestionSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("merge"),
+    workId: WorkIdSchema,
+    questionId: OidSchema,
+    options: z.tuple([]),
+  }),
   z.object({
     kind: z.literal("needsDecision"),
     workId: WorkIdSchema,
@@ -36,7 +47,7 @@ const QuestionSchema = z.discriminatedUnion("kind", [
 function questionRow(
   account: TelegramAccount,
   messageId: number,
-  event: QuestionEvent,
+  event: ButtonTarget,
 ) {
   return {
     account,
@@ -44,7 +55,11 @@ function questionRow(
     workId: event.workId,
     kind: event.type,
     questionId:
-      event.type === "needsDecision" ? event.decisionId : event.approvalId,
+      event.type === "merge"
+        ? event.commit
+        : event.type === "needsDecision"
+          ? event.decisionId
+          : event.approvalId,
     options: event.type === "needsDecision" ? (event.options ?? []) : [],
   };
 }
@@ -93,7 +108,7 @@ export function openTelegramStore(path: string) {
     delivered(
       account: TelegramAccount,
       seq: number,
-      question?: { messageId: number; event: QuestionEvent },
+      question?: { messageId: number; event: ButtonTarget },
     ) {
       database.transaction((transaction) => {
         const advanced = transaction
@@ -132,6 +147,25 @@ export function openTelegramStore(path: string) {
         )
         .get();
       return row === undefined ? undefined : QuestionSchema.parse(row);
+    },
+    mergeButtonMessages(
+      account: TelegramAccount,
+      workId: WorkId,
+      commit: string,
+    ): number[] {
+      return database
+        .select({ messageId: questions.messageId })
+        .from(questions)
+        .where(
+          and(
+            eq(questions.account, account),
+            eq(questions.workId, workId),
+            eq(questions.kind, "merge"),
+            eq(questions.questionId, commit),
+          ),
+        )
+        .all()
+        .map(({ messageId }) => messageId);
     },
     offset() {
       return database.select().from(polling).where(eq(polling.id, 1)).get()

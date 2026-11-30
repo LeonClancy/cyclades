@@ -34,6 +34,8 @@ test("delos interrupts persisted turns at startup and delivers failures to the s
     close() {},
     sendEvent: () => true,
     sendCommand: () => true,
+    sendMergeCommand: () => true,
+    sendMergeUpdate: () => true,
     sendChatCommand(command: MotuChatCommand) {
       commands.push(command);
       return true;

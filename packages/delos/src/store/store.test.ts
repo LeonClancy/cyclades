@@ -11,6 +11,7 @@ import {
   ChatTurnIdSchema,
   DecisionIdSchema,
   MachineIdSchema,
+  MergeIdSchema,
   SessionIdSchema,
   TelegramAccountSchema,
   TelegramChatIdSchema,
@@ -24,7 +25,7 @@ import { drizzle } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
-import { chatMessages, events, identityBindings, machines } from "./schema";
+import { chatMessages, events, identityBindings } from "./schema";
 import { openStore } from "./store";
 
 test("migration, machine identity, replay sequence, deduplication and answering use SQLite", () => {
@@ -44,14 +45,20 @@ test("migration, machine identity, replay sequence, deduplication and answering 
     name: "desk",
     capabilities: {},
     repos: ["old"],
+    repoFeatures: {},
     online: false,
   });
   const updated = store.register({
     ...machine,
     id: MachineIdSchema.parse(crypto.randomUUID()),
     repos: ["new"],
+    repoFeatures: { new: { merge: true, deploy: false, autonomous: false } },
   });
-  expect(updated).toEqual({ ...machine, repos: ["new"] });
+  expect(updated).toEqual({
+    ...machine,
+    repos: ["new"],
+    repoFeatures: { new: { merge: true, deploy: false, autonomous: false } },
+  });
   const work: Work = {
     id: WorkIdSchema.parse(crypto.randomUUID()),
     machineId: machine.id,
@@ -125,6 +132,12 @@ test.each([1, 2, 3, 4])(
       role: text().notNull(),
       name: text().notNull(),
     });
+    const oldMachines = sqliteTable("machines", {
+      id: text().primaryKey(),
+      name: text().notNull(),
+      capabilities: text({ mode: "json" }).notNull(),
+      repos: text({ mode: "json" }).notNull(),
+    });
     const oldWork = sqliteTable("works", {
       id: text().primaryKey(),
       machineId: text("machine_id").notNull(),
@@ -172,7 +185,7 @@ test.each([1, 2, 3, 4])(
           ])
           .run();
         database
-          .insert(machines)
+          .insert(oldMachines)
           .values({
             id: machineId,
             name: "desk",
@@ -197,6 +210,7 @@ test.each([1, 2, 3, 4])(
       }
       const upgradedAfter = Date.now();
       using store = openStore(filename);
+      expect(store.machine(machineId)?.repoFeatures).toEqual({});
       const summaries = store.listTokens();
       expect(summaries).toHaveLength(2);
       const cli = TokenSummarySchema.parse(
@@ -241,6 +255,77 @@ test.each([1, 2, 3, 4])(
     }
   },
 );
+
+test("merge storage authorizes the reporting machine and preserves only undelivered results for replay", () => {
+  using store = openStore(":memory:");
+  const machineId = MachineIdSchema.parse(crypto.randomUUID());
+  const otherMachine = MachineIdSchema.parse(crypto.randomUUID());
+  store.register({
+    id: machineId,
+    name: "desk",
+    capabilities: {},
+    repos: [],
+    repoFeatures: {},
+    online: false,
+  });
+  const workId = WorkIdSchema.parse(crypto.randomUUID());
+  const origin = { role: "telegram", name: "work-bot" } as const;
+  store.createWork({
+    id: workId,
+    machineId,
+    repo: "demo",
+    agent: "claude",
+    model: null,
+    effort: null,
+    origin,
+    state: "completed",
+  });
+  const attempt = {
+    mergeId: MergeIdSchema.parse(crypto.randomUUID()),
+    workId,
+    commit: "a".repeat(40),
+    state: "requested",
+  } as const;
+  expect(store.requestMerge(attempt, 1)).toBe(true);
+  expect(store.pendingMergeUpdates(workId, origin)).toEqual([]);
+  expect(
+    store.requestMerge(
+      { ...attempt, mergeId: MergeIdSchema.parse(crypto.randomUUID()) },
+      2,
+    ),
+  ).toBe(false);
+  expect(
+    store.finishMerge(attempt.mergeId, otherMachine, "merged", 3),
+  ).toBeUndefined();
+  expect(store.interruptMerges(4, otherMachine)).toEqual([]);
+  const failed = {
+    ...attempt,
+    state: "failed",
+    reason: "interrupted",
+  } as const;
+  expect(store.interruptMerges(5, machineId)).toEqual([failed]);
+  expect(
+    store.finishMerge(attempt.mergeId, machineId, "merged", 6),
+  ).toBeUndefined();
+  expect(
+    store.pendingMergeUpdates(workId, { ...origin, name: "other-bot" }),
+  ).toEqual([]);
+  expect(store.pendingMergeUpdates(workId, origin)).toEqual([
+    { update: failed, origin },
+  ]);
+  store.notifyMerge(attempt.mergeId, 7);
+  expect(store.pendingMergeUpdates(workId, origin)).toEqual([]);
+  const retry = {
+    ...attempt,
+    mergeId: MergeIdSchema.parse(crypto.randomUUID()),
+  };
+  expect(store.requestMerge(retry, 8)).toBe(true);
+  expect(store.finishMerge(retry.mergeId, machineId, "merged", 9)).toEqual({
+    ...retry,
+    state: "merged",
+  });
+  expect(store.hasActiveMerge(workId)).toBe(true);
+});
 
 test("upgrading a pre-fast database defaults chat settings to false and preserves chat data", async () => {
   const path = mkdtempSync(join(tmpdir(), "cyclades-legacy-chat-"));
@@ -445,6 +530,7 @@ test.each(["failed", "stopped"] as const)(
       name: "desk",
       capabilities: {},
       repos: ["demo"],
+      repoFeatures: {},
       online: true,
     });
     const workId = WorkIdSchema.parse(crypto.randomUUID());

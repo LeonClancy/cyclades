@@ -34,6 +34,7 @@ import {
   TelegramAccountSchema,
   TelegramChannelSchema,
 } from "./identity";
+import { MergeIdSchema, MergeSchema } from "./merge";
 
 const SequenceSchema = z.int().positive();
 const CursorSchema = z.int().nonnegative();
@@ -68,11 +69,20 @@ const WorkOriginSchema = z.strictObject({
 });
 export type WorkOrigin = z.infer<typeof WorkOriginSchema>;
 
+export const RepoFeaturesSchema = z.record(
+  RepoNameSchema,
+  z.strictObject({
+    merge: z.boolean(),
+    deploy: z.boolean(),
+    autonomous: z.boolean(),
+  }),
+);
 export const MachineSchema = z.strictObject({
   id: MachineIdSchema,
   name: MachineNameSchema,
   capabilities: z.partialRecord(AgentSchema, CapabilitiesSchema),
   repos: z.array(RepoNameSchema),
+  repoFeatures: RepoFeaturesSchema.default({}),
   online: z.boolean(),
 });
 export const WorkSchema = z.strictObject({
@@ -98,6 +108,7 @@ const SubscribeSchema = z.strictObject({
   workId: WorkIdSchema.optional(),
   afterSeq: CursorSchema.default(0),
   origin: z.literal("self").optional(),
+  mergeUpdates: z.literal(true).optional(),
 });
 export const SubscribeParamsSchema = SubscribeSchema.omit({
   type: true,
@@ -132,6 +143,7 @@ export type ArchonCommand = z.infer<typeof ArchonCommandSchema>;
 
 export const ClientCommandSchema = z.discriminatedUnion("type", [
   ...ArchonCommandSchema.options,
+  MergeSchema,
   z.strictObject({
     type: z.literal("answerDecision"),
     workId: WorkIdSchema,
@@ -180,6 +192,7 @@ export const ClientMethods = {
   answerDecision: "work.answerDecision",
   answerApproval: "work.answerApproval",
   stop: "work.stop",
+  merge: "work.merge",
   events: "events.list",
   subscribe: "events.subscribe",
   unsubscribe: "events.unsubscribe",
@@ -216,6 +229,7 @@ export const RegisterSchema = z.strictObject({
   name: MachineNameSchema,
   capabilities: MachineSchema.shape.capabilities,
   repos: MachineSchema.shape.repos,
+  repoFeatures: RepoFeaturesSchema.optional(),
   activeWorkIds: z.array(WorkIdSchema),
   pendingReplay: z.array(
     z.strictObject({ workId: WorkIdSchema, motuSeq: SequenceSchema }),
@@ -246,6 +260,7 @@ export const AuthParamsSchema = z.strictObject({
 
 export const ResponseValueSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("ok") }),
+  z.strictObject({ type: z.literal("mergeRequested"), mergeId: MergeIdSchema }),
   z.strictObject({
     type: z.literal("machines"),
     machines: z.array(MachineSchema),

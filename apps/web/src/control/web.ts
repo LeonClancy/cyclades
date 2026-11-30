@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import type {
   ChatNotification,
   EventRecord,
+  MergeUpdate,
   Result,
   SessionId,
   WorkId,
@@ -142,6 +143,7 @@ export function createWeb({
       workId: WorkId,
       afterSeq: number,
       onEvent: (event: EventRecord) => undefined,
+      onMerge: (update: MergeUpdate) => undefined,
       signal: AbortSignal,
     ) {
       const connection = active ?? (await connecting);
@@ -150,7 +152,7 @@ export function createWeb({
       const { client, ended } = connection;
       // Canceling an in-flight client subscribe closes its shared socket. Clean up after the acknowledgement.
       const subscribed = await client.subscribe(
-        { workId, afterSeq },
+        { workId, afterSeq, onMerge },
         onEvent,
         stopping.signal,
       );

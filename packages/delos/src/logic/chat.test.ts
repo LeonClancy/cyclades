@@ -27,6 +27,7 @@ test("chat routing prefers a compatible previous machine, can fail over and hono
     id: MachineIdSchema.parse(crypto.randomUUID()),
     name: "desk",
     repos: [],
+    repoFeatures: {},
     online: true,
     capabilities: {
       codex: { ...capability, models: ["compatible"], effort: true },

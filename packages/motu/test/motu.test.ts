@@ -54,7 +54,12 @@ import {
 } from "../src/io/adapters/gemini/session";
 import { readMotuConfig } from "../src/io/config";
 import { linkDelos } from "../src/io/delos";
-import { prepareWorktree, pushWorktree, refreshBase } from "../src/io/git";
+import {
+  fastForwardBase,
+  prepareWorktree,
+  pushWorktree,
+  refreshBase,
+} from "../src/io/git";
 import { parseGeminiOutput } from "../src/logic/gemini";
 import { parseShortstat } from "../src/logic/git-remote";
 import {
@@ -63,12 +68,17 @@ import {
   isSecretEnvName,
   untrustedAgentFiles,
 } from "../src/logic/isolation";
+import { mergeFailure } from "../src/logic/merge";
 import { shellPathWords } from "../src/logic/shell";
 import { startMotu } from "../src/main";
 
 const claudeSession = createClaudeSession.bind(undefined, claudeEffortOptions);
 
 const root = resolve(import.meta.dir, "../../..");
+
+async function unexpectedMerge(): Promise<never> {
+  throw new Error("Unexpected merge request.");
+}
 
 function fixture() {
   const path = mkdtempSync(join(root, "node_modules", "motu-test-"));
@@ -189,6 +199,7 @@ function mockClaude(create: AdapterFactory): MotuPorts["adapters"] {
 
 test("motu reports failed for unknown repos and unknown work using the delos cursor", async () => {
   await using motu = createMotu(config("/temporary"), {
+    fastForwardBase: unexpectedMerge,
     async refreshBase() {
       throw new Error("Must not refresh a local repo.");
     },
@@ -239,6 +250,7 @@ test.each(["/temporary/work", "/temporary/git"])(
     await using motu = createMotu(
       { ...config("/temporary"), readablePaths: [path] },
       {
+        fastForwardBase: unexpectedMerge,
         async refreshBase() {
           throw new Error("Must not refresh a local repo.");
         },
@@ -296,6 +308,7 @@ test("motu reports failed when a previous worktree still uses the old branch lay
   git(repo.path, "worktree", "add", "-b", oldBranch, "--", oldPath);
   let started = false;
   await using motu = createMotu(settings, {
+    fastForwardBase: unexpectedMerge,
     async refreshBase() {
       throw new Error("Must not refresh a local repo.");
     },
@@ -337,6 +350,7 @@ test("motu resumes with a message received while the prior completion is publish
   const workId = WorkIdSchema.parse(crypto.randomUUID());
   const messages: (string | undefined)[] = [];
   await using motu = createMotu(config("/temporary"), {
+    fastForwardBase: unexpectedMerge,
     async refreshBase() {
       throw new Error("Must not refresh a local repo.");
     },
@@ -421,6 +435,7 @@ test.each(["allow", "deny", "exit", "stop", "answer-stop", "dispose"] as const)(
         },
       },
       {
+        fastForwardBase: unexpectedMerge,
         async refreshBase() {
           throw new Error("Must not refresh a local repo.");
         },
@@ -815,8 +830,18 @@ test("Motu publishes and updates a rebased work branch against the refreshed bas
     diffStat: { files: 2, insertions: 1, deletions: 1 },
   });
   const workRef = `refs/heads/cyclades/${workId}`;
+  const merge = (commit: string) =>
+    fastForwardBase(
+      temp.path,
+      environment,
+      mergeFailure,
+      repo,
+      { branch: `cyclades/${workId}`, commit },
+      signal,
+    );
   expect(git(bare, "rev-parse", workRef)).toBe(commit);
   expect(git(bare, "branch", "--list", localBranch)).toBe("");
+  expect(await merge(commit)).toBe("notFastForward");
   expect(git(bare, "rev-parse", "refs/heads/main")).toBe(advanced);
   expect(git(local, "rev-parse", "HEAD")).toBe(original);
   expect(await Bun.file(join(local, "README")).text()).toBe("original\n");
@@ -840,6 +865,10 @@ test("Motu publishes and updates a rebased work branch against the refreshed bas
   });
   expect(git(bare, "rev-parse", workRef)).toBe(rebased);
   expect(git(bare, "rev-parse", "refs/heads/main")).toBe(advanced);
+  expect(await merge(commit)).toBe("commitMismatch");
+  expect(await merge(rebased)).toBe("merged");
+  expect(git(bare, "rev-parse", "refs/heads/main")).toBe(rebased);
+  expect(git(local, "rev-parse", "HEAD")).toBe(original);
 
   const diagnostics: string[] = [];
   const capture = async (stderr: string) => {
@@ -923,6 +952,7 @@ test.each(["start", "send"] as const)(
       knownHostsFile: "/fixture/known_hosts",
     };
     await using motu = createMotu(settings, {
+      fastForwardBase: unexpectedMerge,
       async refreshBase(_repo, _signal, onFailure) {
         refreshes++;
         if (stage === "send" && refreshes === 1)
@@ -1001,6 +1031,7 @@ test.each(["start", "send"] as const)(
 
 test("motu ignores malformed frames and replays the same event after a lost acknowledgement", async () => {
   await using motu = createMotu(config("/temporary"), {
+    fastForwardBase: unexpectedMerge,
     async refreshBase() {
       throw new Error("Must not refresh a local repo.");
     },
@@ -1629,6 +1660,7 @@ test.each([
   const workId = WorkIdSchema.parse(crypto.randomUUID());
   const events: ExecutionEvent[] = [];
   await using motu = createMotu(settings, {
+    fastForwardBase: unexpectedMerge,
     async refreshBase() {
       throw new Error("Must not refresh a local repo.");
     },
@@ -1940,6 +1972,7 @@ test.each([
     let attemptedPublish = false;
     const reasons: (string | undefined)[] = [];
     await using motu = createMotu(settings, {
+      fastForwardBase: unexpectedMerge,
       async refreshBase() {
         throw new Error("Must not refresh a local repo.");
       },

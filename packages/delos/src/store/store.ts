@@ -23,6 +23,10 @@ import {
   type MachineId,
   MachineNameSchema,
   MachineSchema,
+  type MergeId,
+  type MergeResult,
+  type MergeUpdate,
+  MergeUpdateSchema,
   type PublishedEvent,
   type QuestionState,
   QuestionStateSchema,
@@ -50,6 +54,7 @@ import {
   inArray,
   isNotNull,
   isNull,
+  ne,
   sql,
 } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sqlite";
@@ -60,6 +65,7 @@ import {
   events,
   identityBindings,
   machines,
+  merges,
   pairingCodes,
   questions,
   telegramGroups,
@@ -78,6 +84,22 @@ function bindingFromRow({
   return IdentityBindingSchema.parse({
     ...identity,
     createdAt: new Date(createdAt).toISOString(),
+  });
+}
+
+function mergeFromRow({
+  id,
+  workId,
+  commit,
+  state,
+  reason,
+}: typeof merges.$inferSelect) {
+  return MergeUpdateSchema.parse({
+    mergeId: id,
+    workId,
+    commit,
+    state,
+    ...(reason === null ? {} : { reason }),
   });
 }
 
@@ -539,13 +561,13 @@ export function openStore(path: string) {
       });
     },
     register(machine: Machine): Machine {
-      const { id, name, capabilities, repos } = machine;
+      const { id, name, capabilities, repos, repoFeatures } = machine;
       const row = database
         .insert(machines)
-        .values({ id, name, capabilities, repos })
+        .values({ id, name, capabilities, repos, repoFeatures })
         .onConflictDoUpdate({
           target: machines.name,
-          set: { capabilities, repos },
+          set: { capabilities, repos, repoFeatures },
         })
         .returning()
         .get();
@@ -558,6 +580,14 @@ export function openStore(path: string) {
         .orderBy(asc(machines.name))
         .all()
         .map((row) => MachineSchema.parse({ ...row, online: false }));
+    },
+    machine(id: MachineId): Machine | undefined {
+      const row = database
+        .select()
+        .from(machines)
+        .where(eq(machines.id, id))
+        .get();
+      return row && MachineSchema.parse({ ...row, online: false });
     },
     works(machineId?: MachineId): Work[] {
       return database
@@ -579,6 +609,133 @@ export function openStore(path: string) {
     },
     setState(id: WorkId, state: WorkState) {
       database.update(works).set({ state }).where(eq(works.id, id)).run();
+    },
+    latestCompletion(workId: WorkId) {
+      const row = database
+        .select({ seq: events.seq, event: events.event })
+        .from(events)
+        // Drizzle does not expose the SQLite JSON path operator.
+        .where(
+          and(
+            eq(events.workId, workId),
+            eq(sql`json_extract(${events.event}, '$.type')`, "completed"),
+          ),
+        )
+        .orderBy(desc(events.seq))
+        .get();
+      const event =
+        row === undefined ? undefined : EventRecordSchema.parse(row).event;
+      return event?.type === "completed" ? event.output : undefined;
+    },
+    hasActiveMerge(workId: WorkId): boolean {
+      return (
+        database
+          .select({ id: merges.id })
+          .from(merges)
+          .where(
+            and(
+              eq(merges.workId, workId),
+              inArray(merges.state, ["requested", "merged"]),
+            ),
+          )
+          .get() !== undefined
+      );
+    },
+    requestMerge(
+      merge: Extract<MergeUpdate, { state: "requested" }>,
+      now: number,
+    ): boolean {
+      const { mergeId: id, ...fields } = merge;
+      return (
+        database
+          .insert(merges)
+          .values({ id, ...fields, createdAt: now, updatedAt: now })
+          .onConflictDoNothing()
+          .returning({ id: merges.id })
+          .get() !== undefined
+      );
+    },
+    finishMerge(
+      mergeId: MergeId,
+      machineId: MachineId,
+      result: MergeResult | "interrupted",
+      now: number,
+    ): MergeUpdate | undefined {
+      const resultFields =
+        result === "merged"
+          ? ({ state: "merged", reason: null } as const)
+          : ({ state: "failed", reason: result } as const);
+      const row = database
+        .update(merges)
+        .set({ ...resultFields, updatedAt: now })
+        .where(
+          and(
+            eq(merges.id, mergeId),
+            eq(merges.state, "requested"),
+            inArray(
+              merges.workId,
+              database
+                .select({ id: works.id })
+                .from(works)
+                .where(eq(works.machineId, machineId)),
+            ),
+          ),
+        )
+        .returning()
+        .get();
+      return row && mergeFromRow(row);
+    },
+    interruptMerges(now: number, machineId?: MachineId): MergeUpdate[] {
+      return database
+        .update(merges)
+        .set({ state: "failed", reason: "interrupted", updatedAt: now })
+        .where(
+          and(
+            eq(merges.state, "requested"),
+            machineId === undefined
+              ? undefined
+              : inArray(
+                  merges.workId,
+                  database
+                    .select({ id: works.id })
+                    .from(works)
+                    .where(eq(works.machineId, machineId)),
+                ),
+          ),
+        )
+        .returning()
+        .all()
+        .map(mergeFromRow);
+    },
+    pendingMergeUpdates(
+      workId: WorkId | undefined,
+      origin: WorkOrigin | undefined,
+    ) {
+      return database
+        .select({ merge: merges, origin: works.origin })
+        .from(merges)
+        .innerJoin(works, eq(works.id, merges.workId))
+        .where(
+          and(
+            ne(merges.state, "requested"),
+            isNull(merges.notifiedAt),
+            workId === undefined ? undefined : eq(merges.workId, workId),
+            origin === undefined ? undefined : eq(works.origin, origin),
+          ),
+        )
+        .orderBy(asc(merges.updatedAt), asc(merges.id))
+        .all()
+        .map(({ merge, origin }) => ({
+          update: mergeFromRow(merge),
+          origin: WorkSchema.shape.origin.parse(origin),
+        }));
+    },
+    notifyMerge(mergeId: MergeId, now: number) {
+      database
+        .update(merges)
+        .set({ notifiedAt: now })
+        .where(and(eq(merges.id, mergeId), isNull(merges.notifiedAt)))
+        .run();
     },
     events(
       workId: WorkId | undefined,

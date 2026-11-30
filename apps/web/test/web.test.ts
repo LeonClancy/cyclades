@@ -17,7 +17,9 @@ import {
   EventRecordSchema,
   ExecChatCommandSchema,
   ExecCommandSchema,
+  ExecMergeSchema,
   type ExecutionEvent,
+  MergeUpdateSchema,
   type Register,
   ResponseValueSchema,
   type RpcId,
@@ -34,6 +36,7 @@ const password = "fixture-password-not-for-production";
 const registration: Omit<Register, "type"> = {
   name: "desk",
   repos: ["project"],
+  repoFeatures: { project: { merge: true, deploy: false, autonomous: false } },
   activeWorkIds: [],
   pendingReplay: [],
   capabilities: {
@@ -214,6 +217,81 @@ async function fakeMotu(url: string, tokenFile: string) {
     },
   };
 }
+
+test("Web Admin validates the merge request and streams the result to the work detail", async () => {
+  using files = fixture();
+  await files.issue("admin", "web");
+  const motuTokenFile = await files.issue("motu", "desk");
+  await using delos = startDelos({ dataDir: files.dataDir, port: 0 });
+  await using motu = await fakeMotu(delos.url, motuTokenFile);
+  await using web = await startWeb({
+    delosUrl: delos.url,
+    port: 0,
+    delosTokenFile: files.delosTokenFile,
+    adminPasswordFile: files.adminPasswordFile,
+  });
+  const request = http(web.url, await login(web.url));
+  const started = await value(
+    await request("/api/works", "POST", {
+      repo: "project",
+      agent: "claude",
+      prompt: "Test merge",
+    }),
+  );
+  if (started.type !== "work") throw new Error("Expected work.");
+  const workId = started.work.id;
+  const work = `/api/works/${workId}`;
+  expect(ExecCommandSchema.parse(await motu.next())).toMatchObject({
+    method: "exec.start",
+  });
+  const commit = "a".repeat(40);
+  await motu.report(1, {
+    type: "completed",
+    workId,
+    summary: "Done",
+    output: { commit, branch: `cyclades/${workId}` },
+  });
+  const stream = await request(`${work}/events`);
+  const reader = stream.body?.pipeThrough(new TextDecoderStream()).getReader();
+  if (reader === undefined) throw new Error("Expected work event stream.");
+  try {
+    expect(
+      (await request(`${work}/merge`, "POST", { commit: "invalid" })).status,
+    ).toBe(400);
+    expect(
+      (await request(`${work}/merge`, "POST", { commit: "b".repeat(40) }))
+        .status,
+    ).toBe(409);
+    const result = await value(
+      await request(`${work}/merge`, "POST", { commit }),
+    );
+    const { params } = ExecMergeSchema.parse(await motu.next());
+    expect(result).toEqual({ type: "mergeRequested", mergeId: params.mergeId });
+    expect(
+      await motu.call("motu.mergeReport", {
+        mergeId: params.mergeId,
+        result: "merged",
+      }),
+    ).toEqual({ type: "ok" });
+    let buffer = "";
+    const frame = /^event: merge\.update\ndata: (.+)\n\n/m;
+    while (!frame.test(buffer)) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error("Expected merge result before stream closed.");
+      buffer += value;
+    }
+    const data = frame.exec(buffer)?.[1];
+    expect(MergeUpdateSchema.parse(JSON.parse(data ?? ""))).toEqual({
+      mergeId: params.mergeId,
+      workId,
+      commit,
+      state: "merged",
+    });
+  } finally {
+    await reader.cancel();
+    reader.releaseLock();
+  }
+});
 
 function sse(response: Response) {
   expect(response.status).toBe(200);

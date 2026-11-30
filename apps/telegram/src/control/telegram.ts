@@ -4,6 +4,7 @@ import {
   type ChatTurnId,
   DefaultLimits,
   type EventRecord,
+  OidSchema,
   type RequestId,
   type Result,
   type TelegramAccount,
@@ -24,6 +25,7 @@ import {
   help,
   type Markup,
   machineSummary,
+  mergeMessage,
   sessionSummary,
   shortId,
   workSummary,
@@ -180,7 +182,35 @@ async function runSession(
     const afterSeq = store.cursor(account);
     if (afterSeq === undefined || session.aborted) return;
     const result = await client.subscribe(
-      { actor, origin: "self", afterSeq },
+      {
+        actor,
+        origin: "self",
+        afterSeq,
+        onMerge(update) {
+          const text = mergeMessage(update);
+          if (text !== undefined)
+            enqueueDelivery(async () => {
+              const access = await request(actor, {
+                type: "status",
+                workId: update.workId,
+              });
+              if (!access.ok) {
+                if (access.error.code === "forbidden") return;
+                throw new Error("Telegram could not verify merge access.");
+              }
+              const chatId = TelegramChatIdSchema.parse(account);
+              await bot.send(chatId, text);
+              if (update.state === "merged")
+                for (const messageId of store.mergeButtonMessages(
+                  account,
+                  update.workId,
+                  update.commit,
+                ))
+                  await bot.clearButtons(chatId, messageId);
+            }, "Telegram merge result delivery failed.");
+          return undefined;
+        },
+      },
       (record) => {
         enqueueDelivery(
           () => deliver(actor, record),
@@ -207,7 +237,7 @@ async function runSession(
     const { account } = actor;
     const cursor = store.cursor(account);
     if (cursor === undefined || seq <= cursor) return;
-    const message = eventMessage(event);
+    let message = eventMessage(event);
     if (message === undefined) {
       store.delivered(account, seq);
       return;
@@ -220,18 +250,50 @@ async function runSession(
       if (access.error.code === "forbidden") return;
       throw new Error("Telegram could not verify work access.");
     }
-    if (reconnect.signal.aborted) return;
+    const work = access.value.type === "work" ? access.value.work : undefined;
+    let mergeCommit: string | undefined;
+    if (
+      event.type === "completed" &&
+      event.output.branch === `cyclades/${event.workId}` &&
+      OidSchema.safeParse(event.output.commit).success &&
+      work !== undefined
+    ) {
+      const result = await request(actor, { type: "machines" });
+      if (!result.ok) {
+        if (result.error.code === "forbidden") return;
+        throw new Error("Telegram could not check repository features.");
+      }
+      if (
+        result.value.type === "machines" &&
+        result.value.machines.find(({ id }) => id === work.machineId)
+          ?.repoFeatures[work.repo]?.merge === true
+      ) {
+        mergeCommit = event.output.commit;
+        message = eventMessage(event, true);
+      }
+    }
+    if (reconnect.signal.aborted || message === undefined) return;
     // shortcut: a crash between Telegram acknowledgement and SQLite commit may replay the message.
     const messageId = await bot.send(
       TelegramChatIdSchema.parse(account),
       boundedText(message.text, event.workId),
       message.markup,
     );
-    const question =
-      event.type === "needsDecision" || event.type === "needsApproval"
-        ? { messageId, event }
-        : undefined;
-    store.delivered(account, seq, question);
+    const target =
+      mergeCommit !== undefined
+        ? ({
+            type: "merge",
+            workId: event.workId,
+            commit: mergeCommit,
+          } as const)
+        : event.type === "needsDecision" || event.type === "needsApproval"
+          ? event
+          : undefined;
+    store.delivered(
+      account,
+      seq,
+      target === undefined ? undefined : { messageId, event: target },
+    );
   }
 
   async function handle(input: Input) {
@@ -313,6 +375,31 @@ async function runSession(
     }
 
     if (input.type === "button") {
+      if (callback?.type === "merge") {
+        if (groupChat || chatId !== TelegramChatIdSchema.parse(account)) return;
+        const target = store.question(account, input.messageId);
+        if (target?.kind !== "merge") {
+          await bot.answerCallback(
+            input.callbackId,
+            "找不到這個合併按鈕的工作。",
+          );
+          return;
+        }
+        const result = await request(actor, {
+          type: "merge",
+          workId: target.workId,
+          commit: target.questionId,
+        });
+        await bot.answerCallback(
+          input.callbackId,
+          result.ok
+            ? "已送出合併請求。"
+            : result.error.code === "conflict"
+              ? "工作尚未完成、這個 commit 已過期，或已有合併請求。"
+              : errors[result.error.code],
+        );
+        return;
+      }
       if (callback?.type !== "switch") {
         await answer(input);
         return;
@@ -346,6 +433,7 @@ async function runSession(
       const work = works.value.works.find(({ id }) => id === question?.workId);
       if (
         question !== undefined &&
+        question.kind !== "merge" &&
         work !== undefined &&
         (question.kind === "needsDecision"
           ? work.state === "awaitingDecision"
@@ -626,7 +714,7 @@ async function runSession(
     const { actor, chatId, messageId } = input;
     const { account } = actor;
     const question = store.question(account, messageId);
-    if (question === undefined) {
+    if (question === undefined || question.kind === "merge") {
       if (input.type === "button")
         await bot.answerCallback(input.callbackId, "找不到這個問題。");
       return;

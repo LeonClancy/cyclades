@@ -4,6 +4,8 @@ import {
   DomainErrorSchema,
   ExecChatCommandSchema,
   ExecCommandSchema,
+  type ExecMergeParams,
+  ExecMergeSchema,
   MotuRegisterResultSchema,
   ResponseValueSchema,
   RpcCode,
@@ -53,6 +55,7 @@ async function connect(
   const disconnected = new AbortController();
   const stopped = AbortSignal.any([signal, disconnected.signal]);
   const pending = new Map<RpcId, (response: Response | undefined) => void>();
+  const merges = new Set<Promise<void>>();
   const open = Promise.withResolvers<boolean>();
   const ready = Promise.withResolvers<boolean>();
   let canDispatch = false;
@@ -141,6 +144,17 @@ async function connect(
           motu.command(command.data);
           return;
         }
+        const merge = ExecMergeSchema.safeParse(value);
+        if (merge.success && canDispatch) {
+          const task = reportMerge(merge.data.params)
+            .catch(() => {
+              console.warn("motu: could not send merge result");
+              disconnected.abort();
+            })
+            .finally(() => merges.delete(task));
+          merges.add(task);
+          return;
+        }
         const chat = ExecChatCommandSchema.safeParse(value);
         if (chat.success && canDispatch) motu.chatCommand(chat.data, chatLink);
         else console.warn("motu: invalid delos message ignored");
@@ -195,7 +209,26 @@ async function connect(
     disconnected.abort();
     wake?.();
     socket.close();
-    await motu.closeChats();
+    await Promise.all([motu.closeChats(), ...merges]);
+  }
+
+  async function reportMerge(target: ExecMergeParams) {
+    const result = await motu.merge(target, stopped);
+    if (stopped.aborted) return;
+    const response = await rpc("motu.mergeReport", {
+      mergeId: target.mergeId,
+      result,
+    });
+    if (
+      response !== undefined &&
+      ("result" in response
+        ? ResponseValueSchema.safeParse(response.result).data?.type === "ok"
+        : DomainErrorSchema.pick({ code: true }).safeParse(response.error.data)
+            .data?.code === "conflict")
+    )
+      return;
+    console.warn("motu: delos did not acknowledge the merge result");
+    disconnected.abort();
   }
 
   async function rpc(

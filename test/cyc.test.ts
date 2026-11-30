@@ -9,6 +9,7 @@ import {
   DecisionIdSchema,
   type EventRecord,
   MachineIdSchema,
+  MergeIdSchema,
   RequestIdSchema,
   TelegramGroupSchema,
   type Work,
@@ -193,6 +194,9 @@ test("cyc renders an allowlisted group with its trigger and settings", async () 
   const printed: string[] = [];
   const client: DelosClient = {
     closed: Promise.resolve(),
+    async merge() {
+      throw new Error("Unexpected merge request.");
+    },
     async request() {
       return { ok: true, value: { type: "groups", groups: [group] } };
     },
@@ -233,6 +237,96 @@ test("cyc renders an allowlisted group with its trigger and settings", async () 
   ]);
 });
 
+test("cyc merge requires terminal confirmation and reports the exact completed commit", async () => {
+  const workId = WorkIdSchema.parse(crypto.randomUUID());
+  const mergeId = MergeIdSchema.parse(crypto.randomUUID());
+  const commit = "a".repeat(40);
+  const sent: string[] = [];
+  const printed: string[] = [];
+  let onMerge: Parameters<DelosClient["subscribe"]>[0]["onMerge"];
+  const client: DelosClient = {
+    closed: new Promise<void>(() => {}),
+    async request() {
+      return {
+        ok: true,
+        value: {
+          type: "events",
+          events: [
+            {
+              seq: 1,
+              event: {
+                type: "completed",
+                workId,
+                summary: "Done",
+                output: { commit },
+              },
+            },
+          ],
+        },
+      };
+    },
+    async merge(id, oid) {
+      expect(id).toBe(workId);
+      sent.push(oid);
+      onMerge?.({ mergeId, workId, commit, state: "merged" });
+      return { ok: true, value: { type: "mergeRequested", mergeId } };
+    },
+    async subscribe(options) {
+      onMerge = options.onMerge;
+      return { ok: true, value: RequestIdSchema.parse(crypto.randomUUID()) };
+    },
+    async subscribeChat() {
+      throw new Error("Unexpected chat subscription.");
+    },
+    async unsubscribe() {
+      throw new Error("Unexpected unsubscription.");
+    },
+    [Symbol.dispose]() {},
+  };
+  const ports = {
+    async connect() {
+      return { ok: true, value: client } as const;
+    },
+    print(text: string) {
+      printed.push(text);
+    },
+    error() {},
+    event() {},
+    async delay() {},
+  };
+  const command = { type: "merge", work: { kind: "id", workId } } as const;
+  const connection = { url: "ws://127.0.0.1:1", tokenFile: "/fixture" };
+  const signal = new AbortController().signal;
+  expect(
+    await runCyc(command, connection, { ...ports, ask: undefined }, signal),
+  ).toBe(false);
+  expect(
+    await runCyc(
+      command,
+      connection,
+      { ...ports, ask: async () => "no" },
+      signal,
+    ),
+  ).toBe(false);
+  expect(sent).toEqual([]);
+  expect(
+    await runCyc(
+      command,
+      connection,
+      {
+        ...ports,
+        ask: async (question) => {
+          expect(question).toContain(commit);
+          return "yes";
+        },
+      },
+      signal,
+    ),
+  ).toBe(true);
+  expect(sent).toEqual([commit]);
+  expect(printed).toEqual([`Merged ${workId} at ${commit}.`]);
+});
+
 test("cyc resolves unique short work ID prefixes and rejects missing or ambiguous ones", async () => {
   const workA = WorkIdSchema.parse("11111111-aaaa-4111-8111-111111111111");
   const workB = WorkIdSchema.parse("11111111-bbbb-4111-8111-222222222222");
@@ -255,6 +349,9 @@ test("cyc resolves unique short work ID prefixes and rejects missing or ambiguou
       const closed = Promise.withResolvers<void>();
       const client: DelosClient = {
         closed: closed.promise,
+        async merge() {
+          throw new Error("Unexpected merge request.");
+        },
         async request(command) {
           requests.push(command.type);
           if (command.type === "works")
@@ -386,6 +483,9 @@ test("cyc watch replays from its last seq across reconnects and does not answer 
         const closed = Promise.withResolvers<void>();
         const client: DelosClient = {
           closed: closed.promise,
+          async merge() {
+            throw new Error("Unexpected merge request.");
+          },
           async request() {
             throw new Error("Watch on a pipe must never answer.");
           },

@@ -2,6 +2,8 @@ import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type DiffStat,
+  type ExecMergeParams,
+  type MergeResult,
   OidSchema,
   type WorkId,
   WorkIdSchema,
@@ -10,6 +12,7 @@ import { z } from "zod";
 import type {
   GitFailure,
   GitRemote,
+  mergeFailure,
   RefreshBaseResult,
   Repo,
   Worktree,
@@ -202,6 +205,81 @@ export async function refreshBase(
   } finally {
     if (refreshing.get(root) === task) refreshing.delete(root);
   }
+}
+
+export async function fastForwardBase(
+  dataDir: string,
+  environment: RemoteEnvironment,
+  checkMerge: typeof mergeFailure,
+  repo: Repo,
+  { branch, commit }: Pick<ExecMergeParams, "branch" | "commit">,
+  signal: AbortSignal,
+  onFailure?: GitFailure,
+): Promise<MergeResult> {
+  const remote = repo.remote;
+  if (remote === undefined) return "notConfigured";
+  await using checkout = await temporaryGit(dataDir, "merge-");
+  await initBare(
+    checkout.path,
+    commit.length === 40 ? "sha1" : "sha256",
+    signal,
+  );
+  const base = `refs/heads/${remote.baseBranch}`;
+  const work = `refs/heads/${branch}`;
+  const remoteEnv = environment(remote);
+  const fetch = await runGit(
+    checkout.path,
+    [
+      "fetch",
+      "--no-tags",
+      "--no-recurse-submodules",
+      "--",
+      remote.url,
+      `${base}:refs/cyclades/base`,
+      `${work}:refs/cyclades/work`,
+    ],
+    signal,
+    remoteEnv,
+  );
+  if (fetch.code !== 0) {
+    await onFailure?.(fetch.stderr.trim() || "Git fetch did not complete.");
+    return fetch.stderr.includes(`couldn't find remote ref ${work}`)
+      ? "commitMismatch"
+      : "pushFailed";
+  }
+  const tip = OidSchema.parse(
+    (
+      await git(
+        checkout.path,
+        ["rev-parse", "--verify", "refs/cyclades/work"],
+        signal,
+      )
+    ).trim(),
+  );
+  const ancestry =
+    tip === commit
+      ? await runGit(
+          checkout.path,
+          ["merge-base", "--is-ancestor", "refs/cyclades/base", commit],
+          signal,
+        )
+      : undefined;
+  const failure = checkMerge(tip, commit, ancestry?.code);
+  if (failure !== undefined) return failure;
+
+  const push = await runGit(
+    checkout.path,
+    ["push", "--", remote.url, `${commit}:${base}`],
+    signal,
+    remoteEnv,
+  );
+  if (push.code === 0) return "merged";
+  await onFailure?.(push.stderr.trim() || "Git push did not complete.");
+  return /\[(?:rejected|remote rejected)\].*\((?:non-fast-forward|fetch first)\)/.test(
+    push.stderr,
+  )
+    ? "notFastForward"
+    : "pushFailed";
 }
 
 export async function prepareWorktree(

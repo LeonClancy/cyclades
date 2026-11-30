@@ -57,6 +57,7 @@ export function allows(
       );
     case "answerDecision":
     case "answerApproval":
+    case "merge":
     case "subscribe":
     case "unsubscribe":
       return role === "cli" || role === "telegram" || role === "admin";

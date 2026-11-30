@@ -50,8 +50,9 @@
           <div class="split">
             <div id="work-list" class="stack"></div>
             <div id="work-detail" class="panel" hidden>
-              <div class="heading"><h2 id="work-title">工作詳情</h2><button type="button" id="stop-work" class="danger">停止工作</button></div>
+              <div class="heading"><h2 id="work-title">工作詳情</h2><div class="actions"><button type="button" id="merge-work" hidden>合併到預設 branch</button><button type="button" id="stop-work" class="danger">停止工作</button></div></div>
               <p id="work-state"></p>
+              <p id="merge-status" role="status" hidden></p>
               <p id="stream-status" class="muted" role="status"></p>
               <section id="work-event-list" class="stack event-list" aria-label="工作事件"></section>
             </div>

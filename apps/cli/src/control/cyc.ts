@@ -1,6 +1,8 @@
 import type {
   ClientInput,
   EventRecord,
+  MergeId,
+  MergeUpdate,
   Result,
   TelegramGroup,
   Work,
@@ -27,9 +29,10 @@ export type WorkRef =
   | { kind: "id"; workId: WorkId }
   | { kind: "prefix"; prefix: string };
 export type Command =
-  | Exclude<Request, { type: "stop" | "send" }>
+  | Exclude<Request, { type: "stop" | "send" | "merge" }>
   | { type: "show"; work: WorkRef }
   | { type: "stop"; work: WorkRef }
+  | { type: "merge"; work: WorkRef }
   | { type: "send"; work: WorkRef; text: string }
   | { type: "watch"; work: WorkRef | undefined };
 
@@ -144,6 +147,7 @@ function printResult(
       for (const group of value.groups) ports.print(groupSummary(group));
       break;
     case "chatTurn":
+    case "mergeRequested":
     case "chatSession":
     case "chatSessions":
     case "chatHistory":
@@ -172,6 +176,8 @@ export async function runCyc(
       return false;
     }
     using client = connected.value;
+    if (command.type === "merge")
+      return await mergeWork(client, command.work, ports, signal);
     if (command.type === "show") {
       const workId = await resolveWorkRef(client, command.work, ports, signal);
       if (workId === undefined) return false;
@@ -234,7 +240,19 @@ export async function runCyc(
           });
       };
       const subscription = await client.subscribe(
-        { workId: watchWorkId, afterSeq: seq },
+        {
+          workId: watchWorkId,
+          afterSeq: seq,
+          onMerge(update) {
+            if (update.state === "merged")
+              ports.print(`Merged ${update.workId} at ${update.commit}.`);
+            else if (update.state === "failed")
+              ports.error(
+                `Merge of ${update.workId} failed: ${update.reason}.`,
+              );
+            return undefined;
+          },
+        },
         (record) => {
           if (record.seq <= seq) return;
           seq = record.seq;
@@ -273,6 +291,89 @@ export async function runCyc(
     if (!signal.aborted) await ports.delay(delay, signal);
     delay = Math.min(delay * 2, 5_000);
   }
+  return true;
+}
+
+async function mergeWork(
+  client: DelosClient,
+  ref: WorkRef,
+  ports: CliPorts,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (ports.ask === undefined) {
+    ports.error("Merge requires an interactive terminal.");
+    return false;
+  }
+  const workId = await resolveWorkRef(client, ref, ports, signal);
+  if (workId === undefined) return false;
+  const history = await client.request({ type: "events", workId }, signal);
+  if (!history.ok) {
+    ports.error(history.error.message);
+    return false;
+  }
+  const events = history.value.type === "events" ? history.value.events : [];
+  const latest = events.findLast(
+    ({ event }) => event.type === "completed",
+  )?.event;
+  const commit =
+    latest?.type === "completed" ? latest.output.commit : undefined;
+  if (commit === undefined || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) {
+    ports.error("Work has no completed commit to merge.");
+    return false;
+  }
+  const answer = await ports.ask(
+    `Fast-forward the base branch with ${commit} from work ${workId}? [y/N] `,
+    signal,
+  );
+  if (signal.aborted || !/^y(?:es)?$/i.test(answer.trim())) return false;
+
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(250_000)]);
+  const finished = Promise.withResolvers<MergeUpdate | undefined>();
+  const early = new Map<MergeId, MergeUpdate>();
+  let mergeId: MergeId | undefined;
+  const subscription = await client.subscribe(
+    {
+      workId,
+      afterSeq: events.at(-1)?.seq ?? 0,
+      onMerge(update) {
+        if (update.state === "requested") return undefined;
+        if (mergeId === undefined) early.set(update.mergeId, update);
+        else if (update.mergeId === mergeId) finished.resolve(update);
+        return undefined;
+      },
+    },
+    () => undefined,
+    deadline,
+  );
+  if (!subscription.ok) {
+    ports.error(subscription.error.message);
+    return false;
+  }
+  const result = await client.merge(workId, commit, deadline);
+  if (!result.ok || result.value.type !== "mergeRequested") {
+    ports.error(
+      result.ok ? "Unexpected delos merge response." : result.error.message,
+    );
+    return false;
+  }
+  mergeId = result.value.mergeId;
+  const cancel = () => finished.resolve(undefined);
+  using _wait = {
+    [Symbol.dispose]: () => deadline.removeEventListener("abort", cancel),
+  };
+  deadline.addEventListener("abort", cancel, { once: true });
+  if (deadline.aborted) cancel();
+  void client.closed.then(cancel);
+  const update = early.get(mergeId) ?? (await finished.promise);
+  if (update?.state !== "merged") {
+    ports.error(
+      update?.state === "failed"
+        ? `Merge failed: ${update.reason}.`
+        : "Merge result was not received. Check with cyc watch.",
+    );
+    return false;
+  }
+  ports.print(`Merged ${workId} at ${commit}.`);
   return true;
 }
 

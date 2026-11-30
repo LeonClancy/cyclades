@@ -4,8 +4,10 @@ import {
   ApprovalIdSchema,
   DefaultLimits,
   type ExecCommand,
+  type ExecMergeParams,
   type ExecutionEvent,
   type Machine,
+  type MergeResult,
   type WorkId,
   type WorkProfile,
 } from "@cyclades/contract";
@@ -94,14 +96,17 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
     return ports.audit(workId, { ...entry, time: new Date().toISOString() });
   }
 
-  function auditGitFailure(work: Work, tool: string) {
-    const remote = work.repo.remote;
+  function auditGitFailure(
+    { id, repo }: Pick<Work, "id" | "repo">,
+    tool: string,
+  ) {
+    const remote = repo.remote;
     const privateValues =
       remote === undefined
         ? secrets
         : [...secrets, remote.sshKeyFile, remote.knownHostsFile];
     return (reason: string) =>
-      audit(work.id, {
+      audit(id, {
         kind: "git",
         tool,
         reason: cleanText(reason, privateValues),
@@ -631,12 +636,41 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
 
   return {
     command: handle,
+    async merge(
+      target: ExecMergeParams,
+      signal: AbortSignal,
+    ): Promise<MergeResult> {
+      const { workId, repo: name, branch } = target;
+      const repo = Object.hasOwn(settings.repos, name)
+        ? settings.repos[name]
+        : undefined;
+      if (repo?.remote === undefined) return "notConfigured";
+      if (branch !== `cyclades/${workId}`) return "commitMismatch";
+      const onFailure = auditGitFailure({ id: workId, repo }, "git merge");
+      try {
+        return await ports.fastForwardBase(repo, target, signal, onFailure);
+      } catch {
+        if (!signal.aborted)
+          await onFailure("Git fast-forward did not complete.");
+        return "pushFailed";
+      }
+    },
     chatCommand: chats.command,
     closeChats: chats.closeAll,
     registration() {
       return {
         name: settings.name,
         repos: Object.keys(settings.repos),
+        repoFeatures: Object.fromEntries(
+          Object.entries(settings.repos).map(([name, repo]) => [
+            name,
+            {
+              merge: repo.remote !== undefined,
+              deploy: false,
+              autonomous: false,
+            },
+          ]),
+        ),
         capabilities,
         activeWorkIds: [...works.values()]
           .filter(({ stage }) => stage !== "terminal" && stage !== "completed")

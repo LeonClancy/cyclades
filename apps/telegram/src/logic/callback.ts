@@ -19,6 +19,8 @@ export function approvalButton(answer: ApprovalAnswer) {
   return `a:${answer}`;
 }
 
+export const mergeButton = "m";
+
 const prefix = { provider: "cp", model: "cm", effort: "ce", fast: "cf" };
 
 export function settingButton(kind: ChatMenuKind, value: string) {
@@ -30,6 +32,8 @@ export function parseCallback(data: string) {
   if (Buffer.byteLength(data, "utf8") > 64 || data.trim() !== data)
     return undefined;
   switch (data) {
+    case mergeButton:
+      return { type: "merge" } as const;
     case "a:allow":
       return { type: "approval", answer: "allow" } as const;
     case "a:deny":

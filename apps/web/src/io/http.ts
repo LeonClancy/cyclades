@@ -3,6 +3,7 @@ import {
   type ClientCommand,
   ClientCommandSchema,
   type EventRecord,
+  type MergeUpdate,
   type Result,
   SessionIdSchema,
   WorkIdSchema,
@@ -128,14 +129,16 @@ const workCommands: ReadonlyMap<string, ClientCommand["type"]> = new Map([
   ["POST decision", "answerDecision"],
   ["POST approval", "answerApproval"],
   ["POST stop", "stop"],
+  ["POST merge", "merge"],
 ]);
 
 function route(method: string, pathname: string) {
   const type = commands.get(`${method} ${pathname}`);
   if (type !== undefined) return { type };
-  const work = /^\/api\/works\/([^/]+)(?:\/(decision|approval|stop))?$/.exec(
-    pathname,
-  );
+  const work =
+    /^\/api\/works\/([^/]+)(?:\/(decision|approval|stop|merge))?$/.exec(
+      pathname,
+    );
   if (work !== null) {
     const operation = workCommands.get(`${method} ${work[2] ?? ""}`);
     if (operation !== undefined) return { type: operation, workId: work[1] };
@@ -181,11 +184,9 @@ async function streamEvents(
     streamController = undefined;
     ended.abort();
   }
-  function enqueue(record: EventRecord) {
+  function enqueueFrame(text: string) {
     if (streamController === undefined || lifetime.aborted) return undefined;
-    const frame = encoder.encode(
-      `id: ${record.seq}\ndata: ${JSON.stringify(record)}\n\n`,
-    );
+    const frame = encoder.encode(text);
     if ((streamController.desiredSize ?? 0) < frame.byteLength) {
       // Closing lets EventSource pick up from the last event the browser received.
       finish();
@@ -194,8 +195,24 @@ async function streamEvents(
     streamController.enqueue(frame);
     return undefined;
   }
+  function enqueue(record: EventRecord) {
+    return enqueueFrame(
+      `id: ${record.seq}\ndata: ${JSON.stringify(record)}\n\n`,
+    );
+  }
+  function enqueueMerge(update: MergeUpdate) {
+    return enqueueFrame(
+      `event: merge.update\ndata: ${JSON.stringify(update)}\n\n`,
+    );
+  }
   lifetime.addEventListener("abort", finish, { once: true });
-  const result = await web.subscribe(work.data, cursor.data, enqueue, lifetime);
+  const result = await web.subscribe(
+    work.data,
+    cursor.data,
+    enqueue,
+    enqueueMerge,
+    lifetime,
+  );
   if (!result.ok) {
     // EventSource does not retry a failed HTTP status.
     const retry = result.error.code === "unavailable" && !lifetime.aborted;

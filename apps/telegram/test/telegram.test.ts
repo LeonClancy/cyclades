@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   type Agent,
+  MachineIdSchema,
+  TelegramAccountSchema,
   TelegramChatIdSchema,
   TokenIdSchema,
   type WorkId,
@@ -12,7 +14,9 @@ import {
 import { connectDelos, type DelosClient } from "@cyclades/delos/client";
 import { startDelos } from "@cyclades/delos/server";
 import { z } from "zod";
+import { createToken } from "../../../packages/delos/src/control/delos";
 import { openStore } from "../../../packages/delos/src/store/store";
+import { createMotu } from "../../../packages/motu/src/control/motu";
 import type {
   ArchonMcpEndpoint,
   ChatAdapterFactory,
@@ -24,6 +28,7 @@ import {
 } from "../../../packages/motu/src/io/adapters/claude/session";
 import { codexCapabilities } from "../../../packages/motu/src/io/adapters/codex/session";
 import { geminiCapabilities } from "../../../packages/motu/src/io/adapters/gemini/session";
+import { linkDelos } from "../../../packages/motu/src/io/delos";
 import { claudeEffortOptions } from "../../../packages/motu/src/logic/isolation";
 import { startMotu } from "../../../packages/motu/src/main";
 import { openBotApi } from "../src/io/bot-api";
@@ -355,6 +360,207 @@ async function decision(cli: DelosClient, workId: WorkId) {
     throw new Error("Test work has no decision.");
   return entry.event.decisionId;
 }
+
+test("Telegram submits the exact commit from a private merge button and ignores group buttons and text", async () => {
+  using temp = fixture();
+  await using api = fakeBot();
+  const dataDir = join(temp.path, "delos");
+  mkdirSync(dataDir);
+  const delosTokenFile = join(temp.path, "telegram.token");
+  const botTokenFile = join(temp.path, "bot.token");
+  const telegramToken = createToken();
+  const motuToken = createToken();
+  const actor = {
+    channel: "telegram",
+    account: TelegramAccountSchema.parse(String(account)),
+  } as const;
+  const machineId = MachineIdSchema.parse(crypto.randomUUID());
+  const workId = WorkIdSchema.parse(crypto.randomUUID());
+  const branch = `cyclades/${workId}`;
+  const stale = "a".repeat(40);
+  const commit = "b".repeat(40);
+  {
+    using store = openStore(join(dataDir, "delos.sqlite"));
+    store.issueToken(
+      telegramToken.id,
+      telegramToken.hash,
+      "telegram",
+      "work",
+      telegramToken.createdAt,
+    );
+    store.issueToken(
+      motuToken.id,
+      motuToken.hash,
+      "motu",
+      "desk",
+      motuToken.createdAt,
+    );
+    store.createBinding({ bot: "work", ...actor }, Date.now());
+    store.register({
+      id: machineId,
+      name: "desk",
+      capabilities: {},
+      repos: ["demo"],
+      repoFeatures: {},
+      online: false,
+    });
+    store.createWork({
+      id: workId,
+      machineId,
+      repo: "demo",
+      agent: "claude",
+      model: null,
+      effort: null,
+      state: "completed",
+      origin: { role: "telegram", name: "work" },
+    });
+    for (const oid of [stale, commit])
+      store.record(
+        {
+          type: "completed",
+          workId,
+          summary: oid,
+          output: { branch, commit: oid },
+        },
+        "completed",
+      );
+    store.upsertGroup({
+      channel: "telegram",
+      bot: "work",
+      chatId: TelegramChatIdSchema.parse("-654"),
+      title: null,
+      trigger: "always",
+      defaultAgent: "claude",
+      defaultModel: null,
+      defaultEffort: null,
+      defaultFast: false,
+      machine: null,
+    });
+  }
+  writeFileSync(delosTokenFile, telegramToken.token, { mode: 0o600 });
+  writeFileSync(botTokenFile, syntheticToken, { mode: 0o600 });
+  await using delos = startDelos({ dataDir, port: 0 });
+  const repo = {
+    path: temp.path,
+    trusted: false,
+    allowWeb: false,
+    disabledTools: [],
+    remote: {
+      url: join(temp.path, "remote.git"),
+      baseBranch: "main",
+      sshKeyFile: "/fixture/key",
+      knownHostsFile: "/fixture/known_hosts",
+    },
+  };
+  const unexpected = async () => {
+    throw new Error("Unexpected work operation.");
+  };
+  const pushed: string[] = [];
+  await using motu = createMotu(
+    {
+      name: "desk",
+      dataDir: temp.path,
+      repos: { demo: repo },
+      home: temp.path,
+      environment: {},
+      extraEnv: [],
+      deniedPaths: [],
+      readablePaths: [],
+      privatePaths: [],
+      allowedDomains: [],
+      allowWeb: false,
+    },
+    {
+      prepare: unexpected,
+      publish: unexpected,
+      refreshBase: unexpected,
+      async audit() {},
+      adapters: { claude: undefined, codex: undefined, gemini: undefined },
+      async fastForwardBase(selected, target) {
+        expect(selected).toBe(repo);
+        expect(target.branch).toBe(branch);
+        pushed.push(target.commit);
+        return "merged";
+      },
+    },
+  );
+  const stop = new AbortController();
+  const linked = linkDelos(delos.url, motuToken.token, motu, stop.signal);
+  await using _link = {
+    async [Symbol.asyncDispose]() {
+      stop.abort();
+      await linked;
+    },
+  };
+  const connected = await connectDelos({
+    url: delos.url,
+    tokenFile: delosTokenFile,
+    role: "telegram",
+  });
+  if (!connected.ok) throw new Error("Expected Telegram client.");
+  using client = connected.value;
+  await until(async () => {
+    const result = await client.request({ type: "machines", actor });
+    if (
+      result.ok &&
+      result.value.type === "machines" &&
+      result.value.machines[0]?.online
+    )
+      return true;
+  });
+  await using _telegram = await startTelegram(
+    {
+      delosUrl: delos.url,
+      delosTokenFile,
+      botTokenFile,
+      bot: "work",
+      dataDir: join(temp.path, "telegram"),
+    },
+    api.url,
+  );
+  api.message("/help");
+  const button = async (oid: string) => {
+    const sent = await until(() =>
+      api.sent.find(({ text }) => text.includes(oid)),
+    );
+    expect(sent.account).toBe(String(account));
+    const data = sent.markup?.inline_keyboard?.[0]?.[0]?.callback_data;
+    if (data === undefined) throw new Error("Expected merge button.");
+    return { id: sent.id, data };
+  };
+  const oldButton = await button(stale);
+  const current = await button(commit);
+  const oldClick = api.button(oldButton.id, oldButton.data);
+  expect(
+    await until(() => api.callbacks.find(({ id }) => id === oldClick)),
+  ).toMatchObject({
+    text: expect.stringContaining("commit 已過期"),
+  });
+  const groupClick = api.button(current.id, current.data, {
+    chat: -654,
+    type: "supergroup",
+  });
+  const typed = api.message(`/merge ${workId}`, { reply: current.id });
+  await api.waitForUpdate(typed);
+  expect(api.callbacks.some(({ id }) => id === groupClick)).toBe(false);
+  expect(pushed).toEqual([]);
+  const click = api.button(current.id, current.data);
+  expect(
+    await until(() => api.callbacks.find(({ id }) => id === click)),
+  ).toMatchObject({
+    text: "已送出合併請求。",
+  });
+  expect(
+    await until(() => api.sent.find(({ text }) => text.includes("已合併"))),
+  ).toMatchObject({
+    account: String(account),
+    text: expect.stringContaining(commit.slice(0, 8)),
+  });
+  expect(await until(() => api.cleared.find((id) => id === current.id))).toBe(
+    current.id,
+  );
+  expect(pushed).toEqual([commit]);
+});
 
 test("credentials must be 0600 and Bot API failures never disclose the token or URL", async () => {
   using temp = fixture();

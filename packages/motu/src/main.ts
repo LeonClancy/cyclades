@@ -30,7 +30,12 @@ import { openAudit } from "./io/audit";
 import { prepareChatWorkspace } from "./io/chat-workspace";
 import { readMotuConfig } from "./io/config";
 import { linkDelos } from "./io/delos";
-import { prepareWorktree, pushWorktree, refreshBase } from "./io/git";
+import {
+  fastForwardBase,
+  prepareWorktree,
+  pushWorktree,
+  refreshBase,
+} from "./io/git";
 import { parseGeminiOutput } from "./logic/gemini";
 import { gitSshCommand, parseShortstat } from "./logic/git-remote";
 import {
@@ -40,6 +45,7 @@ import {
   isSecretEnvName,
   untrustedAgentFiles,
 } from "./logic/isolation";
+import { mergeFailure } from "./logic/merge";
 import { shellPathWords } from "./logic/shell";
 
 function withWorkCache(settings: SessionSettings): SessionSettings {
@@ -171,6 +177,16 @@ export async function startMotu(
       prepareWorktree(settings.dataDir, repo, workId, signal),
     refreshBase: (repo, signal, onFailure) =>
       refreshBase(settings.dataDir, remoteEnvironment, repo, signal, onFailure),
+    fastForwardBase: (repo, target, signal, onFailure) =>
+      fastForwardBase(
+        settings.dataDir,
+        remoteEnvironment,
+        mergeFailure,
+        repo,
+        target,
+        signal,
+        onFailure,
+      ),
     publish: (repo, worktree, signal, onFailure) =>
       pushWorktree(
         settings.dataDir,

@@ -14,6 +14,8 @@ import {
   type EventRecord,
   ExecChatCommandSchema,
   ExecCommandSchema,
+  ExecMergeSchema,
+  type MergeUpdate,
   type MotuCommand,
   MotuCommandSchema,
   MotuRegisterResultSchema,
@@ -26,6 +28,7 @@ import {
   RpcResponseSchema,
   type TokenRole,
   TokenSchema,
+  type WorkId,
 } from "@cyclades/contract";
 import { connectDelos, type DelosClient } from "@cyclades/delos/client";
 import { startDelos } from "@cyclades/delos/server";
@@ -311,6 +314,180 @@ async function cyc(config: string, ...args: string[]) {
   expect(code).toBe(0);
   return output.trim();
 }
+
+test("merge binds to the latest completed commit, persists failures and allows an explicit retry", async () => {
+  using temp = sandbox();
+  const files = await credentials(temp.path, ["work"], true);
+  await using server = startDelos({ dataDir: files.dataDir, port: 0 });
+  using cli = await entry(server.url, files.cli);
+  using admin = await entry(server.url, files.admin, "admin");
+  using telegram = await entry(
+    server.url,
+    files.telegramToken("work"),
+    "telegram",
+  );
+  const actor = { channel: "telegram", account: "991" } as const;
+  const oldCommit = "a".repeat(40);
+  const commit = "b".repeat(40);
+  const features = {
+    project: { merge: true, deploy: false, autonomous: false },
+  };
+  const subscribe = { actor, origin: "self" } as const;
+  expect(
+    await cli.request({ type: "createBinding", bot: "work", ...actor }),
+  ).toMatchObject({ ok: true });
+  let workId: WorkId;
+
+  {
+    await using motu = await fakePeer(server.url);
+    await authenticate(motu, files.motu, "motu");
+    await register(motu, { ...registration, repoFeatures: features });
+    await ready(motu);
+    const started = await telegram.request({ ...dispatch, actor });
+    if (!started.ok || started.value.type !== "work")
+      throw new Error("Expected work.");
+    workId = started.value.work.id;
+    const branch = `cyclades/${workId}`;
+    expect(await motuCommand(motu, "start")).toMatchObject({ workId });
+    await report(motu, {
+      motuSeq: 1,
+      event: {
+        type: "completed",
+        workId,
+        summary: "Done",
+        output: { branch, commit: oldCommit },
+      },
+    });
+    expect(
+      await cli.request({ type: "send", workId, text: "Rebase" }),
+    ).toMatchObject({ ok: true });
+    await motuCommand(motu, "send");
+    await report(motu, {
+      motuSeq: 2,
+      event: {
+        type: "completed",
+        workId,
+        summary: "Rebased",
+        output: { branch, commit },
+      },
+    });
+    expect(await telegram.merge(workId, commit)).toMatchObject({
+      ok: false,
+      error: { code: "forbidden" },
+    });
+    expect(await cli.merge(workId, oldCommit)).toMatchObject({
+      ok: false,
+      error: { code: "conflict" },
+    });
+    const first = await admin.merge(workId, commit);
+    const merge = ExecMergeSchema.parse(await motu.next());
+    expect(first).toEqual({
+      ok: true,
+      value: { type: "mergeRequested", mergeId: merge.params.mergeId },
+    });
+    expect(merge.params).toMatchObject({
+      workId,
+      repo: "project",
+      branch,
+      commit,
+    });
+    expect(await cli.merge(workId, commit)).toMatchObject({
+      ok: false,
+      error: { code: "conflict" },
+    });
+    expect(
+      await call(motu, "motu.mergeReport", {
+        mergeId: merge.params.mergeId,
+        result: "notFastForward",
+      }),
+    ).toMatchObject({ result: { type: "ok" } });
+    expect(
+      await telegram.merge(workId, commit, undefined, actor),
+    ).toMatchObject({ ok: true });
+    expect(ExecMergeSchema.parse(await motu.next()).params.mergeId).not.toBe(
+      merge.params.mergeId,
+    );
+  }
+
+  await until(async () => {
+    const result = await cli.request({ type: "machines" });
+    if (
+      result.ok &&
+      result.value.type === "machines" &&
+      result.value.machines[0]?.online === false
+    )
+      return true;
+  });
+  const updates: MergeUpdate[] = [];
+  const listener = (update: MergeUpdate) => {
+    updates.push(update);
+    return undefined;
+  };
+  expect(
+    await telegram.subscribe(
+      { ...subscribe, onMerge: listener },
+      () => undefined,
+    ),
+  ).toMatchObject({ ok: true });
+  expect(updates).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        workId,
+        commit,
+        state: "failed",
+        reason: "notFastForward",
+      }),
+      expect.objectContaining({
+        workId,
+        commit,
+        state: "failed",
+        reason: "interrupted",
+      }),
+    ]),
+  );
+  expect(updates).toHaveLength(2);
+  using reconnected = await entry(
+    server.url,
+    files.telegramToken("work"),
+    "telegram",
+  );
+  expect(
+    await reconnected.subscribe(
+      { ...subscribe, onMerge: listener },
+      () => undefined,
+    ),
+  ).toMatchObject({ ok: true });
+  expect(updates).toHaveLength(2);
+
+  await using motu = await fakePeer(server.url);
+  await authenticate(motu, files.motu, "motu");
+  await register(motu, { ...registration, repoFeatures: features });
+  await ready(motu);
+  expect(await cli.merge(workId, commit)).toMatchObject({ ok: true });
+  const retry = ExecMergeSchema.parse(await motu.next());
+  expect(
+    await call(motu, "motu.mergeReport", {
+      mergeId: retry.params.mergeId,
+      result: "merged",
+    }),
+  ).toMatchObject({ result: { type: "ok" } });
+  expect(
+    await until(() => updates.find(({ state }) => state === "merged")),
+  ).toEqual({
+    mergeId: retry.params.mergeId,
+    workId,
+    commit,
+    state: "merged",
+  });
+  expect(await cli.merge(workId, commit)).toMatchObject({
+    ok: false,
+    error: { code: "conflict" },
+  });
+  expect(await cli.request({ type: "status", workId })).toMatchObject({
+    ok: true,
+    value: { type: "work", work: { state: "completed" } },
+  });
+});
 
 test("cyc and Telegram pair with a hashed, expiring, bot-bound code and unpair by account or bot", async () => {
   using temp = sandbox();

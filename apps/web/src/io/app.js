@@ -380,6 +380,12 @@ async function openWork(id) {
   workId = id;
   $("work-detail").hidden = false;
   $("stop-work").disabled = true;
+  const mergeButton = $("merge-work");
+  const mergeStatus = $("merge-status");
+  mergeButton.hidden = true;
+  mergeButton.disabled = false;
+  mergeStatus.hidden = true;
+  mergeStatus.textContent = "";
   $("work-title").textContent = "工作詳情";
   $("work-state").textContent = "";
   $("stream-status").textContent = "連接事件串流";
@@ -387,19 +393,33 @@ async function openWork(id) {
   const questions = new Map();
   const answered = new Set();
   let latest;
+  let completedCommit;
+  let mergeUpdate;
   let revision = 0;
   const stream = new EventSource(`/api/works/${id}/events`);
   workStream = stream;
+  const machineList = api("/machines");
 
   async function loadState() {
     const request = ++revision;
-    const { work } = await api(`/works/${id}`);
+    const [{ work }, { machines }] = await Promise.all([
+      api(`/works/${id}`),
+      machineList,
+    ]);
     if (workStream !== stream || request !== revision) return;
     $("work-title").textContent = `${work.repo} · ${work.agent}`;
     $("work-state").textContent = `${work.state} · ${work.id}`;
     $("stop-work").disabled = ["completed", "failed", "stopped"].includes(
       work.state,
     );
+    const machine = machines.find(({ id }) => id === work.machineId);
+    mergeButton.hidden =
+      work.state !== "completed" ||
+      completedCommit === undefined ||
+      machine?.repoFeatures?.[work.repo]?.merge !== true ||
+      mergeUpdate?.state === "merged";
+    if (completedCommit !== undefined)
+      mergeButton.textContent = `合併 ${completedCommit.slice(0, 8)} 到預設 branch`;
     for (const [questionId, question] of questions) {
       const awaiting =
         question.type === "needsDecision"
@@ -410,6 +430,21 @@ async function openWork(id) {
     }
   }
 
+  mergeButton.onclick = action(async () => {
+    const commit = completedCommit;
+    if (workStream !== stream || mergeButton.disabled || !commit) return;
+    mergeButton.disabled = true;
+    try {
+      const { mergeId } = await api(`/works/${id}/merge`, "POST", { commit });
+      if (workStream !== stream || mergeUpdate?.mergeId === mergeId) return;
+      mergeStatus.textContent = "已送出合併請求。";
+      mergeStatus.hidden = false;
+    } catch (error) {
+      if (workStream === stream) mergeButton.disabled = false;
+      throw error;
+    }
+  });
+
   async function answer(path, body, questionId) {
     await api(`/works/${id}/${path}`, "POST", body);
     answered.add(questionId);
@@ -418,6 +453,26 @@ async function openWork(id) {
 
   stream.addEventListener("ready", () => {
     if (workStream === stream) $("stream-status").textContent = "即時連線中";
+  });
+  stream.addEventListener("merge.update", (message) => {
+    if (workStream !== stream) return;
+    const update = JSON.parse(message.data);
+    mergeUpdate = update;
+    mergeButton.disabled = false;
+    if (update.state === "merged") {
+      mergeButton.hidden = true;
+      mergeStatus.textContent = `已合併 ${update.commit.slice(0, 8)}。`;
+    } else {
+      const reason = {
+        notFastForward: "預設 branch 已前進，請先將工作 rebase 到最新版本。",
+        commitMismatch: "遠端工作 branch 的最新 commit 已變更。",
+        pushFailed: "Git 操作失敗。",
+        notConfigured: "機器尚未設定此 repo 的 remote。",
+        interrupted: "機器連線中斷，可以再次按下合併。",
+      }[update.reason];
+      mergeStatus.textContent = `合併失敗。${reason ?? ""}`;
+    }
+    mergeStatus.hidden = false;
   });
   stream.addEventListener("error", () => {
     if (workStream !== stream) return;
@@ -434,6 +489,14 @@ async function openWork(id) {
     action(async (message) => {
       if (workStream !== stream) return;
       const { seq, event } = JSON.parse(message.data);
+      if (event.type === "completed") {
+        const { branch, commit } = event.output;
+        completedCommit =
+          branch === `cyclades/${id}` &&
+          /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)
+            ? commit
+            : undefined;
+      }
       const item = node("article", undefined, "event");
       item.append(node("h2", `#${seq} · ${event.type}`));
       const controls = node("div", undefined, "actions");
