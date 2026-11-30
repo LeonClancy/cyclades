@@ -4,13 +4,14 @@
 
 ## 後續路線（2026-11-29 調整）
 
-現階段先沿用 Claude、Codex、Antigravity（agy）三家訂閱制 SDK 自帶的 agent loop，把工程重心放在統一管理 SDK、隔離邊界與跨廠家切換；開發期 delos 與 motu 都在本機執行，之後再先上單一台常駐 VM。
+現階段先沿用 Claude、Codex、Antigravity（agy）三家訂閱制 SDK 自帶的 agent loop，把工程重心放在統一管理 SDK、隔離邊界與跨廠家切換；delos、motu、Telegram 入口與 Web Admin 已部署在 Hangar 上的單一台常駐 VM（`cyclades`，2026-11-29），以 systemd 管理。
 
 1. **M1–M3（已完成）**：核心控制面、CLI、Telegram 私訊基礎、三家訂閱 SDK（Claude、Codex、Gemini）接入與 `model`/`effort` 參數控制。
 2. **M4：聊天 Session、Telegram 私聊／群聊與 Archon**（計畫見 [plans/m4-chat-archon-telegram.md](plans/m4-chat-archon-telegram.md)）：無 repo 的純聊天與 Archon 模式、中立對話史與跨廠家 handoff、`/provider`／`/model`／`/effort`／`/new`／`/work`、白名單群組閒聊、以及私訊 Archon 透過本機 loopback MCP 調度開發工作。
 3. **M5：Web Admin 管理入口（`apps/web`）**（計畫見 [plans/m5-web-admin.md](plans/m5-web-admin.md)）：獨立入口監控機器與工作（含回答決策與核准）、管理 Telegram 帳號綁定與群組白名單、查看聊天 Session、簽發與撤銷 delos token。
-4. **M6：自我擴充 MCP 工具箱（`cyclades-tools`）**：建立獨立 repo 與獨立 MCP 服務行程，掛載給各家 SDK 共用；由開發 Work 撰寫新工具（例如讀取 YouTube 影片、瀏覽社群平台）並跑測試，經本人審核 merge 後 reload 上線。外部憑證留在工具箱行程內，不進入 agent 環境。
-5. **M7：雲端 VM 部署與多機擴充**：先將 delos、motu、Telegram 入口、Web Admin 與工具箱部署到單一台常駐 VM（加 TLS），之後視需要把其他 PC、MacBook 與 VM 的 motu 連上來。
+4. **自我更新與自主模式**（計畫見 [plans/self-update.md](plans/self-update.md)，決策見 [decisions/self-update.md](decisions/self-update.md)）：從 Telegram 派工改 Cyclades，由另一家 agent review，fast-forward 合併到 GitHub `main`，再由服務以外的 oneshot unit 部署到 Hangar 上的 `cyclades` VM，失敗時自動回滾。本人開啟自主模式的 repo，由 archon 發起、delos 推進，不用逐步按按鈕。M6 工具箱的「merge 後 reload 上線」沿用同一套流程。
+5. **M6：自我擴充 MCP 工具箱（`cyclades-tools`）**：建立獨立 repo 與獨立 MCP 服務行程，掛載給各家 SDK 共用；由開發 Work 撰寫新工具（例如讀取 YouTube 影片、瀏覽社群平台）並跑測試，經本人審核 merge 後 reload 上線。外部憑證留在工具箱行程內，不進入 agent 環境。
+6. **M7：雲端 VM 部署與多機擴充**：先將 delos、motu、Telegram 入口、Web Admin 與工具箱部署到單一台常駐 VM（加 TLS），之後視需要把其他 PC、MacBook 與 VM 的 motu 連上來。
 
 ## M6 / M7 設計前待決
 
@@ -19,6 +20,9 @@
 - **長對話壓縮策略**：M4 第一版採「最近 N 則加字元上限」做跨廠家 handoff 注入；長期累積大量對話時，是否由背景摘要模型壓成摘要再注入。
 
 ## 之後（尚未排入里程碑）
+
+- **自我更新的敏感路徑關卡**：開發期允許 agent 修改隔離、權限、shell 政策、skills 與 `AGENTS.md`，合併與部署不另外加關卡（2026-11-30 使用者決定）。之後要收緊時，要決定：由 motu 用固定路徑清單判斷、在核准訊息上標出，或規定這類改動只能在 `cyc` 的 TTY 核准。
+- **服務改用專用使用者**：VM 上的服務與 agent 目前以有免密碼 sudo 的 `ubuntu` 執行，要改成專用使用者，只開放啟動部署 unit 的 sudoers 規則。
 
 - **delos 事件紀錄與配對碼的清理**：`decisions/entry.md` 第 1.6 節定了工作結束後保留 30 天、之後只留摘要（motu 本機稽核紀錄已會清理）。要決定在哪個里程碑實作，以及摘要保留哪些欄位，同時清理已用過或過期的配對碼雜湊。
 - **Orca 入口與 AI 代理人邊界**：Orca 入口出示什麼憑證；AI agent 透過 CLI 或 Orca 拿著本人憑證操作時，核准與回答需求決策是否要另外證明本人在場。

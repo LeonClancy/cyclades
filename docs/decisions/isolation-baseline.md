@@ -76,7 +76,7 @@
 - motu 執行 push 前要檢查 branch 名稱，只接受符合工作 branch 規則的名稱，不把 agent 提供的字串直接放進 shell。
 - push 的目的地由 motu 的設定指定，不信任 repo 內的 `origin`、`pushurl`、`insteadOf` 等設定；push 時用乾淨的 Git 設定（停用 system／global config、hooks、credential helper、fsmonitor、ext protocol），只從 repo 取工作 branch 的 commit 與 objects。
 - agent 不能寫 `.git/config`、`.git/config.worktree`、`.git/hooks`、`.git/info`、`.git/objects/info`，權限規則與 sandbox 兩層都擋；`git add`、`git commit` 照常可用。
-- 因為停用 credential helper，HTTPS push 目前沒有憑證來源，實際推到 GitHub 時要用 SSH（ssh-agent）或另外設計 motu 的憑證來源。
+- 因為停用 credential helper，HTTPS push 沒有憑證來源。推到 GitHub 時，motu 用每個 repo 設定的 SSH deploy key 與 known_hosts（放在 motu 的私人設定目錄，agent 讀不到），只在連 GitHub 的那一步允許 `ssh` protocol；合併只做 fast-forward（2026-11-30，見 [self-update.md](self-update.md) 第 2、3 節）。
 
 ### 7. 工具：白名單、核准策略與流出內容（2026-11-28 補充）
 
