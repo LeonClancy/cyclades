@@ -254,7 +254,12 @@ export function boundedText(text: string, workId?: Work["id"]): string {
 /** `text` is the plain fallback; `html`, when present, is bounded Telegram HTML. */
 export type EventMessage = { text: string; html?: string; markup?: Markup };
 
-export type Section = { plain: string; html: string; label?: string; markdown?: string };
+export type Section = {
+  plain: string;
+  html: string;
+  label?: string;
+  markdown?: string;
+};
 
 const telegramLimit = 4096;
 
@@ -308,7 +313,9 @@ export function richText(
   const first = formatTelegramMessages(target.markdown, budget)[0]?.html ?? "";
   const bounded = join(
     sections.map((section, i) =>
-      i === index ? { ...section, html: `${head}${first}\n${suffix}` } : section,
+      i === index
+        ? { ...section, html: `${head}${first}\n${suffix}` }
+        : section,
     ),
   );
   return renderedTelegramLength(bounded) <= telegramLimit
