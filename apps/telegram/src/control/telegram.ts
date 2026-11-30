@@ -11,17 +11,23 @@ import {
   type TelegramChatId,
   TelegramChatIdSchema,
   type TelegramGroup,
+  type Work,
 } from "@cyclades/contract";
 import type { connectDelos, DelosClient } from "@cyclades/delos/client";
 import { parseCallback } from "../logic/callback";
 import { type BotCommand, parseCommand } from "../logic/commands";
-import { formatTelegramMessages } from "../logic/format";
+import {
+  escapeHtml,
+  formatTelegramMessages,
+  renderedTelegramLength,
+} from "../logic/format";
 import {
   awaiting,
   boundedText,
   chatError,
   chatMenu,
   deploymentMessage,
+  type EventMessage,
   eventMessage,
   help,
   type Markup,
@@ -318,6 +324,20 @@ async function runSession(
     return result;
   }
 
+  function sendRich(
+    chatId: TelegramChatId,
+    message: EventMessage,
+    workId: Work["id"],
+  ) {
+    const text = boundedText(message.text, workId);
+    return message.html === undefined
+      ? bot.send(chatId, text, message.markup)
+      : bot.send(chatId, message.html, message.markup, undefined, {
+          parseMode: "HTML",
+          fallbackText: text,
+        });
+  }
+
   async function deliver(actor: Actor, { seq, event }: EventRecord) {
     const { account } = actor;
     const cursor = store.cursor(account);
@@ -359,10 +379,10 @@ async function runSession(
     }
     if (reconnect.signal.aborted || message === undefined) return;
     // shortcut: a crash between Telegram acknowledgement and SQLite commit may replay the message.
-    const messageId = await bot.send(
+    const messageId = await sendRich(
       TelegramChatIdSchema.parse(account),
-      boundedText(message.text, event.workId),
-      message.markup,
+      message,
+      event.workId,
     );
     const target =
       mergeCommit !== undefined
@@ -783,15 +803,21 @@ async function runSession(
             )
               return [];
             const message = eventMessage(event);
-            return message === undefined ? [] : [message.text];
+            return message === undefined ? [] : [message];
           })
           .slice(-5);
-        await bot.send(
+        const header = `工作 ${workSummary(work)}`;
+        const html = [
+          escapeHtml(header),
+          ...summary.map(({ text, html }) => html ?? escapeHtml(text)),
+        ].join("\n\n");
+        await sendRich(
           chatId,
-          boundedText(
-            [`工作 ${workSummary(work)}`, ...summary].join("\n\n"),
-            work.id,
-          ),
+          {
+            text: [header, ...summary.map(({ text }) => text)].join("\n\n"),
+            ...(renderedTelegramLength(html) <= 4096 ? { html } : {}),
+          },
+          work.id,
         );
         if (groupChat || !awaiting(work)) return;
         const event = events.findLast(
@@ -806,11 +832,7 @@ async function runSession(
           return;
         const message = eventMessage(event);
         if (message === undefined) return;
-        const messageId = await bot.send(
-          chatId,
-          boundedText(message.text, work.id),
-          message.markup,
-        );
+        const messageId = await sendRich(chatId, message, work.id);
         store.rememberQuestion(account, messageId, event);
         return;
       }

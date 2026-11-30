@@ -18,6 +18,12 @@ import {
   settingButton,
 } from "./callback";
 import type { ChatMenuKind } from "./commands";
+import {
+  escapeHtml,
+  formatTelegramMessages,
+  markdownToTelegramHtml,
+  renderedTelegramLength,
+} from "./format";
 
 export type Markup =
   | { inline_keyboard: { text: string; callback_data: string }[][] }
@@ -245,7 +251,70 @@ export function boundedText(text: string, workId?: Work["id"]): string {
   );
 }
 
-type EventMessage = { text: string; markup?: Markup };
+/** `text` is the plain fallback; `html`, when present, is bounded Telegram HTML. */
+export type EventMessage = { text: string; html?: string; markup?: Markup };
+
+export type Section = { plain: string; html: string; label?: string; markdown?: string };
+
+const telegramLimit = 4096;
+
+function fixed(text: string): Section {
+  const safe = clean(text);
+  return { plain: safe, html: escapeHtml(safe) };
+}
+
+function agentMarkdown(label: string | undefined, markdown: string): Section {
+  const safe = clean(markdown);
+  const head = label === undefined ? "" : `<b>${escapeHtml(label)}</b>\n`;
+  return {
+    plain: label === undefined ? safe : `${label}\n${safe}`,
+    html: `${head}${markdownToTelegramHtml(safe)}`,
+    ...(label === undefined ? {} : { label }),
+    markdown: safe,
+  };
+}
+
+/** Joins sections into plain text and Telegram HTML, shrinking the largest agent section to fit. */
+export function richText(
+  sections: Section[],
+  workId?: Work["id"],
+): { text: string; html?: string } {
+  const text = sections.map(({ plain }) => plain).join("\n\n");
+  const join = (parts: Section[]) => parts.map(({ html }) => html).join("\n\n");
+  const html = join(sections);
+  if (renderedTelegramLength(html) <= telegramLimit) return { text, html };
+  let index = -1;
+  for (const [i, section] of sections.entries())
+    if (
+      section.markdown !== undefined &&
+      (index < 0 ||
+        section.markdown.length > (sections[index]?.markdown?.length ?? 0))
+    )
+      index = i;
+  const target = sections[index];
+  if (target?.markdown === undefined) return { text };
+  const head =
+    target.label === undefined ? "" : `<b>${escapeHtml(target.label)}</b>\n`;
+  const suffix = escapeHtml(
+    workId === undefined
+      ? "…（內容已截斷）"
+      : `…（已截斷，可用 cyc show ${workId} 查看完整內容。）`,
+  );
+  const rest = sections.map((section, i) =>
+    i === index ? { ...section, html: `${head}\n${suffix}` } : section,
+  );
+  const budget = telegramLimit - renderedTelegramLength(join(rest));
+  if (budget < 1) return { text };
+  const first = formatTelegramMessages(target.markdown, budget)[0]?.html ?? "";
+  const bounded = join(
+    sections.map((section, i) =>
+      i === index ? { ...section, html: `${head}${first}\n${suffix}` } : section,
+    ),
+  );
+  return renderedTelegramLength(bounded) <= telegramLimit
+    ? { text, html: bounded }
+    : { text };
+}
 
 export function deploymentMessage(
   update: DeployUpdate,
@@ -319,14 +388,15 @@ export function eventMessage(
         .map((option, index) => `${index + 1}. ${clean(option)}`)
         .join("\n");
       return {
-        text: [
-          `${work} 需要決策。回覆這則訊息即可作答。`,
-          `Agent 提問\n${event.question}`,
-          choices,
-          event.hint ? `Agent 提示\n${event.hint}` : "",
-        ]
-          .filter(Boolean)
-          .join("\n\n"),
+        ...richText(
+          [
+            fixed(`${work} 需要決策。回覆這則訊息即可作答。`),
+            agentMarkdown("Agent 提問", event.question),
+            ...(choices ? [agentMarkdown(undefined, choices)] : []),
+            ...(event.hint ? [agentMarkdown("Agent 提示", event.hint)] : []),
+          ],
+          event.workId,
+        ),
         markup:
           options.length === 0
             ? { force_reply: true }
@@ -347,10 +417,15 @@ export function eventMessage(
       const { kind, command, path, domain, branch } = event.action;
       const target = [command, path, domain, branch].filter(Boolean).join(" ");
       return {
-        text: [
-          `${work} 需要核准。\n動作　${actions[kind]}${target ? `\n目標　${target}` : ""}`,
-          `Agent 理由\n${event.reason}`,
-        ].join("\n\n"),
+        ...richText(
+          [
+            fixed(
+              `${work} 需要核准。\n動作　${actions[kind]}${target ? `\n目標　${target}` : ""}`,
+            ),
+            agentMarkdown("Agent 理由", event.reason),
+          ],
+          event.workId,
+        ),
         markup: {
           inline_keyboard: [
             [
@@ -374,17 +449,20 @@ export function eventMessage(
               },
             }
           : {}),
-        text: [
-          `${work} 已完成。`,
-          branch ? `Branch　${branch}` : "",
-          commit ? `Commit　${commit.slice(0, 8)}` : "",
-          diffStat
-            ? `${diffStat.files} 個檔案，+${diffStat.insertions}／-${diffStat.deletions}`
-            : "",
-          `Agent 摘要\n${event.summary}`,
-        ]
-          .filter(Boolean)
-          .join("\n\n"),
+        ...richText(
+          [
+            `${work} 已完成。`,
+            branch ? `Branch　${branch}` : "",
+            commit ? `Commit　${commit.slice(0, 8)}` : "",
+            diffStat
+              ? `${diffStat.files} 個檔案，+${diffStat.insertions}／-${diffStat.deletions}`
+              : "",
+          ]
+            .filter(Boolean)
+            .map(fixed)
+            .concat(agentMarkdown("Agent 摘要", event.summary)),
+          event.workId,
+        ),
       };
     }
     case "failed":

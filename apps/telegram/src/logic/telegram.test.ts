@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+  ApprovalIdSchema,
   DecisionIdSchema,
   MachineIdSchema,
   MachineSchema,
@@ -12,6 +13,7 @@ import {
   settingButton,
 } from "./callback";
 import { botCommands, parseCommand } from "./commands";
+import { renderedTelegramLength } from "./format";
 import { boundedText, chatMenu, eventMessage, help } from "./messages";
 
 test("Telegram commands preserve prompts, validate repo names and use /work", () => {
@@ -251,4 +253,75 @@ test("Telegram completion shows a short commit and optional diff statistics", ()
   expect(eventMessage({ ...event, output: {} })?.text).toBe(
     `工作 ${workId.slice(0, 8)} 已完成。\n\nAgent 摘要\nFixture done.`,
   );
+});
+
+const richSummary = [
+  "### 根因",
+  "通知以**純文字**送出，`parse_mode` 未設定。",
+  "",
+  "- 修改 `apps/telegram/src/control/telegram.ts:405-412`",
+  "  - 巢狀項目 a_b_c 與 *斜體*",
+  "- 比較 1 < 2 & 3 > 2",
+].join("\n");
+
+test("work notifications render agent Markdown as Telegram HTML", () => {
+  const workId = WorkIdSchema.parse(crypto.randomUUID());
+  const completed = eventMessage({
+    type: "completed",
+    workId,
+    summary: richSummary,
+    output: { branch: `cyclades/${workId}_x` },
+  });
+  const html = completed?.html ?? "";
+  expect(html).toContain("<b>根因</b>");
+  expect(html).toContain("<b>純文字</b>");
+  expect(html).toContain("<code>parse_mode</code>");
+  expect(html).toContain(
+    "• 修改 <code>apps/telegram/src/control/telegram.ts:405-412</code>",
+  );
+  expect(html).toContain("  ◦ 巢狀項目 a_b_c 與 <i>斜體</i>");
+  expect(html).toContain("1 &lt; 2 &amp; 3 &gt; 2");
+  expect(html).toContain(`Branch　cyclades/${workId}_x`);
+  expect(html).not.toMatch(/\*\*|###|`/);
+  // Plain fallback keeps the original text.
+  expect(completed?.text).toContain(richSummary);
+
+  const decision = eventMessage({
+    type: "needsDecision",
+    workId,
+    decisionId: DecisionIdSchema.parse(crypto.randomUUID()),
+    question: "要改 **哪個** 檔案？",
+    options: ["`format.ts`", "<script>"],
+    hint: "看 `messages.ts`",
+  });
+  expect(decision?.html).toContain("<b>哪個</b>");
+  expect(decision?.html).toContain("1. <code>format.ts</code>");
+  expect(decision?.html).toContain("2. &lt;script&gt;");
+  expect(decision?.html).toContain("看 <code>messages.ts</code>");
+
+  const approval = eventMessage({
+    type: "needsApproval",
+    workId,
+    approvalId: ApprovalIdSchema.parse(crypto.randomUUID()),
+    action: { kind: "shell", command: "rm -rf <dir>/*" },
+    reason: "清除 **暫存**",
+    pausable: false,
+  });
+  expect(approval?.html).toContain("rm -rf &lt;dir&gt;/*");
+  expect(approval?.html).toContain("<b>暫存</b>");
+});
+
+test("long Markdown summaries stay within the Telegram limit as HTML", () => {
+  const workId = WorkIdSchema.parse(crypto.randomUUID());
+  const message = eventMessage({
+    type: "completed",
+    workId,
+    summary: `${richSummary}\n${"- **項目** `a.ts`\n".repeat(800)}`,
+    output: {},
+  });
+  const html = message?.html ?? "";
+  expect(renderedTelegramLength(html)).toBeLessThanOrEqual(4096);
+  expect(html).toContain("<b>根因</b>");
+  expect(html).toContain(`cyc show ${workId}`);
+  expect(html.match(/<code>/g)?.length).toBe(html.match(/<\/code>/g)?.length);
 });
