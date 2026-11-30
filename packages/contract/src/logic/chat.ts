@@ -43,6 +43,7 @@ export const TelegramGroupSchema = z.strictObject({
   defaultEffort: EffortSchema.nullable(),
   defaultFast: z.boolean().default(false),
   machine: MachineNameSchema.nullable(),
+  webSearch: z.boolean().default(false),
 });
 export const ChatScopeSchema = z.strictObject({
   ...groupKey,
@@ -119,6 +120,7 @@ export const UpsertGroupSchema = TelegramGroupSchema.extend({
   defaultEffort: EffortSchema.nullable().optional(),
   defaultFast: z.boolean().optional(),
   machine: MachineNameSchema.nullable().optional(),
+  webSearch: z.boolean().optional(),
 });
 export const RemoveGroupSchema = z.strictObject({
   type: z.literal("removeGroup"),
@@ -198,6 +200,8 @@ export const ChatExecuteSchema = z.strictObject({
   effort: EffortSchema.optional(),
   fast: z.boolean().optional(),
   mode: ChatModeSchema,
+  // Group chat only: read-only web tools enabled for this allowlisted group.
+  web: z.literal(true).optional(),
   text: z.string().min(1),
   handoff: z.array(ChatHandoffMessageSchema).max(30).optional(),
   resetNativeSession: z.boolean(),

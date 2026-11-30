@@ -410,7 +410,11 @@ test("upgrading a pre-fast database defaults chat settings to false and preserve
       database.insert(chatMessages).values(reply).run();
     }
     using store = openStore(filename);
-    expect(store.group(scope)).toEqual({ ...group, defaultFast: false });
+    expect(store.group(scope)).toEqual({
+      ...group,
+      defaultFast: false,
+      webSearch: false,
+    });
     expect(store.activeChatSession(scope)).toEqual({
       ...session,
       scope,
@@ -442,9 +446,15 @@ test("chat storage archives sessions and keeps history and undelivered results i
     defaultEffort: null,
     defaultFast: false,
     machine: null,
+    webSearch: false,
   } as const;
   expect(store.upsertGroup(group)).toEqual(group);
-  const updated = { ...group, trigger: "always", defaultFast: true } as const;
+  const updated = {
+    ...group,
+    trigger: "always",
+    defaultFast: true,
+    webSearch: true,
+  } as const;
   expect(store.upsertGroup(updated)).toEqual(updated);
   expect(store.listGroups("telegram", "work")).toEqual([updated]);
   expect(store.listGroups("telegram", "foreign")).toEqual([]);

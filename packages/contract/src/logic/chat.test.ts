@@ -42,6 +42,7 @@ test("old chat payloads still parse and updated commands retain fast flags", () 
   expect(TelegramGroupSchema.parse(group)).toEqual({
     ...group,
     defaultFast: false,
+    webSearch: false,
   });
   const upsert = {
     type: "upsertGroup",

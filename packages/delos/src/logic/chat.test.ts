@@ -104,6 +104,11 @@ test("chat routing prefers a compatible previous machine, can fail over and hono
   expect(needsChatHandoff(undefined, native)).toBe(true);
   expect(needsChatHandoff(native, native)).toBe(false);
   expect(needsChatHandoff(native, { ...native, agent: "gemini" })).toBe(true);
+  expect(needsChatHandoff(native, { ...native, web: false })).toBe(false);
+  expect(needsChatHandoff(native, { ...native, web: true })).toBe(true);
+  expect(
+    needsChatHandoff({ ...native, web: true }, { ...native, web: false }),
+  ).toBe(true);
   expect(needsChatHandoff(native, { ...native, machineId: spare.id })).toBe(
     true,
   );

@@ -156,6 +156,9 @@ export const telegramGroups = sqliteTable(
       .default(sql`0`)
       .notNull(),
     machine: text(),
+    webSearch: integer("web_search", { mode: "boolean" })
+      .default(sql`0`)
+      .notNull(),
   },
   (table) => [
     primaryKey({ columns: [table.channel, table.bot, table.chatId] }),

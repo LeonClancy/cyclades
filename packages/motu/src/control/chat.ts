@@ -19,6 +19,7 @@ import type {
 
 type Turn = Extract<ExecChatCommand, { method: "exec.chat" }>["params"];
 type Chat = Pick<Turn, "agent" | "mode"> & {
+  web: boolean;
   abort: AbortController;
   workspace?: AsyncDisposable & { path: string };
   server?: ReturnType<CreateArchonMcp>;
@@ -27,6 +28,15 @@ type Chat = Pick<Turn, "agent" | "mode"> & {
   task: Promise<void>;
   closing?: Promise<void>;
 };
+
+// Archon (private) keeps the machine-wide web setting; group chat only gets
+// read-only web tools when delos marks the group as opted in.
+export function chatWeb(
+  settings: Pick<MotuSettings, "allowWeb">,
+  { mode, web }: Pick<Turn, "mode" | "web">,
+): boolean {
+  return settings.allowWeb && (mode === "archon" || web === true);
+}
 
 const unavailable: Result = {
   ok: false,
@@ -131,11 +141,7 @@ export function createMotuChats(
         chat.native = createSession({
           cwd,
           mode,
-          instructions: chatInstructions(
-            mode,
-            settings.name,
-            settings.allowWeb,
-          ),
+          instructions: chatInstructions(mode, settings.name, chat.web),
           environment,
           deniedPaths: deniedReadPaths(
             settings.home,
@@ -151,7 +157,7 @@ export function createMotuChats(
             ],
             [],
           ),
-          allowWeb: settings.allowWeb,
+          allowWeb: chat.web,
           archonMcp: chat.server?.endpoint,
           binaryPath: agentConfig?.binaryPath,
           configDir: agentConfig?.configDir,
@@ -229,6 +235,7 @@ export function createMotuChats(
         return;
       }
       const { turnId, agent, mode, resetNativeSession } = command.params;
+      const web = chatWeb(settings, command.params);
       const existing = sessions.get(sessionId);
       if (existing?.turn !== undefined && !existing.abort.signal.aborted) {
         if (existing.turn.turnId !== turnId)
@@ -246,7 +253,8 @@ export function createMotuChats(
         !existing.abort.signal.aborted &&
         !resetNativeSession &&
         existing.agent === agent &&
-        existing.mode === mode;
+        existing.mode === mode &&
+        existing.web === web;
       const ready =
         !reuse && existing !== undefined ? close(existing) : undefined;
       const chat = reuse
@@ -254,6 +262,7 @@ export function createMotuChats(
         : ({
             agent,
             mode,
+            web,
             abort: new AbortController(),
             task: Promise.resolve(),
           } satisfies Chat);

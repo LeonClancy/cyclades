@@ -1,0 +1,1 @@
+ALTER TABLE `telegram_groups` ADD `web_search` integer DEFAULT 0 NOT NULL;

@@ -9,7 +9,10 @@ import { agentTarget, failure } from "./routing";
 type ChatSettings = Pick<ChatSession, "agent" | "model" | "effort"> & {
   fast?: boolean;
 };
-type NativeChat = Pick<ChatSession, "agent"> & { machineId: MachineId };
+type NativeChat = Pick<ChatSession, "agent"> & {
+  machineId: MachineId;
+  web?: boolean;
+};
 
 export function chatTarget(
   machines: Machine[],
@@ -49,7 +52,11 @@ export function needsChatHandoff(
   native: NativeChat | undefined,
   next: NativeChat,
 ): boolean {
-  return native?.agent !== next.agent || native.machineId !== next.machineId;
+  return (
+    native?.agent !== next.agent ||
+    native.machineId !== next.machineId ||
+    (native.web ?? false) !== (next.web ?? false)
+  );
 }
 
 export function chatHandoff(history: readonly ChatHandoffMessage[]) {

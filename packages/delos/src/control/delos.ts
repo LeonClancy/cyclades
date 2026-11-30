@@ -105,7 +105,11 @@ type ChatQuery = Extract<
   ClientCommand,
   { type: "chatSend" | "chatSwitch" | "chatNew" | "chatStatus" }
 >;
-type NativeChat = { agent: ChatSession["agent"]; machineId: MachineId };
+type NativeChat = {
+  agent: ChatSession["agent"];
+  machineId: MachineId;
+  web: boolean;
+};
 type ActiveTurn = NativeChat & { session: ChatSession; turnId: ChatTurnId };
 type WorkApproval = Extract<MotuCommand, { type: "answerApproval" }>;
 type WorkQuery =
@@ -558,7 +562,7 @@ export function createDelos(store: Store) {
   }
 
   function finishTurn(
-    { session, turnId, agent, machineId }: ActiveTurn,
+    { session, turnId, agent, machineId, web }: ActiveTurn,
     event: ChatEvent,
   ) {
     const route = { sessionId: session.id, turnId, scope: session.scope };
@@ -603,7 +607,7 @@ export function createDelos(store: Store) {
     });
     activeTurns.delete(session.id);
     if (event.type === "completed")
-      nativeChats.set(session.id, { agent, machineId });
+      nativeChats.set(session.id, { agent, machineId, web });
     else nativeChats.delete(session.id);
     publishChat(notification);
   }
@@ -763,10 +767,13 @@ export function createDelos(store: Store) {
       machineId,
       updatedAt,
     };
-    const resetNativeSession = needsChatHandoff(
-      nativeChats.get(session.id),
-      next,
-    );
+    // Only allowlisted groups that opted in get read-only web tools.
+    const web = next.mode === "chat" && group?.webSearch === true;
+    const resetNativeSession = needsChatHandoff(nativeChats.get(session.id), {
+      agent,
+      machineId,
+      web,
+    });
 
     if (command.type === "chatSwitch") {
       if (previous === undefined) store.createChatSession(next, pin);
@@ -807,7 +814,7 @@ export function createDelos(store: Store) {
         { turnId, actorAccount: account },
       );
     });
-    const turn = { session: next, turnId, machineId, agent };
+    const turn = { session: next, turnId, machineId, agent, web };
     activeTurns.set(next.id, turn);
     notifyChatAdmins({ sessionId: next.id, turnId, scope, started: true });
     if (resetNativeSession && session.machineId !== machineId)
@@ -821,6 +828,7 @@ export function createDelos(store: Store) {
       effort: effort ?? undefined,
       fast: next.fast,
       mode: next.mode,
+      ...(web ? { web: true as const } : {}),
       text:
         scope.kind === "group"
           ? groupChatText(command.text, speaker ?? account)
@@ -860,6 +868,7 @@ export function createDelos(store: Store) {
           defaultEffort: command.defaultEffort ?? null,
           defaultFast: command.defaultFast ?? false,
           machine: command.machine ?? null,
+          webSearch: command.webSearch ?? false,
         });
         return { ok: true, value: { type: "group", group } };
       }

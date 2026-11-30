@@ -436,6 +436,7 @@ test("Telegram submits the exact commit from a private merge button and ignores 
       defaultEffort: null,
       defaultFast: false,
       machine: null,
+      webSearch: false,
     });
   }
   writeFileSync(delosTokenFile, telegramToken.token, { mode: 0o600 });
@@ -608,6 +609,7 @@ test("Telegram opens the deployment preview in private and only its button start
       defaultEffort: null,
       defaultFast: false,
       machine: null,
+      webSearch: false,
     });
   }
   writeFileSync(delosTokenFile, telegramToken.token, { mode: 0o600 });
