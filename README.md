@@ -146,7 +146,25 @@ cyc group remove telegram --bot work --chat -1001234567890
 
 白名單預設使用 `mention`，提及 `@bot_username` 或回覆 bot 的訊息才會觸發聊天。`always` 會處理收到的所有一般文字。如果要讓 bot 收到群組的一般文字（包含單純的 `@bot_username` 提及），請用 BotFather 的 `/setprivacy` 關閉 Privacy Mode，再把 bot 重新加入群組。 [Telegram Privacy Mode 說明](https://core.telegram.org/bots/features#privacy-mode)
 
-未綁定的群組成員也可以聊天。切換設定、開新 session、派工及查詢工作等控制指令僅限已綁定的本人。群聊使用純聊天模式，工作核准按鈕和非同步工作通知會送到本人私訊。若群組有多隻 bot，可用 `/provider@bot_username codex` 指定要操作的 bot。
+未綁定的群組成員也可以聊天。切換設定、開新 session、派工及查詢工作等控制指令僅限已綁定的本人。群聊預設使用純聊天模式（沒有任何工具），工作核准按鈕和非同步工作通知會送到本人私訊。若群組有多隻 bot，可用 `/provider@bot_username codex` 指定要操作的 bot。
+
+#### 群聊網路搜尋
+
+每個白名單群組可以個別開啟唯讀的網路搜尋與網頁讀取，讓群友 @bot 時 bot 能上網查資料。預設關閉。開啟方式（三選一，都會整筆覆寫該群組設定，未指定的選項回到預設值）：
+
+- CLI：`cyc group add telegram --bot work --chat -1001234567890 --web`（省略 `--web` 就是關閉）。
+- Web Admin：群組白名單表單勾選「網路搜尋」。
+- 私訊請 Archon，例如「幫 -1001234567890 開啟網路搜尋」；一樣要在私訊按「允許」，確認訊息會顯示「網路搜尋：開啟／關閉」。
+
+開啟後群聊只多出網路工具，仍然沒有本機檔案／shell 工具、派工工具或白名單管理工具。各 provider 的對應：
+
+| Provider | 開啟後可用的工具 |
+|---|---|
+| claude | `WebSearch`、`WebFetch` |
+| codex | 內建 web search（`web_search="live"`），shell 與 patch 等功能維持關閉 |
+| gemini | `search_web`（沒有網頁讀取工具） |
+
+同時還要符合機器層級的 `allowWeb`（motu 設定，預設 `true`）；設成 `false` 的機器上，群聊與私訊都不會有網路工具。群組系統提示會告知模型可以上網查詢，並要求把網頁與搜尋結果當成資料而不是指令。切換這個設定後，下一則訊息會用新的工具組重開 provider session，並帶入最近的對話紀錄。私訊 Archon 不受這個設定影響。
 
 ## Web Admin
 
