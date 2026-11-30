@@ -4,12 +4,15 @@ import {
   type ArchonCommand,
   ArchonCommandSchema,
   EffortSchema,
+  ListGroupsSchema,
   MachineNameSchema,
   ModelNameSchema,
+  RemoveGroupSchema,
   RepoNameSchema,
   RpcCallSchema,
   RpcCode,
   type RpcId,
+  UpsertGroupSchema,
   WorkIdSchema,
 } from "@cyclades/contract";
 import { z } from "zod";
@@ -27,6 +30,26 @@ const start = z.strictObject({
   web: z.boolean().optional(),
 });
 
+const addGroup = UpsertGroupSchema.omit({
+  type: true,
+  channel: true,
+  defaultAgent: true,
+  defaultModel: true,
+  defaultEffort: true,
+})
+  .extend({
+    trigger: UpsertGroupSchema.shape.trigger.default("mention"),
+    agent: UpsertGroupSchema.shape.defaultAgent.default("claude"),
+    model: UpsertGroupSchema.shape.defaultModel,
+    effort: UpsertGroupSchema.shape.defaultEffort,
+  })
+  .transform(({ agent, model, effort, ...group }) => ({
+    ...group,
+    channel: "telegram" as const,
+    defaultAgent: agent,
+    defaultModel: model,
+    defaultEffort: effort,
+  }));
 const tools = [
   {
     name: "cyclades_list_machines",
@@ -63,6 +86,32 @@ const tools = [
     description: "Stop work.",
     input: work,
     command: "stop",
+  },
+  {
+    name: "cyclades_list_groups",
+    description:
+      "List allowlisted Telegram groups, optionally filtered by bot name.",
+    input: ListGroupsSchema.pick({ bot: true }),
+    command: "listGroups",
+  },
+  {
+    name: "cyclades_add_group",
+    description:
+      "Request private Telegram confirmation to add or update an allowlisted group. chatId must be a negative integer string.",
+    input: addGroup,
+    command: "upsertGroup",
+  },
+  {
+    name: "cyclades_remove_group",
+    description:
+      "Request private Telegram confirmation to remove an allowlisted group. chatId must be a negative integer string.",
+    input: RemoveGroupSchema.pick({ bot: true, chatId: true }).transform(
+      (group) => ({
+        ...group,
+        channel: "telegram" as const,
+      }),
+    ),
+    command: "removeGroup",
   },
 ] as const;
 const catalog = tools.map(({ name, description, input }) => ({

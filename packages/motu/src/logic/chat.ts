@@ -21,6 +21,7 @@ export function chatInstructions(
       "Use cyclades_list_machines and cyclades_list_works to find machines and work.",
       "Use cyclades_show_work to view status and recent events.",
       "Use cyclades_start_work, cyclades_send_work and cyclades_stop_work to dispatch, message or stop work.",
+      "Use cyclades_list_groups to inspect the Telegram group allowlist, and cyclades_add_group or cyclades_remove_group to request a change. Tell the operator to use the private Telegram confirmation buttons. Report approvalPending as pending.",
       "Decide yourself whether a message needs development work. When the operator asks to change, fix, add or investigate code, documentation or configuration in a registered repository, dispatch work without waiting to be told to dispatch. Answer questions and discussion directly without dispatching.",
       "Before dispatching, check the registered repositories. If the repository or the intended change is ambiguous, ask the operator one short question instead of guessing.",
       "Write the work prompt as a self-contained task: the goal, constraints from the conversation and how to verify the result. Use the agent, model or effort the operator named; otherwise leave them unset.",

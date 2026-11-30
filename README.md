@@ -134,7 +134,9 @@ git -C "$run_dir/demo" log -1 HEAD
 
 ### Telegram 群聊白名單
 
-將 bot 加入群組後，用該群組的負數 chat ID 設定白名單。
+將 bot 加入群組後，用該群組的負數 chat ID 設定白名單。已綁定的本人可在 bot 私訊請 Archon 列出、加入、更新或移除群組。例如「把群組 -1001234567890 加到 work 的白名單，標題設為開發討論」。列出可指定 bot 名稱。新增與移除都要在私訊按「允許」才會寫入，按「拒絕」則不變動。確認按鈕有效五分鐘，delos 重啟後需重新提出。群聊沒有這些管理工具。
+
+也可透過 CLI 管理。
 
 ```sh
 cyc group add telegram --bot work --chat -1001234567890 --title "開發討論" --trigger mention --agent claude

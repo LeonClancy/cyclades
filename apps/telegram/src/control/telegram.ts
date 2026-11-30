@@ -14,7 +14,7 @@ import {
   type Work,
 } from "@cyclades/contract";
 import type { connectDelos, DelosClient } from "@cyclades/delos/client";
-import { parseCallback } from "../logic/callback";
+import { approvalButton, parseCallback } from "../logic/callback";
 import { type BotCommand, parseCommand } from "../logic/commands";
 import {
   escapeHtml,
@@ -461,6 +461,34 @@ async function runSession(
         await subscribe(actor);
       }
       await bot.send(chatId, result.ok ? "配對成功。" : "配對失敗。");
+      return;
+    }
+
+    if (
+      input.type === "button" &&
+      callback?.type === "approval" &&
+      "approvalId" in callback
+    ) {
+      if (groupChat || chatId !== String(account)) return;
+      const result = await client.request(
+        {
+          type: "answerApproval",
+          approvalId: callback.approvalId,
+          answer: callback.answer,
+          actor,
+        },
+        session,
+      );
+      await bot.answerCallback(
+        input.callbackId,
+        result.ok
+          ? callback.answer === "allow"
+            ? "已更新群組白名單。"
+            : "已拒絕，白名單沒有變動。"
+          : errors[result.error.code],
+      );
+      if (result.ok || (!result.ok && result.error.code === "notFound"))
+        await bot.clearButtons(chatId, input.messageId);
       return;
     }
 
@@ -953,6 +981,45 @@ async function runSession(
     const chatSubscribed = await client.subscribeChat((notification) => {
       if (notification.scope.bot !== identity.name || "started" in notification)
         return;
+      if ("approval" in notification) {
+        if (notification.scope.kind !== "private") return;
+        const { approvalId, change } = notification.approval;
+        const lines = [
+          change.type === "upsertGroup"
+            ? "新增或更新 Telegram 群組白名單"
+            : "移除 Telegram 群組白名單",
+          `Bot：${change.bot}`,
+          `群組 ID：${change.chatId}`,
+        ];
+        if (change.type === "upsertGroup") {
+          lines.push(
+            `標題：${JSON.stringify(change.title ?? null)}`,
+            `觸發：${change.trigger}`,
+            `Agent：${change.defaultAgent}`,
+            `Model：${change.defaultModel ?? "預設"}`,
+            `Effort：${change.defaultEffort ?? "預設"}`,
+            `Fast：${change.defaultFast ? "開啟" : "關閉"}`,
+            `機器：${change.machine ?? "自動選擇"}`,
+          );
+        }
+        enqueueDelivery(async () => {
+          await bot.send(notification.scope.chatId, lines.join("\n"), {
+            inline_keyboard: [
+              [
+                {
+                  text: "允許",
+                  callback_data: approvalButton("allow", approvalId),
+                },
+                {
+                  text: "拒絕",
+                  callback_data: approvalButton("deny", approvalId),
+                },
+              ],
+            ],
+          });
+        }, "Telegram group approval delivery failed.");
+        return;
+      }
       typing.get(notification.turnId)?.abort();
       pendingReplies?.add(notification.turnId);
       enqueueDelivery(async () => {

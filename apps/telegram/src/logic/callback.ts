@@ -1,5 +1,7 @@
 import {
   AgentSchema,
+  type ApprovalId,
+  ApprovalIdSchema,
   type ClientCommand,
   EffortSchema,
   ModelNameSchema,
@@ -15,8 +17,11 @@ export function decisionButton(index: number) {
   return `d:${index}`;
 }
 
-export function approvalButton(answer: ApprovalAnswer) {
-  return `a:${answer}`;
+export function approvalButton(
+  answer: ApprovalAnswer,
+  approvalId?: ApprovalId,
+) {
+  return approvalId === undefined ? `a:${answer}` : `a:${answer}:${approvalId}`;
 }
 
 export const deployConfirmButton = "dc";
@@ -46,6 +51,13 @@ export function parseCallback(data: string) {
       return { type: "approval", answer: "deny" } as const;
     case "a:stop":
       return { type: "approval", answer: "stop" } as const;
+  }
+  const approval = /^a:(allow|deny):(.+)$/.exec(data);
+  if (approval !== null) {
+    const answer = approval[1];
+    const approvalId = ApprovalIdSchema.safeParse(approval[2]).data;
+    if ((answer === "allow" || answer === "deny") && approvalId !== undefined)
+      return { type: "approval", answer, approvalId } as const;
   }
   const value = data.slice(3);
   switch (data.slice(0, 3)) {
