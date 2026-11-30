@@ -119,6 +119,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert(flags.includes("acp --stdio --sandbox --disable-telemetry"));
       assert(flags.includes("--app-data-dir fixture"));
       assert(
+        !flags.includes("--add-dir") && !flags.includes("/fixture/read-only"),
+      );
+      assert(
         process.env.GIT_CONFIG_NOSYSTEM === "1" &&
           process.env.GIT_CONFIG_GLOBAL === "/dev/null",
       );
@@ -280,7 +283,9 @@ for await (const line of createInterface({ input: process.stdin })) {
         );
         git("add", "README.md");
         git("commit", "-m", "Gemini fixture");
-        finish('{"status":"done","summary":"Gemini completed."}');
+        finish(
+          'I committed the changes. {"status":"done","summary":"Gemini completed."}',
+        );
       }
       break;
     }
@@ -309,8 +314,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (call.id === "secret") approval("push", shell("git push"));
       else if (call.id === "push") approval("metadata", shell("rm -rf .git"));
       else if (call.id === "metadata")
-        approval("outside", shell("cat /etc/passwd"));
-      else if (call.id === "outside")
+        approval("outside", shell("cat /fixture/read-only/tool"));
+      else if (call.id === "outside") {
+        approval("readonly-write", {
+          kind: "edit",
+          name: "write_file",
+          locations: [{ path: "/fixture/read-only/tool" }],
+        });
+      } else if (call.id === "readonly-write")
         approval("allow", shell("curl https://example.test"));
       else if (call.id === "allow")
         approval("deny", shell("curl https://other.example.test"));

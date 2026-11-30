@@ -162,6 +162,7 @@ function config(path: string): MotuSettings {
     home: path,
     extraEnv: ["EXTRA"],
     deniedPaths: [],
+    readablePaths: [],
     privatePaths: [],
     allowedDomains: [],
     allowWeb: true,
@@ -228,6 +229,57 @@ test("motu reports failed for unknown repos and unknown work using the delos cur
     event: { type: "failed", workId, reason: "executionError" },
   });
 });
+
+test.each(["/temporary/work", "/temporary/git"])(
+  "motu blocks readable paths that overlap writable work paths under %s",
+  async (path) => {
+    const workId = WorkIdSchema.parse(crypto.randomUUID());
+    let startedAdapter = false;
+    await using motu = createMotu(
+      { ...config("/temporary"), readablePaths: [path] },
+      {
+        async refreshBase() {
+          throw new Error("Must not refresh a local repo.");
+        },
+        async prepare() {
+          return {
+            path: "/temporary/work",
+            branch: `cyclades/${workId}`,
+            base: "fixture",
+            gitMetadata: [],
+            gitWritable: ["/temporary/git/objects"],
+            tracked: [],
+          };
+        },
+        async publish() {
+          throw new Error("Must not publish.");
+        },
+        async audit() {},
+        adapters: mockClaude(() => {
+          startedAdapter = true;
+          throw new Error("Must not start the adapter.");
+        }),
+      },
+    );
+    motu.command({
+      jsonrpc: "2.0",
+      method: "exec.start",
+      params: {
+        workId,
+        motuSeq: 0,
+        repo: "demo",
+        agent: "claude",
+        prompt: "fixture",
+      },
+    });
+    expect((await until(() => motu.peek())).event).toEqual({
+      type: "failed",
+      workId,
+      reason: "executionError",
+    });
+    expect(startedAdapter).toBe(false);
+  },
+);
 
 test("motu resumes with a message received while the prior completion is publishing", async () => {
   const publishing = Promise.withResolvers<void>();
@@ -480,6 +532,7 @@ test("Motu config defaults to Claude and accepts validated per-agent settings", 
   await Bun.write(file, JSON.stringify({ ...raw, approvalTimeoutMs: 100 }));
   const legacy = await readMotuConfig(args);
   expect(legacy.settings.agents).toEqual({ claude: { enabled: true } });
+  expect(legacy.settings.readablePaths).toEqual([]);
   expect(legacy).not.toHaveProperty("approvalTimeoutMs");
   await Bun.write(
     file,
@@ -501,6 +554,69 @@ test("Motu config defaults to Claude and accepts validated per-agent settings", 
     JSON.stringify({ ...raw, agents: { claude: { effort: "highest" } } }),
   );
   await expect(readMotuConfig(args)).rejects.toThrow();
+});
+
+test("Motu resolves machine readable paths and rejects overlap with protected paths", async () => {
+  using temp = fixture();
+  const file = join(temp.path, "config", "motu.json");
+  const token = join(temp.path, "token", "motu.token");
+  const tool = join(temp.path, "tools", "bin", "bun");
+  const toolLink = join(temp.path, "bun-link");
+  const blocked = join(temp.path, "protected", "file");
+  const blockedLink = join(temp.path, "blocked-link");
+  const agentDir = join(temp.path, "login");
+  const login = join(agentDir, "auth.json");
+  const dataDir = join(temp.path, "data");
+  await Bun.write(token, "0".repeat(64));
+  await Bun.write(tool, "fixture");
+  await Bun.write(blocked, "fixture");
+  await Bun.write(login, "fixture");
+  await Bun.write(join(dataDir, "audit", "work.jsonl"), "fixture");
+  symlinkSync(tool, toolLink);
+  symlinkSync(blocked, blockedLink);
+  const raw = {
+    delosUrl: "ws://127.0.0.1/",
+    tokenFile: token,
+    name: "desk",
+    dataDir,
+    repos: {},
+    agents: { codex: { enabled: false, configDir: agentDir } },
+    deniedPaths: [blockedLink],
+  };
+  const args = ["--config", file];
+  await Bun.write(file, JSON.stringify({ ...raw, readablePaths: [toolLink] }));
+  expect((await readMotuConfig(args)).settings.readablePaths).toEqual([tool]);
+
+  for (const path of [
+    blocked,
+    join(temp.path, "protected"),
+    login,
+    join(temp.path, "config"),
+    join(temp.path, "token"),
+    join(dataDir, "audit"),
+  ]) {
+    await Bun.write(file, JSON.stringify({ ...raw, readablePaths: [path] }));
+    await expect(readMotuConfig(args)).rejects.toThrow(
+      /outside protected paths/,
+    );
+  }
+
+  for (const invalid of [
+    { readablePaths: ["tools/bin/bun"] },
+    { readablePaths: [join(temp.path, "missing")] },
+    {
+      repos: {
+        demo: {
+          path: temp.path,
+          pushDestination: temp.path,
+          readablePaths: [tool],
+        },
+      },
+    },
+  ]) {
+    await Bun.write(file, JSON.stringify({ ...raw, ...invalid }));
+    await expect(readMotuConfig(args)).rejects.toThrow();
+  }
 });
 
 test("Motu validates remote settings and denies both SSH path aliases and real paths", async () => {
@@ -901,6 +1017,8 @@ test("delos, motu and client drive fake Claude through decision, web approval, d
   const cliPath = await token(temp.path, dataDir, "cli", "operator");
   const motuPath = await token(temp.path, dataDir, "motu", "desk");
   const settings = config(temp.path);
+  const readablePath = join(temp.path, "tools", "bin");
+  settings.readablePaths = [readablePath];
   const repo = settings.repos.demo;
   if (repo?.pushDestination === undefined)
     throw new Error("Fixture push destination is required.");
@@ -980,10 +1098,37 @@ test("delos, motu and client drive fake Claude through decision, web approval, d
               const example = join(session.worktree.path, ".env.example");
               const production = join(session.worktree.path, ".env.production");
               const sandboxDeny = options?.sandbox?.filesystem?.denyRead ?? [];
+              expect(options?.sandbox?.filesystem?.allowRead).toEqual([
+                readablePath,
+              ]);
+              expect(options?.sandbox?.filesystem?.allowWrite).not.toContain(
+                readablePath,
+              );
+              expect(options?.sandbox?.filesystem?.denyWrite).toContain(
+                readablePath,
+              );
+              expect(options?.additionalDirectories ?? []).not.toContain(
+                readablePath,
+              );
+              expect(options?.settings).toMatchObject({
+                permissions: {
+                  blockReadsOutsideWorkingDirectories: true,
+                  blockReadsExemptPaths: [readablePath],
+                  blockWritesOutsideWorkingDirectories: true,
+                  allow: [
+                    `Read(/${readablePath})`,
+                    `Read(/${readablePath}/**)`,
+                  ],
+                },
+              });
               const fileDeny =
                 typeof options?.settings === "object"
                   ? (options.settings.permissions?.deny ?? [])
                   : [];
+              for (const tool of ["Edit", "Write"]) {
+                expect(fileDeny).toContain(`${tool}(/${readablePath})`);
+                expect(fileDeny).toContain(`${tool}(/${readablePath}/**)`);
+              }
               const readPaths = fileDeny
                 .filter((rule) => rule.startsWith("Read(/"))
                 .map((rule) => rule.slice("Read(/".length, -1));
@@ -1224,6 +1369,7 @@ async function codexSettings(
     agents: { codex: { enabled: true, binaryPath, configDir: path } },
     extraEnv: ["CYC_CODEX_FIXTURE", "CYC_CODEX_MODE", "OPENAI_API_KEY"],
     deniedPaths: ["/fixture/protected"],
+    readablePaths: ["/fixture/read-only"],
     environment: {
       HOME: path,
       PATH: process.env.PATH,
@@ -1497,6 +1643,7 @@ async function geminiSettings(
   chmodSync(binaryPath, 0o700);
   return {
     ...config(path),
+    readablePaths: ["/fixture/read-only"],
     agents: {
       gemini: {
         enabled: true,

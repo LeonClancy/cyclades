@@ -18,6 +18,7 @@ import type {
 import type { ToolCall, ToolDecision } from "../logic/tools";
 
 export { summarizeChatToolInput } from "../logic/chat";
+export { machineDeniedReadPaths, pathsOverlap } from "../logic/isolation";
 export type { Report } from "../logic/outbox";
 export type { ToolCall, ToolDecision } from "../logic/tools";
 
@@ -61,6 +62,7 @@ export type MotuSettings = {
   environment: Readonly<Record<string, string | undefined>>;
   extraEnv: string[];
   deniedPaths: string[];
+  readablePaths: string[];
   allowedDomains: string[];
   allowWeb: boolean;
   privatePaths: string[];
@@ -74,6 +76,7 @@ export type SessionSettings = AgentOptions &
     worktree: Worktree;
     environment: Record<string, string>;
     deniedPaths: string[];
+    readablePaths: string[];
     allowedDomains: string[];
     trusted: boolean;
   };

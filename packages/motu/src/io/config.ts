@@ -1,6 +1,6 @@
 import { mkdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import {
   AgentSchema,
@@ -11,10 +11,20 @@ import {
   TokenSchema,
 } from "@cyclades/contract";
 import { z } from "zod";
-import type { MotuSettings } from "../control/ports";
+import {
+  type MotuSettings,
+  machineDeniedReadPaths,
+  pathsOverlap,
+} from "../control/ports";
 
 const absolute = z.string().refine(isAbsolute);
 const sshPath = absolute.regex(/^[A-Za-z0-9._/-]+$/);
+const pathPattern = /[*?[\]{}]/;
+const literalReadPath = absolute.refine(
+  (path) =>
+    !pathPattern.test(path) && !/[()\\]/.test(path) && path === path.trim(),
+  "Use a literal path for readablePaths.",
+);
 const remote = z.strictObject({
   url: z
     .string()
@@ -94,6 +104,7 @@ const ConfigSchema = z
     ),
     extraEnv: z.array(z.string().regex(/^[A-Za-z_]\w*$/)).default([]),
     deniedPaths: z.array(absolute).default([]),
+    readablePaths: z.array(literalReadPath).default([]),
     allowedDomains: z
       .array(z.string().regex(/^(?:\*\.)?[\w.-]+$/))
       .default([
@@ -110,6 +121,23 @@ const ConfigSchema = z
   .extend({ approvalTimeoutMs: z.unknown().optional() })
   .transform(({ approvalTimeoutMs: _retired, ...config }) => config);
 
+async function canonicalProtectedPath(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch (error) {
+    if (
+      !(
+        error instanceof Error &&
+        "code" in error &&
+        (error.code === "ENOENT" || error.code === "ENOTDIR")
+      ) ||
+      path === dirname(path)
+    )
+      throw error;
+    return join(await canonicalProtectedPath(dirname(path)), basename(path));
+  }
+}
+
 export async function readMotuConfig(args: string[]) {
   const { values } = parseArgs({
     args,
@@ -118,6 +146,7 @@ export async function readMotuConfig(args: string[]) {
   const path = resolve(z.string().min(1).parse(values.config));
   const input: unknown = await Bun.file(path).json();
   const { delosUrl, tokenFile, ...config } = ConfigSchema.parse(input);
+  const home = homedir();
   const realConfig = await realpath(path);
   const realToken = await realpath(tokenFile);
   const agentConfigDirs = Object.values(config.agents).flatMap(
@@ -165,11 +194,52 @@ export async function readMotuConfig(args: string[]) {
     throw new Error(
       "Motu dataDir must be outside the configuration and token directories.",
     );
+  const readablePaths = await Promise.all(
+    config.readablePaths.map(async (path) =>
+      literalReadPath.parse(await realpath(path)),
+    ),
+  );
+  if (readablePaths.length > 0) {
+    const protectedPaths = [
+      ...privatePaths,
+      ...machineDeniedReadPaths(home),
+      join(home, ".claude"),
+      join(home, ".codex"),
+      ...Object.values(config.agents).flatMap(({ configDir }) =>
+        configDir === undefined ? [] : [configDir],
+      ),
+      join(dataDir, "audit"),
+      join(dataDir, "worktrees"),
+      // A sandbox read allowance takes precedence over deny globs.
+      ...config.deniedPaths.map((path) => {
+        const parts = path.split(sep);
+        const pattern = parts.findIndex((part) => pathPattern.test(part));
+        return pattern === -1 ? path : parts.slice(0, pattern).join(sep) || sep;
+      }),
+    ];
+    const canonical = await Promise.all(
+      protectedPaths.map(canonicalProtectedPath),
+    );
+    const blocked = [
+      ...protectedPaths.map((path) => resolve(path)),
+      ...canonical,
+    ];
+    if (
+      [
+        ...readablePaths,
+        ...config.readablePaths.map((path) => resolve(path)),
+      ].some((path) =>
+        blocked.some((protectedPath) => pathsOverlap(path, protectedPath)),
+      )
+    )
+      throw new Error("Motu readablePaths must be outside protected paths.");
+  }
   const settings: MotuSettings = {
     ...config,
     dataDir,
+    readablePaths,
     environment: process.env,
-    home: homedir(),
+    home,
     privatePaths,
   };
   const token = TokenSchema.parse((await Bun.file(tokenFile).text()).trim());

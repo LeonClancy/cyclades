@@ -155,7 +155,8 @@ function tomlTable(entries: Iterable<readonly [string, string]>) {
 }
 
 function launchArgs(settings: SessionSettings) {
-  const { worktree, deniedPaths, allowedDomains, environment } = settings;
+  const { worktree, deniedPaths, readablePaths, allowedDomains, environment } =
+    settings;
   const shellEnv = Object.entries(environment).filter(
     ([name]) =>
       !/^(?:OPENAI_API_KEY|CODEX_API_KEY|CODEX_ACCESS_TOKEN|CODEX_HOME|SSH_AUTH_SOCK|GH_TOKEN|GITHUB_TOKEN)$/.test(
@@ -169,6 +170,7 @@ function launchArgs(settings: SessionSettings) {
   const paths = new Map<string, string>();
   for (const path of worktree.gitWritable) paths.set(path, "write");
   for (const path of worktree.gitMetadata) paths.set(path, "read");
+  for (const path of readablePaths) paths.set(path, "read");
   for (const path of deniedPaths) paths.set(path, "deny");
   if (settings.configDir !== undefined) paths.set(settings.configDir, "deny");
   if (environment.HOME !== undefined)

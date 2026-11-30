@@ -126,6 +126,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       check(args.includes("sandbox_approval=false"));
       check(args.includes("permissions.cyclades.filesystem="));
       check(args.includes('"/fixture/protected"="deny"'));
+      check(args.includes('"/fixture/read-only"="read"'));
       check(!args.includes("fixture-api-key"));
       check(process.env.CODEX_HOME === fixture);
       check(process.env.CYC_ENV_NOT_WHITELISTED === undefined);

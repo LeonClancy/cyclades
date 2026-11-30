@@ -14,6 +14,7 @@ import {
   deniedReadPaths,
   enabledTools,
   isTrustedRepo,
+  pathsOverlap,
   toolsMatch,
   trackedEnvFiles,
 } from "../logic/isolation";
@@ -496,6 +497,16 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
         if (!isActive(next)) return;
         if (!validWorkBranch(worktree.branch))
           throw new Error("Invalid work branch.");
+        if (
+          settings.readablePaths.some((path) =>
+            [worktree.path, ...worktree.gitWritable].some((writable) =>
+              pathsOverlap(path, writable),
+            ),
+          )
+        )
+          throw new Error(
+            "Motu readablePaths overlap with the worktree or writable Git paths.",
+          );
         next.worktree = worktree;
         next.session = adapter.create({
           ...options,
@@ -506,6 +517,7 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
           environment,
           machine: settings.name,
           trusted: isTrustedRepo(selected),
+          readablePaths: settings.readablePaths,
           deniedPaths: deniedReadPaths(
             settings.home,
             worktree.path,

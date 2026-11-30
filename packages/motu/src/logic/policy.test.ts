@@ -313,3 +313,46 @@ test("Gemini parses fenced and plain JSON, falls back to a question, and rejects
     reason: "executionError",
   });
 });
+
+test("Gemini decodes the last valid JSON object at the end of a response", () => {
+  const decode = (value: unknown) =>
+    typeof value === "object" &&
+    value !== null &&
+    "status" in value &&
+    value.status === "done" &&
+    "summary" in value &&
+    typeof value.summary === "string"
+      ? value.summary
+      : undefined;
+  const done = '{"status":"done","summary":"Finished"}';
+  expect(parseGeminiOutput(done, decode)).toBe("Finished");
+  expect(
+    parseGeminiOutput(`Report:\n\`\`\`json\n${done}\n\`\`\``, decode),
+  ).toBe("Finished");
+  expect(parseGeminiOutput(`Changes committed.  ${done} \n`, decode)).toBe(
+    "Finished",
+  );
+  expect(
+    parseGeminiOutput(
+      'Summary: {"status":"done","summary":"Closed } and opened {"}',
+      decode,
+    ),
+  ).toBe("Closed } and opened {");
+  expect(
+    parseGeminiOutput(
+      `Previous: ${done}\n{"status":"done","summary":"Latest"}`,
+      decode,
+    ),
+  ).toBe("Latest");
+
+  for (const text of [
+    `Previous: ${done}\nWhat next?`,
+    `Previous: ${done}\n{"status":"unknown"}`,
+    "Incomplete {",
+  ]) {
+    expect(parseGeminiOutput(text, decode)).toEqual({
+      type: "decision",
+      question: text,
+    });
+  }
+});

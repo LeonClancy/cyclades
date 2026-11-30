@@ -314,19 +314,26 @@ export function createClaudeSession(
       return hookDecision("defer", decision.reason);
     };
 
-    const { worktree, environment, deniedPaths, allowedDomains, trusted } =
-      settings;
+    const {
+      worktree,
+      environment,
+      deniedPaths,
+      readablePaths,
+      allowedDomains,
+      trusted,
+    } = settings;
     const pathRules = deniedPaths.flatMap((path) =>
       ["Read", "Edit", "Write"].flatMap((tool) => [
         `${tool}(/${path})`,
         `${tool}(/${path}/**)`,
       ]),
     );
-    const gitRules = worktree.gitMetadata.flatMap((path) =>
-      ["Edit", "Write"].flatMap((tool) => [
-        `${tool}(/${path})`,
-        `${tool}(/${path}/**)`,
-      ]),
+    const writeDenyRules = [...worktree.gitMetadata, ...readablePaths].flatMap(
+      (path) =>
+        ["Edit", "Write"].flatMap((tool) => [
+          `${tool}(/${path})`,
+          `${tool}(/${path}/**)`,
+        ]),
     );
     const model = turn.model ?? settings.model;
     const options: Options = {
@@ -355,13 +362,18 @@ export function createClaudeSession(
         autoMemoryEnabled: false,
         disableClaudeAiConnectors: true,
         permissions: {
+          allow: readablePaths.flatMap((path) => [
+            `Read(/${path})`,
+            `Read(/${path}/**)`,
+          ]),
           deny: [
             ...pathRules,
-            ...gitRules,
+            ...writeDenyRules,
             "Bash(git push *)",
             "Bash(git send-pack *)",
           ],
           blockReadsOutsideWorkingDirectories: true,
+          blockReadsExemptPaths: readablePaths,
           blockWritesOutsideWorkingDirectories: true,
           disableBypassPermissionsMode: "disable",
         },
@@ -372,9 +384,14 @@ export function createClaudeSession(
         allowUnsandboxedCommands: false,
         autoAllowBashIfSandboxed: false,
         filesystem: {
+          allowRead: readablePaths,
           allowWrite: worktree.gitWritable,
           denyRead: deniedPaths,
-          denyWrite: [...deniedPaths, ...worktree.gitMetadata],
+          denyWrite: [
+            ...deniedPaths,
+            ...worktree.gitMetadata,
+            ...readablePaths,
+          ],
         },
         network: {
           allowedDomains,

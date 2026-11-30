@@ -60,6 +60,35 @@ export function trackedEnvFiles(paths: string[]): string[] {
   return paths.filter((path) => isSecretEnvName(path.split("/").at(-1) ?? ""));
 }
 
+export function machineDeniedReadPaths(home: string) {
+  return [
+    ".ssh",
+    ".git-credentials",
+    ".netrc",
+    ".config/gh",
+    ".config/cyclades",
+    ".aws",
+    ".config/gcloud",
+    ".kube",
+    ".docker/config.json",
+    ".claude/.credentials.json",
+    ".claude/credentials.json",
+    ".claude.json",
+    ".codex/auth.json",
+    ".gemini",
+  ].map((path) => `${home}/${path}`);
+}
+
+export function pathsOverlap(first: string, second: string) {
+  return (
+    first === second ||
+    first === "/" ||
+    second === "/" ||
+    first.startsWith(`${second}/`) ||
+    second.startsWith(`${first}/`)
+  );
+}
+
 export function deniedReadPaths(
   home: string,
   worktree: string,
@@ -68,22 +97,7 @@ export function deniedReadPaths(
 ) {
   return [
     ...new Set([
-      ...[
-        ".ssh",
-        ".git-credentials",
-        ".netrc",
-        ".config/gh",
-        ".config/cyclades",
-        ".aws",
-        ".config/gcloud",
-        ".kube",
-        ".docker/config.json",
-        ".claude/.credentials.json",
-        ".claude/credentials.json",
-        ".claude.json",
-        ".codex/auth.json",
-        ".gemini",
-      ].map((path) => `${home}/${path}`),
+      ...machineDeniedReadPaths(home),
       `${worktree}/.env`,
       `${worktree}/**/.env`,
       ...tracked.map((file) => `${worktree}/${file}`),
