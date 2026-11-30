@@ -7,6 +7,8 @@ import { readOptions, usage } from "../apps/cli/src/io/options";
 import { showEvent } from "../apps/cli/src/io/terminal";
 import {
   DecisionIdSchema,
+  DeploymentIdSchema,
+  type DeployUpdate,
   type EventRecord,
   MachineIdSchema,
   MergeIdSchema,
@@ -16,6 +18,17 @@ import {
   WorkIdSchema,
 } from "../packages/contract/src/main";
 import type { DelosClient } from "../packages/delos/src/io/client";
+
+const unusedDeployment = {
+  deployPrepare: unexpectedDeployment,
+  deployConfirm: unexpectedDeployment,
+  deployCancel: unexpectedDeployment,
+  deployReset: unexpectedDeployment,
+};
+
+async function unexpectedDeployment(): Promise<never> {
+  throw new Error("Unexpected deployment command.");
+}
 
 test("cyc supports help without requiring a config file", async () => {
   expect(await readOptions([], {}, "/nonexistent")).toEqual({ type: "help" });
@@ -193,6 +206,7 @@ test("cyc renders an allowlisted group with its trigger and settings", async () 
   });
   const printed: string[] = [];
   const client: DelosClient = {
+    ...unusedDeployment,
     closed: Promise.resolve(),
     async merge() {
       throw new Error("Unexpected merge request.");
@@ -245,6 +259,7 @@ test("cyc merge requires terminal confirmation and reports the exact completed c
   const printed: string[] = [];
   let onMerge: Parameters<DelosClient["subscribe"]>[0]["onMerge"];
   const client: DelosClient = {
+    ...unusedDeployment,
     closed: new Promise<void>(() => {}),
     async request() {
       return {
@@ -348,6 +363,7 @@ test("cyc resolves unique short work ID prefixes and rejects missing or ambiguou
     async connect() {
       const closed = Promise.withResolvers<void>();
       const client: DelosClient = {
+        ...unusedDeployment,
         closed: closed.promise,
         async merge() {
           throw new Error("Unexpected merge request.");
@@ -482,6 +498,7 @@ test("cyc watch replays from its last seq across reconnects and does not answer 
       async connect() {
         const closed = Promise.withResolvers<void>();
         const client: DelosClient = {
+          ...unusedDeployment,
           closed: closed.promise,
           async merge() {
             throw new Error("Unexpected merge request.");
@@ -526,4 +543,97 @@ test("cyc watch replays from its last seq across reconnects and does not answer 
   expect(result).toBe(true);
   expect(cursors).toEqual([0, 1]);
   expect(seen).toEqual([1, 2]);
+});
+
+test("cyc deploy waits for TTY confirmation and reconnects for the result without confirming again", async () => {
+  const deploymentId = DeploymentIdSchema.parse(crypto.randomUUID());
+  const preview: DeployUpdate = {
+    deploymentId,
+    machineId: MachineIdSchema.parse(crypto.randomUUID()),
+    repo: "project",
+    state: "ready",
+    preview: {
+      from: "a".repeat(40),
+      to: "b".repeat(40),
+      titles: ["Update"],
+      activeWorkIds: [],
+    },
+    step: null,
+  };
+  const closed = Promise.withResolvers<void>();
+  const unexpected = async () => {
+    throw new Error("Unexpected request.");
+  };
+  let onDeploy: Parameters<DelosClient["subscribe"]>[0]["onDeploy"];
+  let connections = 0;
+  const confirmations: string[] = [];
+  const printed: string[] = [];
+  const errors: string[] = [];
+  const client: DelosClient = {
+    ...unusedDeployment,
+    request: unexpected,
+    merge: unexpected,
+    subscribeChat: unexpected,
+    unsubscribe: unexpected,
+    closed: closed.promise,
+    async subscribe(options) {
+      expect(options.workEvents).toBe(false);
+      onDeploy = options.onDeploy;
+      if (connections === 2) onDeploy?.({ ...preview, state: "succeeded" });
+      return { ok: true, value: RequestIdSchema.parse(crypto.randomUUID()) };
+    },
+    async deployPrepare(machine, repo) {
+      expect({ machine, repo }).toEqual({ machine: "desk", repo: "project" });
+      onDeploy?.(preview);
+      return { ok: true, value: { type: "deployRequested", deploymentId } };
+    },
+    async deployConfirm(id) {
+      confirmations.push(id);
+      closed.resolve();
+      return { ok: true, value: { type: "ok" } };
+    },
+    [Symbol.dispose]() {},
+  };
+  const ports = {
+    async connect() {
+      connections++;
+      return { ok: true, value: client } as const;
+    },
+    print(text: string) {
+      printed.push(text);
+    },
+    error(text: string) {
+      errors.push(text);
+    },
+    event() {},
+    async delay() {},
+  };
+  const command = { type: "deploy", machine: "desk", repo: "project" } as const;
+  const connection = { url: "ws://127.0.0.1:1", tokenFile: "/fixture" };
+  const signal = new AbortController().signal;
+  expect(
+    await runCyc(command, connection, { ...ports, ask: undefined }, signal),
+  ).toBe(false);
+  expect(confirmations).toEqual([]);
+  expect(errors).toEqual(["Deployment requires an interactive terminal."]);
+  connections = 0;
+  expect(
+    await runCyc(
+      command,
+      connection,
+      {
+        ...ports,
+        async ask(question) {
+          expect(question).toContain(preview.preview?.to ?? "");
+          expect(printed.some((line) => line.includes("Update"))).toBe(true);
+          expect(confirmations).toEqual([]);
+          return "yes";
+        },
+      },
+      signal,
+    ),
+  ).toBe(true);
+  expect(connections).toBe(2);
+  expect(confirmations).toEqual([deploymentId]);
+  expect(printed.at(-1)).toContain("succeeded");
 });

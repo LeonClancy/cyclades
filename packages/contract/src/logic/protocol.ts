@@ -8,6 +8,7 @@ import {
   SessionIdSchema,
   TelegramGroupSchema,
 } from "./chat";
+import { DeployCommandSchemas, DeploymentIdSchema } from "./deploy";
 import {
   AgentSchema,
   AnswerApprovalSchema,
@@ -68,6 +69,10 @@ const WorkOriginSchema = z.strictObject({
   name: z.string().min(1),
 });
 export type WorkOrigin = z.infer<typeof WorkOriginSchema>;
+export const DeploymentOriginSchema = WorkOriginSchema.extend({
+  actor: ActorSchema.optional(),
+});
+export type DeploymentOrigin = z.infer<typeof DeploymentOriginSchema>;
 
 export const RepoFeaturesSchema = z.record(
   RepoNameSchema,
@@ -108,6 +113,8 @@ const SubscribeSchema = z.strictObject({
   workId: WorkIdSchema.optional(),
   afterSeq: CursorSchema.default(0),
   origin: z.literal("self").optional(),
+  workEvents: z.literal(false).optional(),
+  deployUpdates: z.literal(true).optional(),
   mergeUpdates: z.literal(true).optional(),
 });
 export const SubscribeParamsSchema = SubscribeSchema.omit({
@@ -144,6 +151,7 @@ export type ArchonCommand = z.infer<typeof ArchonCommandSchema>;
 export const ClientCommandSchema = z.discriminatedUnion("type", [
   ...ArchonCommandSchema.options,
   MergeSchema,
+  ...DeployCommandSchemas,
   z.strictObject({
     type: z.literal("answerDecision"),
     workId: WorkIdSchema,
@@ -193,6 +201,10 @@ export const ClientMethods = {
   answerApproval: "work.answerApproval",
   stop: "work.stop",
   merge: "work.merge",
+  deployPrepare: "deploy.prepare",
+  deployConfirm: "deploy.confirm",
+  deployCancel: "deploy.cancel",
+  deployReset: "deploy.reset",
   events: "events.list",
   subscribe: "events.subscribe",
   unsubscribe: "events.unsubscribe",
@@ -260,6 +272,10 @@ export const AuthParamsSchema = z.strictObject({
 
 export const ResponseValueSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("ok") }),
+  z.strictObject({
+    type: z.literal("deployRequested"),
+    deploymentId: DeploymentIdSchema,
+  }),
   z.strictObject({ type: z.literal("mergeRequested"), mergeId: MergeIdSchema }),
   z.strictObject({
     type: z.literal("machines"),

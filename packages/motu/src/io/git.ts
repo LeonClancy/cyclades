@@ -110,6 +110,37 @@ async function git(cwd: string, args: string[], signal: AbortSignal) {
   return output;
 }
 
+export async function gitHead(path: string, signal: AbortSignal) {
+  return OidSchema.parse(
+    (
+      await git(path, ["rev-parse", "--verify", "HEAD^{commit}"], signal)
+    ).trim(),
+  );
+}
+
+export async function deploymentGit(
+  path: string,
+  from: string,
+  to: string,
+  signal: AbortSignal,
+) {
+  const output = await git(
+    path,
+    [
+      "log",
+      "--no-notes",
+      "--no-show-signature",
+      "--no-color",
+      "--format=%s",
+      "--max-count=20",
+      `${from}..${to}`,
+      "--",
+    ],
+    signal,
+  );
+  return output.trimEnd() === "" ? [] : output.trimEnd().split("\n");
+}
+
 async function temporaryGit(dataDir: string, operation: string) {
   const path = await mkdtemp(join(dataDir, operation));
   return {
@@ -138,12 +169,7 @@ export async function refreshBase(
   const root = await realpath(repo.path);
   const remote = repo.remote;
   if (remote === undefined) {
-    const base = OidSchema.parse(
-      (
-        await git(root, ["rev-parse", "--verify", "HEAD^{commit}"], signal)
-      ).trim(),
-    );
-    return { ok: true, base };
+    return { ok: true, base: await gitHead(root, signal) };
   }
   const ref = baseRef(remote);
   const previous = refreshing.get(root);

@@ -14,6 +14,7 @@ import {
   type ChatNotification,
   type ChatToolCall,
   ChatTurnIdSchema,
+  DeploymentIdSchema,
   type EventRecord,
   type ExecutionEvent,
   type MotuChatReportParams,
@@ -189,6 +190,17 @@ function config(path: string): MotuSettings {
   };
 }
 
+const unusedDeployment = {
+  readLive: unexpectedDeployment,
+  requestDeploy: unexpectedDeployment,
+  readDeployResult: unexpectedDeployment,
+  markDeployReported: unexpectedDeployment,
+};
+
+async function unexpectedDeployment(): Promise<never> {
+  throw new Error("Unexpected deployment I/O.");
+}
+
 function mockClaude(create: AdapterFactory): MotuPorts["adapters"] {
   return {
     claude: { capabilities: claudeCapabilities, create },
@@ -199,6 +211,7 @@ function mockClaude(create: AdapterFactory): MotuPorts["adapters"] {
 
 test("motu reports failed for unknown repos and unknown work using the delos cursor", async () => {
   await using motu = createMotu(config("/temporary"), {
+    ...unusedDeployment,
     fastForwardBase: unexpectedMerge,
     async refreshBase() {
       throw new Error("Must not refresh a local repo.");
@@ -250,6 +263,7 @@ test.each(["/temporary/work", "/temporary/git"])(
     await using motu = createMotu(
       { ...config("/temporary"), readablePaths: [path] },
       {
+        ...unusedDeployment,
         fastForwardBase: unexpectedMerge,
         async refreshBase() {
           throw new Error("Must not refresh a local repo.");
@@ -308,6 +322,7 @@ test("motu reports failed when a previous worktree still uses the old branch lay
   git(repo.path, "worktree", "add", "-b", oldBranch, "--", oldPath);
   let started = false;
   await using motu = createMotu(settings, {
+    ...unusedDeployment,
     fastForwardBase: unexpectedMerge,
     async refreshBase() {
       throw new Error("Must not refresh a local repo.");
@@ -350,6 +365,7 @@ test("motu resumes with a message received while the prior completion is publish
   const workId = WorkIdSchema.parse(crypto.randomUUID());
   const messages: (string | undefined)[] = [];
   await using motu = createMotu(config("/temporary"), {
+    ...unusedDeployment,
     fastForwardBase: unexpectedMerge,
     async refreshBase() {
       throw new Error("Must not refresh a local repo.");
@@ -435,6 +451,7 @@ test.each(["allow", "deny", "exit", "stop", "answer-stop", "dispose"] as const)(
         },
       },
       {
+        ...unusedDeployment,
         fastForwardBase: unexpectedMerge,
         async refreshBase() {
           throw new Error("Must not refresh a local repo.");
@@ -952,6 +969,7 @@ test.each(["start", "send"] as const)(
       knownHostsFile: "/fixture/known_hosts",
     };
     await using motu = createMotu(settings, {
+      ...unusedDeployment,
       fastForwardBase: unexpectedMerge,
       async refreshBase(_repo, _signal, onFailure) {
         refreshes++;
@@ -1031,6 +1049,7 @@ test.each(["start", "send"] as const)(
 
 test("motu ignores malformed frames and replays the same event after a lost acknowledgement", async () => {
   await using motu = createMotu(config("/temporary"), {
+    ...unusedDeployment,
     fastForwardBase: unexpectedMerge,
     async refreshBase() {
       throw new Error("Must not refresh a local repo.");
@@ -1660,6 +1679,7 @@ test.each([
   const workId = WorkIdSchema.parse(crypto.randomUUID());
   const events: ExecutionEvent[] = [];
   await using motu = createMotu(settings, {
+    ...unusedDeployment,
     fastForwardBase: unexpectedMerge,
     async refreshBase() {
       throw new Error("Must not refresh a local repo.");
@@ -1972,6 +1992,7 @@ test.each([
     let attemptedPublish = false;
     const reasons: (string | undefined)[] = [];
     await using motu = createMotu(settings, {
+      ...unusedDeployment,
       fastForwardBase: unexpectedMerge,
       async refreshBase() {
         throw new Error("Must not refresh a local repo.");
@@ -2923,3 +2944,70 @@ async function deadChatChild(pid: number) {
     }
   });
 }
+
+test("motu keeps polling for a result after reconnect and marks it only after delos acknowledges", async () => {
+  const settings = config("/temporary");
+  const original = Object.values(settings.repos)[0];
+  if (original === undefined) throw new Error("Expected a configured repo.");
+  const deploymentId = DeploymentIdSchema.parse(crypto.randomUUID());
+  const directory = "/temporary/deploy";
+  const deploy = {
+    livePath: "/temporary/live",
+    stateDir: directory,
+    unit: "cyclades-deploy.service",
+  };
+  const result = {
+    deploymentId,
+    status: "rolledBack",
+    step: "health-check",
+    key: deploymentId,
+  } as const;
+  const stop = new AbortController();
+  let polls = 0;
+  let reports = 0;
+  const marked: string[] = [];
+  await using motu = createMotu(
+    {
+      ...settings,
+      repos: { demo: { ...original, deploy }, alias: { ...original, deploy } },
+    },
+    {
+      ...unusedDeployment,
+      fastForwardBase: unexpectedMerge,
+      async refreshBase() {
+        throw new Error("Unexpected Git fetch.");
+      },
+      async prepare() {
+        throw new Error("Unexpected work setup.");
+      },
+      async publish() {
+        throw new Error("Unexpected publish.");
+      },
+      async audit() {},
+      adapters: { claude: undefined, codex: undefined, gemini: undefined },
+      async readDeployResult(scanned) {
+        expect(scanned).toBe(directory);
+        return ++polls === 1 ? undefined : result;
+      },
+      async markDeployReported(dir, key) {
+        expect(dir).toBe(directory);
+        marked.push(key);
+        stop.abort();
+      },
+    },
+  );
+  await motu.watchDeployments(
+    async (reported) => {
+      expect(reported).toEqual({
+        deploymentId,
+        event: { type: "finished", status: "rolledBack", step: "health-check" },
+      });
+      expect(marked).toEqual([]);
+      return ++reports === 2;
+    },
+    async () => {},
+    stop.signal,
+  );
+  expect(polls).toBe(3);
+  expect(marked).toEqual([deploymentId]);
+});

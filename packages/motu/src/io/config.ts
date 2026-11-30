@@ -68,6 +68,16 @@ const repo = z.strictObject({
     .default([]),
   pushDestination: absolute.optional(),
   remote: remote.optional(),
+  deploy: z
+    .strictObject({
+      livePath: literalReadPath,
+      unit: z
+        .string()
+        .regex(/^[a-z0-9-]+\.service$/)
+        .default("cyclades-deploy.service"),
+      stateDir: literalReadPath,
+    })
+    .optional(),
 });
 const agent = z.strictObject({
   enabled: z.boolean().default(true),
@@ -169,7 +179,12 @@ export async function readMotuConfig(args: string[]) {
     remote.sshKeyFile = sshPath.parse(sshKeyFile);
     remote.knownHostsFile = sshPath.parse(knownHostsFile);
   }
+  const deployPaths = Object.values(config.repos).flatMap(({ deploy }) =>
+    deploy === undefined ? [] : [deploy.stateDir],
+  );
   const privatePaths = [
+    ...deployPaths,
+    ...(await Promise.all(deployPaths.map(canonicalProtectedPath))),
     path,
     realConfig,
     dirname(path),

@@ -14,9 +14,12 @@ import {
   type ChatNotification,
   ChatNotificationSchema,
   ChatScopeSchema,
+  type DeploymentId,
+  DeployUpdateSchema,
   EventRecordSchema,
   ExecChatCommandSchema,
   ExecCommandSchema,
+  ExecDeployCommandSchema,
   ExecMergeSchema,
   type ExecutionEvent,
   MergeUpdateSchema,
@@ -144,7 +147,11 @@ async function value(response: Response) {
   return ResponseValueSchema.parse(input);
 }
 
-async function fakeMotu(url: string, tokenFile: string) {
+async function fakeMotu(
+  url: string,
+  tokenFile: string,
+  machine = registration,
+) {
   const frames = RpcResponseSchema.or(RpcNotificationSchema);
   const socket = new WebSocket(url);
   const ready = Promise.withResolvers<void>();
@@ -194,7 +201,7 @@ async function fakeMotu(url: string, tokenFile: string) {
         token: TokenSchema.parse(await Bun.file(tokenFile).text()),
       }),
     ).toEqual({ role: "motu" });
-    await call("motu.register", registration);
+    await call("motu.register", machine);
     send("motu.replayDone");
     expect(await next()).toMatchObject({ method: "motu.ready" });
   } catch (cause) {
@@ -327,7 +334,10 @@ function sse(response: Response) {
   };
 }
 
-function chatSse(response: Response) {
+function notificationSse<Notification>(
+  response: Response,
+  parse: (input: unknown) => Notification,
+) {
   expect(response.status).toBe(200);
   const reader = response.body
     ?.pipeThrough(new TextDecoderStream())
@@ -335,15 +345,14 @@ function chatSse(response: Response) {
   if (reader === undefined) throw new Error("Expected chat event stream.");
   let buffer = "";
   return {
-    async next(): Promise<ChatNotification | undefined> {
+    async next(): Promise<Notification | undefined> {
       for (;;) {
         const end = buffer.indexOf("\n\n");
         if (end >= 0) {
           const frame = buffer.slice(0, end);
           buffer = buffer.slice(end + 2);
           const [, data] = /^data: (.+)$/.exec(frame) ?? [];
-          if (data !== undefined)
-            return ChatNotificationSchema.parse(JSON.parse(data));
+          if (data !== undefined) return parse(JSON.parse(data));
           continue;
         }
         const { value, done } = await reader.read();
@@ -357,6 +366,111 @@ function chatSse(response: Response) {
     },
   };
 }
+
+function chatSse(response: Response) {
+  return notificationSse(response, ChatNotificationSchema.parse);
+}
+
+test("Web Admin previews the pinned deployment and replays the finished result after subscribing", async () => {
+  using files = fixture();
+  await files.issue("admin", "web");
+  const motuTokenFile = await files.issue("motu", "desk");
+  await using delos = startDelos({ dataDir: files.dataDir, port: 0 });
+  await using motu = await fakeMotu(delos.url, motuTokenFile, {
+    ...registration,
+    repoFeatures: { project: { merge: true, deploy: true, autonomous: false } },
+  });
+  let deploymentId: DeploymentId;
+  {
+    await using web = await startWeb({
+      delosUrl: delos.url,
+      port: 0,
+      delosTokenFile: files.delosTokenFile,
+      adminPasswordFile: files.adminPasswordFile,
+    });
+    const request = http(web.url, await login(web.url));
+    const from = "a".repeat(40);
+    const to = "b".repeat(40);
+    {
+      await using stream = notificationSse(
+        await request("/api/deployments/events"),
+        DeployUpdateSchema.parse,
+      );
+      expect(
+        (
+          await request("/api/deployments/confirm", "POST", {
+            deploymentId: "bad",
+          })
+        ).status,
+      ).toBe(400);
+      const prepared = await value(
+        await request("/api/deployments", "POST", {
+          machine: "desk",
+          repo: "project",
+        }),
+      );
+      const command = ExecDeployCommandSchema.parse(await motu.next());
+      expect(command.method).toBe("exec.deployPrepare");
+      deploymentId = command.params.deploymentId;
+      expect(prepared).toEqual({ type: "deployRequested", deploymentId });
+      expect(
+        await motu.call("motu.deployReport", {
+          deploymentId,
+          event: {
+            type: "prepared",
+            from,
+            to,
+            titles: ["Update"],
+            activeWorkIds: [],
+          },
+        }),
+      ).toEqual({ type: "ok" });
+      expect(await stream.next()).toMatchObject({
+        deploymentId,
+        state: "ready",
+        preview: { from, to },
+      });
+      expect(
+        await value(
+          await request("/api/deployments/confirm", "POST", { deploymentId }),
+        ),
+      ).toEqual({ type: "ok" });
+      expect(ExecDeployCommandSchema.parse(await motu.next())).toMatchObject({
+        method: "exec.deploy",
+        params: { deploymentId, commit: to },
+      });
+      expect(await stream.next()).toMatchObject({
+        deploymentId,
+        state: "deploying",
+      });
+    }
+  }
+  expect(
+    await motu.call("motu.deployReport", {
+      deploymentId,
+      event: {
+        type: "finished",
+        status: "succeeded",
+        step: null,
+      },
+    }),
+  ).toEqual({ type: "ok" });
+  await using restarted = await startWeb({
+    delosUrl: delos.url,
+    port: 0,
+    delosTokenFile: files.delosTokenFile,
+    adminPasswordFile: files.adminPasswordFile,
+  });
+  const reconnected = http(restarted.url, await login(restarted.url));
+  await using stream = notificationSse(
+    await reconnected("/api/deployments/events"),
+    DeployUpdateSchema.parse,
+  );
+  expect(await stream.next()).toMatchObject({
+    deploymentId,
+    state: "succeeded",
+  });
+});
 
 test("Web Admin startup rejects wrong modes and credential symlinks", async () => {
   using files = fixture();

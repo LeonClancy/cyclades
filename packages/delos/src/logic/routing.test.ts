@@ -204,6 +204,10 @@ test("roles can only call their own methods", () => {
     "answerDecision",
     "answerApproval",
     "merge",
+    "deployPrepare",
+    "deployConfirm",
+    "deployCancel",
+    "deployReset",
     "subscribe",
     "unsubscribe",
   ] as const;

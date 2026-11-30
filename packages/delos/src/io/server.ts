@@ -7,6 +7,7 @@ import {
   type MachineId,
   MotuArchonCallParamsSchema,
   MotuChatReportParamsSchema,
+  MotuDeployReportParamsSchema,
   MotuMergeReportParamsSchema,
   MotuRegisterParamsSchema,
   MotuReportParamsSchema,
@@ -101,6 +102,15 @@ export function listen(
           },
           sendChatCommand({ type, ...params }) {
             return send(socket, { method: `exec.${type}`, params });
+          },
+          sendDeployCommand({ method, params }) {
+            return send(socket, { method, params });
+          },
+          sendDeployUpdate(subscriptionId, update) {
+            return send(socket, {
+              method: "deploy.update",
+              params: { subscriptionId, update },
+            });
           },
           sendMergeCommand(params) {
             return send(socket, { method: "exec.merge", params });
@@ -206,10 +216,20 @@ export function listen(
       method === "motu.replayDone" ||
       method === "motu.chatReport" ||
       method === "motu.mergeReport" ||
+      method === "motu.deployReport" ||
       method === "motu.archonCall"
     ) {
       if (!delos.allows(auth.role, "report"))
         return domainFailure("forbidden", "Role cannot call this method.");
+      if (method === "motu.deployReport") {
+        if (!request) return wrongCallKind;
+        if (machineId === undefined)
+          return domainFailure("forbidden", "Machine registration required.");
+        const input = MotuDeployReportParamsSchema.safeParse(params);
+        return input.success
+          ? resultReply(delos.deployReport(peer, machineId, input.data))
+          : invalidParams;
+      }
       if (method === "motu.mergeReport") {
         if (!request) return wrongCallKind;
         if (machineId === undefined)

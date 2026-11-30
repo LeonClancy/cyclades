@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   type Agent,
+  type ExecDeployCommand,
   MachineIdSchema,
   TelegramAccountSchema,
   TelegramChatIdSchema,
@@ -471,6 +472,10 @@ test("Telegram submits the exact commit from a private merge button and ignores 
       allowWeb: false,
     },
     {
+      readLive: unexpected,
+      requestDeploy: unexpected,
+      readDeployResult: unexpected,
+      markDeployReported: unexpected,
       prepare: unexpected,
       publish: unexpected,
       refreshBase: unexpected,
@@ -560,6 +565,198 @@ test("Telegram submits the exact commit from a private merge button and ignores 
     current.id,
   );
   expect(pushed).toEqual([commit]);
+});
+
+test("Telegram opens the deployment preview in private and only its button starts the pinned commit", async () => {
+  using temp = fixture();
+  await using api = fakeBot();
+  const dataDir = join(temp.path, "delos");
+  const delosTokenFile = join(temp.path, "telegram.token");
+  const botTokenFile = join(temp.path, "bot.token");
+  const telegramToken = createToken();
+  const motuToken = createToken();
+  const actor = {
+    channel: "telegram",
+    account: TelegramAccountSchema.parse(String(account)),
+  } as const;
+  mkdirSync(dataDir);
+  {
+    using store = openStore(join(dataDir, "delos.sqlite"));
+    store.issueToken(
+      telegramToken.id,
+      telegramToken.hash,
+      "telegram",
+      "work",
+      telegramToken.createdAt,
+    );
+    store.issueToken(
+      motuToken.id,
+      motuToken.hash,
+      "motu",
+      "desk",
+      motuToken.createdAt,
+    );
+    store.createBinding({ bot: "work", ...actor }, Date.now());
+    store.upsertGroup({
+      channel: "telegram",
+      bot: "work",
+      chatId: TelegramChatIdSchema.parse("-654"),
+      title: null,
+      trigger: "always",
+      defaultAgent: "claude",
+      defaultModel: null,
+      defaultEffort: null,
+      defaultFast: false,
+      machine: null,
+    });
+  }
+  writeFileSync(delosTokenFile, telegramToken.token, { mode: 0o600 });
+  writeFileSync(botTokenFile, syntheticToken, { mode: 0o600 });
+  await using delos = startDelos({ dataDir, port: 0 });
+  const from = "a".repeat(40);
+  const to = "b".repeat(40);
+  const requests: Pick<
+    Extract<ExecDeployCommand, { method: "exec.deploy" }>["params"],
+    "deploymentId" | "commit"
+  >[] = [];
+  let previews = 0;
+  const unexpected = async () => {
+    throw new Error("Unexpected work operation.");
+  };
+  await using motu = createMotu(
+    {
+      name: "desk",
+      dataDir: temp.path,
+      repos: {
+        demo: {
+          path: temp.path,
+          trusted: false,
+          allowWeb: false,
+          disabledTools: [],
+          remote: {
+            url: "/fixture/remote",
+            baseBranch: "main",
+            sshKeyFile: "/fixture/key",
+            knownHostsFile: "/fixture/hosts",
+          },
+          deploy: {
+            livePath: temp.path,
+            stateDir: temp.path,
+            unit: "cyclades-deploy.service",
+          },
+        },
+      },
+      home: temp.path,
+      environment: {},
+      extraEnv: [],
+      deniedPaths: [],
+      readablePaths: [],
+      privatePaths: [],
+      allowedDomains: [],
+      allowWeb: false,
+    },
+    {
+      prepare: unexpected,
+      publish: unexpected,
+      fastForwardBase: unexpected,
+      async audit() {},
+      adapters: { claude: undefined, codex: undefined, gemini: undefined },
+      async refreshBase() {
+        return { ok: true, base: to };
+      },
+      async readLive(_repo, target) {
+        expect(target).toBe(to);
+        previews++;
+        return { from, titles: ["Update"] };
+      },
+      async requestDeploy(_config, { deploymentId, commit }) {
+        requests.push({ deploymentId, commit });
+        return "queued";
+      },
+      async readDeployResult() {
+        return undefined;
+      },
+      markDeployReported: unexpected,
+    },
+  );
+  const stop = new AbortController();
+  const linked = linkDelos(delos.url, motuToken.token, motu, stop.signal);
+  await using _link = {
+    async [Symbol.asyncDispose]() {
+      stop.abort();
+      await linked;
+    },
+  };
+  const connected = await connectDelos({
+    url: delos.url,
+    tokenFile: delosTokenFile,
+    role: "telegram",
+  });
+  if (!connected.ok) throw new Error("Expected Telegram client.");
+  using client = connected.value;
+  await until(async () => {
+    const result = await client.request({ type: "machines", actor });
+    if (
+      result.ok &&
+      result.value.type === "machines" &&
+      result.value.machines[0]?.online
+    )
+      return true;
+  });
+  await using _telegram = await startTelegram(
+    {
+      delosUrl: delos.url,
+      delosTokenFile,
+      botTokenFile,
+      bot: "work",
+      dataDir: join(temp.path, "telegram"),
+    },
+    api.url,
+  );
+  await api.waitForUpdate(
+    api.message("/deploy", { chat: -654, type: "supergroup" }),
+  );
+  expect(previews).toBe(0);
+  api.message("/deploy");
+  const preview = await until(() =>
+    api.sent.find(({ text }) => text.includes("部署預覽")),
+  );
+  expect(preview.text).toContain(from);
+  expect(preview.text).toContain(to);
+  expect(preview.text).toContain("Update");
+  const code = preview.markup?.inline_keyboard?.[0]?.find(
+    ({ text }) => text === "部署",
+  )?.callback_data;
+  if (code === undefined) throw new Error("Expected deployment button.");
+  expect(Buffer.byteLength(code)).toBeLessThan(64);
+  const groupClick = api.button(preview.id, code, {
+    chat: -654,
+    type: "supergroup",
+  });
+  await api.waitForUpdate(
+    api.message("/deploy confirm", { reply: preview.id }),
+  );
+  expect(api.callbacks.some(({ id }) => id === groupClick)).toBe(false);
+  expect(requests).toEqual([]);
+  const click = api.button(preview.id, code);
+  expect(
+    await until(() => api.callbacks.find(({ id }) => id === click)),
+  ).toMatchObject({ text: "已開始部署。" });
+  expect(await until(() => requests[0])).toMatchObject({ commit: to });
+  expect(await until(() => api.cleared.find((id) => id === preview.id))).toBe(
+    preview.id,
+  );
+  api.message("/deploy reset");
+  expect(
+    await until(() =>
+      api.sent.find(({ text }) => text === "已解除部署中的狀態。"),
+    ),
+  ).toBeDefined();
+  expect(
+    await until(() =>
+      api.sent.find(({ text }) => text.includes("部署失敗（步驟：reset）")),
+    ),
+  ).toBeDefined();
 });
 
 test("credentials must be 0600 and Bot API failures never disclose the token or URL", async () => {

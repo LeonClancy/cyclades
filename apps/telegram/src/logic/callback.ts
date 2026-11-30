@@ -19,6 +19,8 @@ export function approvalButton(answer: ApprovalAnswer) {
   return `a:${answer}`;
 }
 
+export const deployConfirmButton = "dc";
+export const deployCancelButton = "dx";
 export const mergeButton = "m";
 
 const prefix = { provider: "cp", model: "cm", effort: "ce", fast: "cf" };
@@ -32,6 +34,10 @@ export function parseCallback(data: string) {
   if (Buffer.byteLength(data, "utf8") > 64 || data.trim() !== data)
     return undefined;
   switch (data) {
+    case deployConfirmButton:
+      return { type: "deployConfirm" } as const;
+    case deployCancelButton:
+      return { type: "deployCancel" } as const;
     case mergeButton:
       return { type: "merge" } as const;
     case "a:allow":

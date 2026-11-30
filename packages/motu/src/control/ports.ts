@@ -4,7 +4,11 @@ import type {
   ChatMode,
   ChatToolCall,
   ChatUsage,
+  DeploymentId,
+  DeploymentPreview,
+  DeploymentReport,
   DiffStat,
+  ExecDeployCommand,
   ExecMergeParams,
   ExecutionEvent,
   Machine,
@@ -32,6 +36,7 @@ export type GitRemote = {
   knownHostsFile: string;
 };
 
+export type DeployConfig = { livePath: string; unit: string; stateDir: string };
 export type Repo = {
   path: string;
   trusted: boolean;
@@ -39,6 +44,7 @@ export type Repo = {
   disabledTools: string[];
   pushDestination?: string | undefined;
   remote?: GitRemote | undefined;
+  deploy?: DeployConfig | undefined;
 };
 export type Worktree = {
   path: string;
@@ -207,6 +213,25 @@ export type GitFailure = (reason: string) => Promise<void>;
 
 export type MotuPorts = {
   chat?: MotuChatPorts;
+  readLive(
+    repo: Repo & { deploy: DeployConfig },
+    to: string,
+    signal: AbortSignal,
+  ): Promise<Pick<DeploymentPreview, "from" | "titles">>;
+  requestDeploy(
+    config: DeployConfig,
+    request: Extract<ExecDeployCommand, { method: "exec.deploy" }>["params"],
+    signal: AbortSignal,
+  ): Promise<"queued" | "rejected" | "unknown">;
+  readDeployResult(directory: string): Promise<
+    | ({
+        deploymentId: DeploymentId | null;
+        key: string;
+      } & Omit<Extract<DeploymentReport, { type: "finished" }>, "type">)
+    | undefined
+  >;
+  markDeployReported(directory: string, key: string): Promise<void>;
+
   prepare(repo: Repo, workId: WorkId, signal: AbortSignal): Promise<Worktree>;
   refreshBase(
     repo: Repo,

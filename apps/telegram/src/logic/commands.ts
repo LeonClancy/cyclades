@@ -1,5 +1,6 @@
 import {
   AgentSchema,
+  DeploymentIdSchema,
   EffortSchema,
   ModelNameSchema,
   RepoNameSchema,
@@ -23,6 +24,7 @@ export const botCommands: readonly BotCommand[] = [
     description: "調整 effort 或開啟選單",
   },
   { command: "fast", description: "切換快速模式（on / off）" },
+  { command: "deploy", description: "預覽或重設部署" },
   { command: "work", description: "派工到指定 repo" },
   { command: "works", description: "列出所有工作" },
   { command: "show", description: "查看指定工作詳情" },
@@ -81,6 +83,19 @@ export function parseCommand(text: string) {
     case "/pair":
       if (/^\S+$/.test(args)) return { type: "pair", code: args } as const;
       break;
+    case "/deploy": {
+      if (args === "reset") return { type: "deployReset" } as const;
+      if (args.startsWith("reset ")) {
+        const parsed = DeploymentIdSchema.safeParse(args.slice(6));
+        if (parsed.success)
+          return { type: "deployReset", deploymentId: parsed.data } as const;
+        break;
+      }
+      if (args === "") return { type: "deploy" } as const;
+      const repo = RepoNameSchema.safeParse(args);
+      if (repo.success) return { type: "deploy", repo: repo.data } as const;
+      break;
+    }
     case "/work":
       return parseWork(args) ?? { type: "help" as const };
     case "/provider": {

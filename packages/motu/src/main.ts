@@ -30,6 +30,7 @@ import { openAudit } from "./io/audit";
 import { prepareChatWorkspace } from "./io/chat-workspace";
 import { readMotuConfig } from "./io/config";
 import { linkDelos } from "./io/delos";
+import { deploymentIO } from "./io/deploy";
 import {
   fastForwardBase,
   prepareWorktree,
@@ -120,6 +121,7 @@ export async function startMotu(
     GIT_SSH_COMMAND: gitSshCommand(remote),
   });
   const motu = createMotu(settings, {
+    ...deploymentIO(),
     chat: {
       prepare: (sessionId) => prepareChatWorkspace(settings.dataDir, sessionId),
       createArchonMcp,

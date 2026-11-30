@@ -1,5 +1,6 @@
 import type {
   ClientInput,
+  DeployUpdate,
   EventRecord,
   MergeId,
   MergeUpdate,
@@ -30,6 +31,7 @@ export type WorkRef =
   | { kind: "prefix"; prefix: string };
 export type Command =
   | Exclude<Request, { type: "stop" | "send" | "merge" }>
+  | { type: "deploy"; machine: string; repo: string }
   | { type: "show"; work: WorkRef }
   | { type: "stop"; work: WorkRef }
   | { type: "merge"; work: WorkRef }
@@ -147,6 +149,7 @@ function printResult(
       for (const group of value.groups) ports.print(groupSummary(group));
       break;
     case "chatTurn":
+    case "deployRequested":
     case "mergeRequested":
     case "chatSession":
     case "chatSessions":
@@ -176,6 +179,8 @@ export async function runCyc(
       return false;
     }
     using client = connected.value;
+    if (command.type === "deploy")
+      return await deploy(client, command, connection, ports, signal);
     if (command.type === "merge")
       return await mergeWork(client, command.work, ports, signal);
     if (command.type === "show") {
@@ -243,6 +248,15 @@ export async function runCyc(
         {
           workId: watchWorkId,
           afterSeq: seq,
+          ...(watchWorkId === undefined
+            ? {
+                onDeploy(update: DeployUpdate) {
+                  if (update.state !== "ready")
+                    ports.print(deploymentMessage(update));
+                  return undefined;
+                },
+              }
+            : {}),
           onMerge(update) {
             if (update.state === "merged")
               ports.print(`Merged ${update.workId} at ${update.commit}.`);
@@ -292,6 +306,151 @@ export async function runCyc(
     delay = Math.min(delay * 2, 5_000);
   }
   return true;
+}
+
+async function deploy(
+  client: DelosClient,
+  command: Extract<Command, { type: "deploy" }>,
+  connection: Parameters<Connect>[0],
+  ports: CliPorts,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (ports.ask === undefined) {
+    ports.error("Deployment requires an interactive terminal.");
+    return false;
+  }
+  const previewDeadline = AbortSignal.any([
+    signal,
+    AbortSignal.timeout(160_000),
+  ]);
+  const preview = Promise.withResolvers<DeployUpdate>();
+  const finished = Promise.withResolvers<DeployUpdate>();
+  const early = new Map<DeployUpdate["deploymentId"], DeployUpdate>();
+  let id: DeployUpdate["deploymentId"] | undefined;
+  function onDeploy(update: DeployUpdate) {
+    if (id === undefined) early.set(update.deploymentId, update);
+    else if (update.deploymentId === id) {
+      if (update.state !== "deploying") preview.resolve(update);
+      if (update.state !== "ready" && update.state !== "deploying")
+        finished.resolve(update);
+    }
+    return undefined;
+  }
+
+  const subscribed = await client.subscribe(
+    { onDeploy, workEvents: false },
+    () => undefined,
+    previewDeadline,
+  );
+  if (!subscribed.ok) {
+    ports.error(subscribed.error.message);
+    return false;
+  }
+  const requested = await client.deployPrepare(
+    command.machine,
+    command.repo,
+    previewDeadline,
+  );
+  if (!requested.ok || requested.value.type !== "deployRequested") {
+    ports.error(
+      requested.ok ? "Unexpected delos response." : requested.error.message,
+    );
+    return false;
+  }
+  id = requested.value.deploymentId;
+  const buffered = early.get(id);
+  if (buffered !== undefined) onDeploy(buffered);
+  const ready = await waitForDeployment(
+    preview.promise,
+    client,
+    previewDeadline,
+  );
+  if (ready?.state !== "ready" || ready.preview === null) {
+    ports.error(
+      ready === undefined
+        ? "Deployment preview was not received."
+        : deploymentMessage(ready),
+    );
+    return false;
+  }
+  const { from, to, titles, activeWorkIds } = ready.preview;
+  ports.print(`Live ${from}\nTarget ${to}`);
+  for (const title of titles) ports.print(`  ${title}`);
+  if (activeWorkIds.length > 0) {
+    ports.error(`Active work: ${activeWorkIds.join(", ")}`);
+    await client.deployCancel(id, signal);
+    return false;
+  }
+  const answer = await ports.ask(
+    `Deploy ${to} to ${command.machine}? [y/N] `,
+    signal,
+  );
+  if (signal.aborted || !/^y(?:es)?$/i.test(answer.trim())) {
+    if (!signal.aborted) await client.deployCancel(id, signal);
+    return false;
+  }
+  const confirmed = await client.deployConfirm(id, signal);
+  if (!confirmed.ok && confirmed.error.code !== "unavailable") {
+    ports.error(confirmed.error.message);
+    return false;
+  }
+  ports.print(`Waiting for deployment ${id}.`);
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(300_000)]);
+  let update = await waitForDeployment(finished.promise, client, deadline);
+  while (update === undefined && !deadline.aborted) {
+    await ports.delay(500, deadline);
+    const connected = await ports.connect({ ...connection, signal: deadline });
+    if (!connected.ok) {
+      if (connected.error.code === "unavailable") continue;
+      ports.error(connected.error.message);
+      return false;
+    }
+    using reconnected = connected.value;
+    const replay = await reconnected.subscribe(
+      { onDeploy, workEvents: false },
+      () => undefined,
+      deadline,
+    );
+    if (replay.ok)
+      update = await waitForDeployment(finished.promise, reconnected, deadline);
+  }
+  if (update === undefined) {
+    ports.error(
+      `Deployment result was not received for ${id}. Check with cyc watch.`,
+    );
+    return false;
+  }
+  ports.print(deploymentMessage(update));
+  return update.state === "succeeded";
+}
+
+async function waitForDeployment(
+  update: Promise<DeployUpdate>,
+  client: DelosClient,
+  signal: AbortSignal,
+) {
+  if (signal.aborted) return undefined;
+  const stopped = Promise.withResolvers<undefined>();
+  const abort = () => stopped.resolve(undefined);
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    return await Promise.race([
+      update,
+      client.closed.then(() => undefined),
+      stopped.promise,
+    ]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
+function deploymentMessage({
+  state,
+  deploymentId,
+  preview,
+  step,
+}: DeployUpdate) {
+  return `Deployment ${deploymentId} ${state}${preview === null ? "" : ` (${preview.to})`}${step === null ? "" : ` at ${step}`}.`;
 }
 
 async function mergeWork(

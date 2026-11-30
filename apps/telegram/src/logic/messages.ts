@@ -2,6 +2,7 @@ import {
   type Agent,
   AgentSchema,
   type ChatSession,
+  type DeployUpdate,
   type Machine,
   type MergeUpdate,
   type PublishedEvent,
@@ -11,6 +12,8 @@ import {
 import {
   approvalButton,
   decisionButton,
+  deployCancelButton,
+  deployConfirmButton,
   mergeButton,
   settingButton,
 } from "./callback";
@@ -47,6 +50,7 @@ export const help = [
   "/fast [on|off|default]",
   "/provider、/model、/effort、/fast 不帶參數可開啟按鈕選單。",
   "/session 查看聊天設定",
+  "/deploy [repo] · /deploy reset [部署 ID]",
   "/works",
   "/show <工作 ID>",
   "/send <工作 ID> <訊息>",
@@ -242,6 +246,50 @@ export function boundedText(text: string, workId?: Work["id"]): string {
 }
 
 type EventMessage = { text: string; markup?: Markup };
+
+export function deploymentMessage(
+  update: DeployUpdate,
+): EventMessage | undefined {
+  const { repo, state, step, preview } = update;
+  const target = preview?.to.slice(0, 8) ?? "";
+  const failureStep = step === null ? "" : `（步驟：${step}）`;
+  switch (state) {
+    case "preparing":
+    case "deploying":
+      return undefined;
+    case "ready":
+      if (preview === null) return undefined;
+      return {
+        text: boundedText(
+          [
+            `${repo} 部署預覽`,
+            `上線：${preview.from}`,
+            `目標：${preview.to}`,
+            `進行中的工作：${preview.activeWorkIds.join("、") || "無"}`,
+            ...preview.titles.map((title) => `• ${title}`),
+          ].join("\n"),
+        ),
+        markup: {
+          inline_keyboard: [
+            [
+              ...(preview.activeWorkIds.length === 0
+                ? [{ text: "部署", callback_data: deployConfirmButton }]
+                : []),
+              { text: "取消", callback_data: deployCancelButton },
+            ],
+          ],
+        },
+      };
+    case "succeeded":
+      return { text: `${repo} 已部署 ${target}。` };
+    case "rolledBack":
+      return { text: boundedText(`${repo} 部署失敗，已回滾${failureStep}。`) };
+    case "failed":
+      return { text: boundedText(`${repo} 部署失敗${failureStep}。`) };
+    case "cancelled":
+      return { text: `${repo} 已取消部署 ${target}。` };
+  }
+}
 
 export function mergeMessage(update: MergeUpdate): string | undefined {
   const work = `工作 ${shortId(update.workId)}`;

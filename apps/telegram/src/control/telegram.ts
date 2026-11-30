@@ -3,6 +3,7 @@ import {
   type ChatScope,
   type ChatTurnId,
   DefaultLimits,
+  type DeployUpdate,
   type EventRecord,
   OidSchema,
   type RequestId,
@@ -21,6 +22,7 @@ import {
   boundedText,
   chatError,
   chatMenu,
+  deploymentMessage,
   eventMessage,
   help,
   type Markup,
@@ -126,6 +128,10 @@ async function runSession(
   const session = AbortSignal.any([signal, reconnect.signal]);
   void client.closed.then(() => reconnect.abort());
   const subscriptions = new Map<TelegramAccount, RequestId>();
+  const deploying = new Map<
+    TelegramAccount,
+    Map<DeployUpdate["deploymentId"], DeployUpdate>
+  >();
   let deliveries = Promise.resolve();
   const typing = new Map<ChatTurnId, AbortController>();
   let pendingReplies: Set<ChatTurnId> | undefined;
@@ -186,6 +192,18 @@ async function runSession(
         actor,
         origin: "self",
         afterSeq,
+        onDeploy(update) {
+          const active = deploying.get(account) ?? new Map();
+          deploying.set(account, active);
+          if (update.state === "deploying")
+            active.set(update.deploymentId, update);
+          else active.delete(update.deploymentId);
+          enqueueDelivery(
+            () => deliverDeployment(account, update),
+            "Telegram deployment update delivery failed.",
+          );
+          return undefined;
+        },
         onMerge(update) {
           const text = mergeMessage(update);
           if (text !== undefined)
@@ -222,6 +240,74 @@ async function runSession(
     if (result.ok) subscriptions.set(account, result.value);
     else if (result.error.code === "forbidden") store.forgetAccount(account);
     else reconnect.abort();
+  }
+
+  async function deliverDeployment(
+    account: TelegramAccount,
+    update: DeployUpdate,
+  ) {
+    const chatId = TelegramChatIdSchema.parse(account);
+    const { deploymentId, state } = update;
+    const existing = store.deploymentButtonMessage(account, deploymentId);
+    if (state === "ready" && existing !== undefined) return;
+    const message = deploymentMessage(update);
+    if (message !== undefined) {
+      const messageId = await bot.send(chatId, message.text, message.markup);
+      if (state === "ready") {
+        store.rememberDeploymentButton(account, deploymentId, messageId);
+        return;
+      }
+    }
+    if (existing !== undefined) {
+      await bot.clearButtons(chatId, existing);
+      store.forgetDeploymentButton(account, deploymentId);
+    }
+  }
+
+  async function prepareDeployment(
+    actor: Actor,
+    chatId: TelegramChatId,
+    repo: string | undefined,
+  ) {
+    const result = await request(actor, { type: "machines" });
+    if (!result.ok || result.value.type !== "machines") {
+      await bot.send(
+        chatId,
+        result.ok ? errors.unavailable : errors[result.error.code],
+      );
+      return;
+    }
+    const targets = result.value.machines.flatMap((machine) =>
+      machine.online
+        ? machine.repos
+            .filter(
+              (name) =>
+                (repo === undefined || name === repo) &&
+                machine.repoFeatures[name]?.deploy === true,
+            )
+            .map((repo) => ({ machine: machine.name, repo }))
+        : [],
+    );
+    const [target] = targets;
+    if (target === undefined || targets.length > 1) {
+      await bot.send(
+        chatId,
+        target === undefined
+          ? "找不到在線且已設定部署的 repo。"
+          : boundedText(
+              `請指定唯一的 repo：${targets.map(({ machine, repo }) => `${machine}/${repo}`).join("、")}。`,
+            ),
+      );
+      return;
+    }
+    const prepared = await request(actor, { type: "deployPrepare", ...target });
+    if (!prepared.ok)
+      await bot.send(
+        chatId,
+        prepared.error.code === "conflict"
+          ? "這台機器正在準備或部署。若部署卡住，可使用 /deploy reset。"
+          : errors[prepared.error.code],
+      );
   }
 
   async function request(actor: Actor, command: Request) {
@@ -375,6 +461,35 @@ async function runSession(
     }
 
     if (input.type === "button") {
+      if (
+        callback?.type === "deployConfirm" ||
+        callback?.type === "deployCancel"
+      ) {
+        if (groupChat || chatId !== TelegramChatIdSchema.parse(account)) return;
+        const deploymentId = store.deploymentButtonTarget(
+          account,
+          input.messageId,
+        );
+        if (deploymentId === undefined) {
+          await bot.answerCallback(input.callbackId, "這個部署按鈕已失效。");
+          return;
+        }
+        const result = await request(actor, {
+          type: callback.type,
+          deploymentId,
+        });
+        await bot.answerCallback(
+          input.callbackId,
+          result.ok
+            ? callback.type === "deployConfirm"
+              ? "已開始部署。"
+              : "已取消部署。"
+            : result.error.code === "conflict"
+              ? "這筆部署已失效，或機器仍有進行中的工作。"
+              : errors[result.error.code],
+        );
+        return;
+      }
       if (callback?.type === "merge") {
         if (groupChat || chatId !== TelegramChatIdSchema.parse(account)) return;
         const target = store.question(account, input.messageId);
@@ -425,6 +540,44 @@ async function runSession(
       await bot.answerCallback(input.callbackId, "已套用設定。");
       await bot.clearButtons(chatId, input.messageId);
       await bot.send(chatId, sessionSummary(result.value.session));
+      return;
+    }
+    if (command?.type === "deploy" || command?.type === "deployReset") {
+      if (groupChat || chatId !== TelegramChatIdSchema.parse(account)) return;
+      if (command.type === "deploy") {
+        await prepareDeployment(
+          actor,
+          chatId,
+          "repo" in command ? command.repo : undefined,
+        );
+        return;
+      }
+      const active = [...(deploying.get(account)?.keys() ?? [])];
+      const deploymentId =
+        "deploymentId" in command
+          ? command.deploymentId
+          : active.length === 1
+            ? active[0]
+            : undefined;
+      if (deploymentId === undefined) {
+        await bot.send(
+          chatId,
+          active.length === 0
+            ? "目前沒有此入口發起且待重設的部署。"
+            : boundedText(
+                `請用 /deploy reset <部署 ID> 指定部署。\n${active.join("\n")}`,
+              ),
+        );
+        return;
+      }
+      const result = await request(actor, {
+        type: "deployReset",
+        deploymentId,
+      });
+      await bot.send(
+        chatId,
+        result.ok ? "已解除部署中的狀態。" : errors[result.error.code],
+      );
       return;
     }
     if (!groupChat && input.replyToMessageId !== undefined) {

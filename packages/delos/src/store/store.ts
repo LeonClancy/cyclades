@@ -14,6 +14,11 @@ import {
   type ChatTurnId,
   ChatTurnIdSchema,
   type DecisionId,
+  type DeploymentId,
+  type DeploymentOrigin,
+  DeploymentOriginSchema,
+  type DeployUpdate,
+  DeployUpdateSchema,
   type EventRecord,
   EventRecordSchema,
   type IdentityBinding,
@@ -44,6 +49,7 @@ import {
   type WorkOrigin,
   WorkSchema,
   type WorkState,
+  WorkStateSchema,
 } from "@cyclades/contract";
 import {
   and,
@@ -62,6 +68,7 @@ import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 import {
   chatMessages,
   chatSessions,
+  deployments,
   events,
   identityBindings,
   machines,
@@ -101,6 +108,34 @@ function mergeFromRow({
     state,
     ...(reason === null ? {} : { reason }),
   });
+}
+
+const activeDeploymentStates = [
+  "preparing",
+  "ready",
+  "deploying",
+] satisfies DeployUpdate["state"][];
+
+function deploymentFromRow({
+  id,
+  machineId,
+  repo,
+  state,
+  preview,
+  step,
+  origin,
+}: typeof deployments.$inferSelect) {
+  return {
+    update: DeployUpdateSchema.parse({
+      deploymentId: id,
+      machineId,
+      repo,
+      state,
+      preview,
+      step,
+    }),
+    origin: DeploymentOriginSchema.parse(origin),
+  };
 }
 
 function groupKey({
@@ -626,6 +661,166 @@ export function openStore(path: string) {
       const event =
         row === undefined ? undefined : EventRecordSchema.parse(row).event;
       return event?.type === "completed" ? event.output : undefined;
+    },
+    deployment(id: DeploymentId) {
+      const row = database
+        .select()
+        .from(deployments)
+        .where(eq(deployments.id, id))
+        .get();
+      return row && deploymentFromRow(row);
+    },
+    deploying(machineId: MachineId): boolean {
+      return (
+        database
+          .select({ id: deployments.id })
+          .from(deployments)
+          .where(
+            and(
+              eq(deployments.machineId, machineId),
+              eq(deployments.state, "deploying"),
+            ),
+          )
+          .get() !== undefined
+      );
+    },
+    prepareDeployment(
+      update: DeployUpdate,
+      origin: DeploymentOrigin,
+      now: number,
+    ) {
+      return database.transaction(
+        (transaction) => {
+          const active = transaction
+            .select()
+            .from(deployments)
+            .where(
+              and(
+                eq(deployments.machineId, update.machineId),
+                inArray(deployments.state, activeDeploymentStates),
+              ),
+            )
+            .get();
+          if (active !== undefined && active.state !== "ready")
+            return { ok: false } as const;
+          const cancelled =
+            active === undefined
+              ? undefined
+              : transaction
+                  .update(deployments)
+                  .set({ state: "cancelled", updatedAt: now })
+                  .where(eq(deployments.id, active.id))
+                  .returning()
+                  .get();
+          const { deploymentId: id, ...fields } = update;
+          transaction
+            .insert(deployments)
+            .values({ id, ...fields, origin, updatedAt: now })
+            .run();
+          return {
+            ok: true,
+            cancelled: cancelled && deploymentFromRow(cancelled),
+          } as const;
+        },
+        { behavior: "immediate" },
+      );
+    },
+    confirmDeployment(id: DeploymentId, machineId: MachineId, now: number) {
+      return database.transaction(
+        (transaction) => {
+          const active = transaction
+            .select({ id: works.id })
+            .from(works)
+            .where(
+              and(
+                eq(works.machineId, machineId),
+                inArray(
+                  works.state,
+                  WorkStateSchema.options.filter((state) => !isTerminal(state)),
+                ),
+              ),
+            )
+            .get();
+          if (active !== undefined) return { type: "activeWork" } as const;
+          const updated = transaction
+            .update(deployments)
+            .set({ state: "deploying", updatedAt: now })
+            .where(
+              and(
+                eq(deployments.id, id),
+                eq(deployments.machineId, machineId),
+                eq(deployments.state, "ready"),
+              ),
+            )
+            .returning()
+            .get();
+          return updated === undefined
+            ? ({ type: "conflict" } as const)
+            : ({ type: "confirmed", ...deploymentFromRow(updated) } as const);
+        },
+        { behavior: "immediate" },
+      );
+    },
+    saveDeployment(
+      update: DeployUpdate,
+      previous: DeployUpdate["state"],
+      now: number,
+    ) {
+      const row = database
+        .update(deployments)
+        .set({
+          state: update.state,
+          preview: update.preview,
+          step: update.step,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(deployments.id, update.deploymentId),
+            eq(deployments.state, previous),
+          ),
+        )
+        .returning()
+        .get();
+      return row && deploymentFromRow(row);
+    },
+    interruptDeploymentPreparations(now: number, machineId?: MachineId) {
+      return database
+        .update(deployments)
+        .set({ state: "failed", step: "interrupted", updatedAt: now })
+        .where(
+          and(
+            eq(deployments.state, "preparing"),
+            machineId === undefined
+              ? undefined
+              : eq(deployments.machineId, machineId),
+          ),
+        )
+        .returning()
+        .all()
+        .map(deploymentFromRow);
+    },
+    pendingDeploymentUpdates(origin: DeploymentOrigin) {
+      return database
+        .select()
+        .from(deployments)
+        .where(
+          and(
+            eq(deployments.origin, origin),
+            isNull(deployments.notifiedAt),
+            ne(deployments.state, "preparing"),
+          ),
+        )
+        .orderBy(asc(deployments.updatedAt), asc(deployments.id))
+        .all()
+        .map(deploymentFromRow);
+    },
+    notifyDeployment(id: DeploymentId, now: number) {
+      database
+        .update(deployments)
+        .set({ notifiedAt: now })
+        .where(and(eq(deployments.id, id), isNull(deployments.notifiedAt)))
+        .run();
     },
     hasActiveMerge(workId: WorkId): boolean {
       return (

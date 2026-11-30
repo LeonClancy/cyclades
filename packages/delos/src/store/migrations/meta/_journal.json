@@ -57,6 +57,13 @@
       "when": 1796020392827,
       "tag": "0007_merge",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1796021216200,
+      "tag": "0008_deploy",
+      "breakpoints": true
     }
   ]
 }

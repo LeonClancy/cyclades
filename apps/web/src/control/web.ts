@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import type {
   ChatNotification,
+  DeployUpdate,
   EventRecord,
   MergeUpdate,
   Result,
@@ -99,6 +100,35 @@ export function createWeb({
     }
   }
 
+  async function subscribe(
+    options: Parameters<DelosClient["subscribe"]>[0],
+    onEvent: (event: EventRecord) => undefined,
+    signal: AbortSignal,
+  ) {
+    const connection = active ?? (await connecting);
+    if (connection === undefined || stopping.signal.aborted || signal.aborted)
+      return unavailable;
+    const { client, ended } = connection;
+    // Canceling an in-flight subscribe closes the shared socket.
+    const subscribed = await client.subscribe(
+      options,
+      onEvent,
+      stopping.signal,
+    );
+    if (!subscribed.ok) return subscribed;
+    const close = () => {
+      if (ended.signal.aborted || stopping.signal.aborted) return;
+      client
+        .unsubscribe(subscribed.value)
+        .then((result) => {
+          if (!result.ok && result.error.code !== "notFound")
+            client[Symbol.dispose]();
+        })
+        .catch(() => client[Symbol.dispose]());
+    };
+    return { ok: true, value: { signal: ended.signal, close } } as const;
+  }
+
   return {
     async login(candidate: string): Promise<string | undefined> {
       const verified =
@@ -139,37 +169,24 @@ export function createWeb({
         return unavailable;
       return connection.client.request(command, signal);
     },
-    async subscribe(
+    subscribe(
       workId: WorkId,
       afterSeq: number,
       onEvent: (event: EventRecord) => undefined,
       onMerge: (update: MergeUpdate) => undefined,
       signal: AbortSignal,
     ) {
-      const connection = active ?? (await connecting);
-      if (connection === undefined || stopping.signal.aborted || signal.aborted)
-        return unavailable;
-      const { client, ended } = connection;
-      // Canceling an in-flight client subscribe closes its shared socket. Clean up after the acknowledgement.
-      const subscribed = await client.subscribe(
-        { workId, afterSeq, onMerge },
-        onEvent,
-        stopping.signal,
+      return subscribe({ workId, afterSeq, onMerge }, onEvent, signal);
+    },
+    subscribeDeploy(
+      onDeploy: (update: DeployUpdate) => undefined,
+      signal: AbortSignal,
+    ) {
+      return subscribe(
+        { onDeploy, workEvents: false },
+        () => undefined,
+        signal,
       );
-      if (!subscribed.ok) return subscribed;
-      const close = () => {
-        if (ended.signal.aborted || stopping.signal.aborted) return;
-        client
-          .unsubscribe(subscribed.value)
-          .then((result) => {
-            if (!result.ok && result.error.code !== "notFound")
-              client[Symbol.dispose]();
-          })
-          .catch(() => {
-            client[Symbol.dispose]();
-          });
-      };
-      return { ok: true, value: { signal: ended.signal, close } } as const;
     },
     async subscribeChat(
       sessionId: SessionId,

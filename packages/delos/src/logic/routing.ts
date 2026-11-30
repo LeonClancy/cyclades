@@ -57,6 +57,10 @@ export function allows(
       );
     case "answerDecision":
     case "answerApproval":
+    case "deployPrepare":
+    case "deployConfirm":
+    case "deployCancel":
+    case "deployReset":
     case "merge":
     case "subscribe":
     case "unsubscribe":
@@ -146,6 +150,10 @@ export function agentTarget(
       "Fast mode is unavailable for this model on this machine.",
     );
   return { ok: true, value: machine } as const;
+}
+
+export function deploymentBlocksWork(deploying: boolean) {
+  return deploying ? failure("conflict", "Machine is deploying.") : undefined;
 }
 
 export function canSend(state: WorkState): boolean {

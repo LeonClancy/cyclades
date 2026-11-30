@@ -29,3 +29,15 @@ export const polling = sqliteTable("polling", {
   id: integer().primaryKey(),
   offset: integer().notNull(),
 });
+
+export const deploymentButtons = sqliteTable(
+  "deployment_buttons",
+  {
+    account: text()
+      .notNull()
+      .references(() => accounts.account, { onDelete: "cascade" }),
+    deploymentId: text("deployment_id").notNull(),
+    messageId: integer("message_id").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.account, table.deploymentId] })],
+);

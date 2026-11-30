@@ -1,6 +1,9 @@
 import type {
   ChatNotification,
   ChatTrace,
+  DeploymentOrigin,
+  DeploymentPreview,
+  DeployUpdate,
   Machine,
   MergeUpdate,
   WorkOrigin,
@@ -65,6 +68,28 @@ export const merges = sqliteTable(
     uniqueIndex("merges_active_work")
       .on(table.workId)
       .where(sql`${table.state} in ('requested', 'merged')`),
+  ],
+);
+
+export const deployments = sqliteTable(
+  "deployments",
+  {
+    id: text().primaryKey(),
+    machineId: text("machine_id")
+      .notNull()
+      .references(() => machines.id),
+    repo: text().notNull(),
+    state: text().$type<DeployUpdate["state"]>().notNull(),
+    preview: text({ mode: "json" }).$type<DeploymentPreview>(),
+    step: text(),
+    origin: text({ mode: "json" }).$type<DeploymentOrigin>().notNull(),
+    updatedAt: integer("updated_at").notNull(),
+    notifiedAt: integer("notified_at"),
+  },
+  (table) => [
+    uniqueIndex("deployments_active_machine")
+      .on(table.machineId)
+      .where(sql`${table.state} in ('preparing', 'ready', 'deploying')`),
   ],
 );
 

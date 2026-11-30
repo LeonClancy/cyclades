@@ -4,8 +4,10 @@ import {
   DomainErrorSchema,
   ExecChatCommandSchema,
   ExecCommandSchema,
+  ExecDeployCommandSchema,
   type ExecMergeParams,
   ExecMergeSchema,
+  type MotuDeployReportParams,
   MotuRegisterResultSchema,
   ResponseValueSchema,
   RpcCode,
@@ -55,7 +57,7 @@ async function connect(
   const disconnected = new AbortController();
   const stopped = AbortSignal.any([signal, disconnected.signal]);
   const pending = new Map<RpcId, (response: Response | undefined) => void>();
-  const merges = new Set<Promise<void>>();
+  const tasks = new Set<Promise<void>>();
   const open = Promise.withResolvers<boolean>();
   const ready = Promise.withResolvers<boolean>();
   let canDispatch = false;
@@ -144,6 +146,15 @@ async function connect(
           motu.command(command.data);
           return;
         }
+        const deployment = ExecDeployCommandSchema.safeParse(value);
+        if (deployment.success && canDispatch) {
+          const task = motu
+            .commandDeployment(deployment.data, reportDeployment, stopped)
+            .catch(() => console.warn("motu: deployment command failed"))
+            .finally(() => tasks.delete(task));
+          tasks.add(task);
+          return;
+        }
         const merge = ExecMergeSchema.safeParse(value);
         if (merge.success && canDispatch) {
           const task = reportMerge(merge.data.params)
@@ -151,8 +162,8 @@ async function connect(
               console.warn("motu: could not send merge result");
               disconnected.abort();
             })
-            .finally(() => merges.delete(task));
-          merges.add(task);
+            .finally(() => tasks.delete(task));
+          tasks.add(task);
           return;
         }
         const chat = ExecChatCommandSchema.safeParse(value);
@@ -189,6 +200,18 @@ async function connect(
     socket.send(JSON.stringify({ jsonrpc: "2.0", method: "motu.replayDone" }));
     if (!(await beforeDeadline(ready, stopped))) return;
     online();
+    const watcher = motu
+      .watchDeployments(
+        reportDeployment,
+        (signal) => wait(5_000, undefined, { signal }),
+        stopped,
+      )
+      .catch(() => {
+        console.warn("motu: deployment result watcher stopped unexpectedly");
+        disconnected.abort();
+      })
+      .finally(() => tasks.delete(watcher));
+    tasks.add(watcher);
     while (!stopped.aborted) {
       if (!(await flush())) return;
       if (motu.peek() !== undefined) continue;
@@ -209,7 +232,25 @@ async function connect(
     disconnected.abort();
     wake?.();
     socket.close();
-    await Promise.all([motu.closeChats(), ...merges]);
+    await Promise.all([motu.closeChats(), ...tasks]);
+  }
+
+  async function reportDeployment(params: MotuDeployReportParams) {
+    const response = await rpc("motu.deployReport", params);
+    if (
+      response !== undefined &&
+      ("result" in response
+        ? ResponseValueSchema.safeParse(response.result).data?.type === "ok"
+        : // Manual runs, duplicates, and late results after reset cannot be applied.
+          DomainErrorSchema.pick({ code: true }).safeParse(response.error.data)
+            .data?.code === "conflict")
+    )
+      return true;
+    if (!stopped.aborted) {
+      console.warn("motu: delos did not acknowledge the deployment event");
+      disconnected.abort();
+    }
+    return false;
   }
 
   async function reportMerge(target: ExecMergeParams) {

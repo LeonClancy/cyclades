@@ -8,6 +8,9 @@ import {
   ClientCommandSchema,
   type ClientInput,
   ClientMethods,
+  type DeploymentId,
+  type DeployUpdate,
+  DeployUpdateNotificationSchema,
   DomainErrorSchema,
   EventPushSchema,
   type EventRecord,
@@ -37,9 +40,12 @@ type Request = Exclude<
   WithActor;
 type Subscription = Omit<
   Extract<ClientInput, { type: "subscribe" }>,
-  "type" | "mergeUpdates"
+  "type" | "mergeUpdates" | "deployUpdates"
 > &
-  WithActor & { onMerge?: (update: MergeUpdate) => undefined };
+  WithActor & {
+    onMerge?: (update: MergeUpdate) => undefined;
+    onDeploy?: (update: DeployUpdate) => undefined;
+  };
 type EventListener = (record: EventRecord) => undefined;
 
 type ChatListener = (notification: ChatNotification) => undefined;
@@ -62,6 +68,27 @@ export type DelosClient = Disposable & {
   merge(
     workId: WorkId,
     commit: string,
+    signal?: AbortSignal,
+    actor?: ActorInput,
+  ): Promise<Result>;
+  deployPrepare(
+    machine: string,
+    repo: string,
+    signal?: AbortSignal,
+    actor?: ActorInput,
+  ): Promise<Result>;
+  deployConfirm(
+    deploymentId: DeploymentId,
+    signal?: AbortSignal,
+    actor?: ActorInput,
+  ): Promise<Result>;
+  deployCancel(
+    deploymentId: DeploymentId,
+    signal?: AbortSignal,
+    actor?: ActorInput,
+  ): Promise<Result>;
+  deployReset(
+    deploymentId: DeploymentId,
     signal?: AbortSignal,
     actor?: ActorInput,
   ): Promise<Result>;
@@ -141,6 +168,7 @@ export async function connectDelos(
     {
       onEvent: EventListener;
       onMerge: Subscription["onMerge"];
+      onDeploy: Subscription["onDeploy"];
       workId: Subscription["workId"];
     }
   >();
@@ -222,6 +250,12 @@ export async function connectDelos(
         if (push.success) {
           const { subscriptionId, record } = push.data.params;
           subscriptions.get(subscriptionId)?.onEvent(record);
+          return;
+        }
+        const deploy = DeployUpdateNotificationSchema.safeParse(decoded.value);
+        if (deploy.success) {
+          const { subscriptionId, update } = deploy.data.params;
+          subscriptions.get(subscriptionId)?.onDeploy?.(update);
           return;
         }
         const merge = MergeUpdateNotificationSchema.safeParse(decoded.value);
@@ -333,14 +367,44 @@ export async function connectDelos(
     merge(workId, commit, signal, actor) {
       return client.request({ type: "merge", workId, commit, actor }, signal);
     },
-    async subscribe({ onMerge, ...options }, onEvent, signal) {
+    deployPrepare(machine, repo, signal, actor) {
+      return client.request(
+        { type: "deployPrepare", machine, repo, actor },
+        signal,
+      );
+    },
+    deployConfirm(deploymentId, signal, actor) {
+      return client.request(
+        { type: "deployConfirm", deploymentId, actor },
+        signal,
+      );
+    },
+    deployCancel(deploymentId, signal, actor) {
+      return client.request(
+        { type: "deployCancel", deploymentId, actor },
+        signal,
+      );
+    },
+    deployReset(deploymentId, signal, actor) {
+      return client.request(
+        { type: "deployReset", deploymentId, actor },
+        signal,
+      );
+    },
+    async subscribe({ onMerge, onDeploy, ...options }, onEvent, signal) {
       const id = RequestIdSchema.parse(crypto.randomUUID());
-      subscriptions.set(id, { onEvent, onMerge, workId: options.workId });
+      subscriptions.set(id, {
+        onEvent,
+        onMerge,
+        onDeploy,
+        workId: options.workId,
+      });
       const result = await submit(
         id,
         {
           type: "subscribe",
           ...options,
+          ...(onDeploy === undefined ? {} : { deployUpdates: true }),
           ...(onMerge === undefined ? {} : { mergeUpdates: true }),
         },
         signal,

@@ -2,6 +2,7 @@ import {
   type ChatNotification,
   type ClientCommand,
   ClientCommandSchema,
+  type DeployUpdate,
   type EventRecord,
   type MergeUpdate,
   type Result,
@@ -109,6 +110,10 @@ async function readJson(request: Request): Promise<unknown> {
 
 const commands: ReadonlyMap<string, ClientCommand["type"]> = new Map([
   ["GET /api/machines", "machines"],
+  ["POST /api/deployments", "deployPrepare"],
+  ["POST /api/deployments/confirm", "deployConfirm"],
+  ["POST /api/deployments/cancel", "deployCancel"],
+  ["POST /api/deployments/reset", "deployReset"],
   ["GET /api/works", "works"],
   ["POST /api/works", "start"],
   ["GET /api/sessions", "chatList"],
@@ -236,14 +241,14 @@ async function streamEvents(
   return new Response(stream, { headers: eventHeaders });
 }
 
-async function streamSessionEvents(
-  web: Web,
+async function streamNotifications<Notification>(
   request: Request,
-  id: string | undefined,
   session: AbortSignal,
+  subscribe: (
+    enqueue: (notification: Notification) => undefined,
+    lifetime: AbortSignal,
+  ) => ReturnType<Web["subscribeChat"]>,
 ) {
-  const parsed = SessionIdSchema.safeParse(id);
-  if (!parsed.success) return error("invalid");
   const ended = new AbortController();
   const lifetime = AbortSignal.any([session, request.signal, ended.signal]);
   const encoder = new TextEncoder();
@@ -266,7 +271,7 @@ async function streamSessionEvents(
     streamController = undefined;
     ended.abort();
   }
-  function enqueue(notification: ChatNotification) {
+  function enqueue(notification: Notification) {
     if (streamController === undefined || lifetime.aborted) return undefined;
     const frame = encoder.encode(`data: ${JSON.stringify(notification)}\n\n`);
     if ((streamController.desiredSize ?? 0) < frame.byteLength) {
@@ -277,7 +282,7 @@ async function streamSessionEvents(
     return undefined;
   }
   lifetime.addEventListener("abort", finish, { once: true });
-  const result = await web.subscribeChat(parsed.data, enqueue, lifetime);
+  const result = await subscribe(enqueue, lifetime);
   if (!result.ok) {
     const retry = result.error.code === "unavailable" && !lifetime.aborted;
     finish();
@@ -374,11 +379,21 @@ export function listen(
         );
         if (method === "GET" && sessionEventRoute !== null) {
           server.timeout(request, 0);
-          return await streamSessionEvents(
-            web,
+          const parsed = SessionIdSchema.safeParse(sessionEventRoute[1]);
+          if (!parsed.success) return error("invalid");
+          return await streamNotifications<ChatNotification>(
             request,
-            sessionEventRoute[1],
             session,
+            (enqueue, lifetime) =>
+              web.subscribeChat(parsed.data, enqueue, lifetime),
+          );
+        }
+        if (method === "GET" && path === "/api/deployments/events") {
+          server.timeout(request, 0);
+          return await streamNotifications<DeployUpdate>(
+            request,
+            session,
+            web.subscribeDeploy,
           );
         }
 

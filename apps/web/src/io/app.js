@@ -11,6 +11,10 @@ let signedIn = false;
 let sessionVersion = 0;
 let workId;
 let workStream;
+let deploymentStream;
+const deployments = new Map();
+const deploymentCards = new Map();
+const preparingMachines = new Set();
 let selectedSession;
 let sessionStream;
 let modelMachines;
@@ -99,6 +103,12 @@ function closeWorkStream() {
   workStream = undefined;
 }
 
+function closeDeploymentStream() {
+  deploymentStream?.close();
+  deploymentStream = undefined;
+  deploymentCards.clear();
+}
+
 function closeSessionStream() {
   sessionStream?.close();
   sessionStream = undefined;
@@ -113,11 +123,14 @@ function showSignedIn(value) {
   if (!value) {
     closeWorkStream();
     closeSessionStream();
+    closeDeploymentStream();
     clearToken();
     clearPairing();
     workId = undefined;
     selectedSession = undefined;
     modelMachines = undefined;
+    deployments.clear();
+    preparingMachines.clear();
     for (const id of modelForms)
       updateModelFields(id, { model: "", effort: "", fast: false });
     $("work-detail").hidden = true;
@@ -140,6 +153,7 @@ async function openPage(next, refresh = false) {
   if (next !== page) {
     closeWorkStream();
     closeSessionStream();
+    closeDeploymentStream();
     workId = undefined;
     selectedSession = undefined;
     $("work-detail").hidden = true;
@@ -315,8 +329,9 @@ for (const id of modelForms) {
 async function loadMachines() {
   const version = sessionVersion;
   const { machines } = await api("/machines");
-  if (version !== sessionVersion) return;
+  if (version !== sessionVersion || page !== "overview") return;
   modelMachines = machines;
+  deploymentCards.clear();
   for (const id of modelForms) updateModelFields(id);
   renderList("machine-list", machines, "目前沒有已登錄的機器。", (machine) => {
     const card = node("article", undefined, "panel");
@@ -360,8 +375,118 @@ async function loadMachines() {
       );
       card.append(details);
     }
+    if (
+      machine.repos.some(
+        (repo) => machine.repoFeatures?.[repo]?.deploy === true,
+      )
+    ) {
+      const area = node("section");
+      deploymentCards.set(machine.id, { area, machine });
+      card.append(area);
+      renderDeployment(machine.id);
+    }
     return card;
   });
+  if (deploymentCards.size > 0 && deploymentStream === undefined)
+    openDeploymentStream();
+}
+
+function openDeploymentStream() {
+  const stream = new EventSource("/api/deployments/events");
+  deploymentStream = stream;
+  stream.addEventListener("message", (message) => {
+    if (deploymentStream !== stream) return;
+    const update = JSON.parse(message.data);
+    const current = deployments.get(update.machineId);
+    if (
+      current &&
+      current.deploymentId !== update.deploymentId &&
+      (current.state === "ready" || current.state === "deploying") &&
+      update.state !== "ready" &&
+      update.state !== "deploying"
+    )
+      return;
+    deployments.set(update.machineId, update);
+    renderDeployment(update.machineId);
+  });
+  const refreshCards = () => {
+    if (deploymentStream === stream)
+      for (const id of deploymentCards.keys()) renderDeployment(id);
+  };
+  stream.addEventListener("ready", refreshCards);
+  stream.addEventListener("error", refreshCards);
+}
+
+function renderDeployment(id) {
+  const card = deploymentCards.get(id);
+  if (card === undefined) return;
+  const { area, machine } = card;
+  const update = deployments.get(id);
+  const online =
+    deploymentStream?.readyState === EventSource.OPEN && machine.online;
+  const busy = preparingMachines.has(id);
+  area.replaceChildren(node("h3", "部署"));
+  const actions = node("div", undefined, "actions");
+  area.append(actions);
+  for (const repo of machine.repos.filter(
+    (name) => machine.repoFeatures?.[name]?.deploy === true,
+  )) {
+    const preview = button(`預覽 ${repo}`, async () => {
+      preparingMachines.add(id);
+      renderDeployment(id);
+      try {
+        await api("/deployments", "POST", { machine: machine.name, repo });
+      } finally {
+        preparingMachines.delete(id);
+        renderDeployment(id);
+      }
+    });
+    preview.disabled = !online || busy || update?.state === "deploying";
+    actions.append(preview);
+  }
+
+  if (update === undefined) return;
+  const { state, deploymentId, preview, repo, step } = update;
+  const target = preview?.to.slice(0, 8) ?? "";
+  const messages = {
+    ready: `${repo} 部署預覽`,
+    deploying: `${repo} 正在部署 ${target}`,
+    succeeded: `${repo} 已部署 ${target}`,
+    rolledBack: `${repo} 部署失敗，已回滾`,
+    failed: `${repo} 部署失敗`,
+    cancelled: `${repo} 已取消部署`,
+  };
+  const status = node("p", messages[state] + (step ? `（步驟：${step}）` : ""));
+  status.setAttribute("role", "status");
+  area.append(status);
+  if (state === "ready" && preview) {
+    area.append(node("p", `上線：${preview.from}\n目標：${preview.to}`));
+    if (preview.titles.length > 0) {
+      const titles = node("ul");
+      titles.append(...preview.titles.map((title) => node("li", title)));
+      area.append(titles);
+    }
+    area.append(
+      node("p", `進行中的工作：${preview.activeWorkIds.join("、") || "無"}`),
+    );
+  }
+  const run = (label, method, enabled) => {
+    const control = button(label, async () => {
+      control.disabled = true;
+      try {
+        await api(`/deployments/${method}`, "POST", { deploymentId });
+      } finally {
+        renderDeployment(id);
+      }
+    });
+    control.disabled = !enabled;
+    actions.append(control);
+  };
+  if (state === "ready" && preview) {
+    if (preview.activeWorkIds.length === 0) run("部署", "confirm", online);
+    run("取消", "cancel", true);
+  }
+  if (state === "deploying") run("重設卡住的部署", "reset", true);
 }
 
 async function loadWorks() {

@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type {
   Agent,
+  DeploymentId,
   Effort,
   ModelName,
   WorkId,
@@ -15,6 +16,7 @@ import type {
 } from "@cyclades/delos/client";
 import { z } from "zod";
 
+const DeploymentIdSchema = z.uuid().brand<"DeploymentId">();
 const WorkIdSchema = z.uuid().brand<"WorkId">();
 const WorkPrefixSchema = z.string().regex(/^[a-f0-9-]{8,36}$/i);
 const Name = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/);
@@ -58,6 +60,8 @@ export const usage = [
   "  watch [work-id|prefix]                       Stream events and answer interactively",
   "  send <work-id|prefix> <text>                 Send follow-up text or steer a work",
   "  stop <work-id|prefix>                        Stop a work",
+  "  deploy <machine> <repo>                     Confirm a deployment interactively",
+  "  deploy-reset <deployment-id>               Clear a stuck deployment",
   "  merge <work-id|prefix>                       Confirm a fast-forward merge interactively",
   "  pair telegram --bot <name>                   Create a Telegram pairing code",
   "  unpair telegram --bot <name> [--account id]  Revoke Telegram bindings and codes",
@@ -100,6 +104,11 @@ export type CliCommand =
       repo: string;
       prompt: string;
       profile: WorkProfile;
+    }
+  | { type: "deploy"; machine: string; repo: string }
+  | {
+      type: "deployReset";
+      deploymentId: DeploymentId;
     }
   | { type: "show" | "stop" | "merge"; work: WorkRef }
   | { type: "send"; work: WorkRef; text: string }
@@ -222,6 +231,14 @@ function parseCommand(
           },
         },
       };
+    }
+    case "deploy": {
+      const [machine, repo] = z.tuple([Name, Name]).parse(rest);
+      return { type, machine, repo };
+    }
+    case "deploy-reset": {
+      const [deploymentId] = z.tuple([DeploymentIdSchema]).parse(rest);
+      return { type: "deployReset", deploymentId };
     }
     case "show":
     case "merge":

@@ -4,10 +4,12 @@ import {
   ApprovalIdSchema,
   DefaultLimits,
   type ExecCommand,
+  type ExecDeployCommand,
   type ExecMergeParams,
   type ExecutionEvent,
   type Machine,
   type MergeResult,
+  type MotuDeployReportParams,
   type WorkId,
   type WorkProfile,
 } from "@cyclades/contract";
@@ -634,8 +636,133 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
     };
   }
 
+  function activeWorkIds() {
+    return [...works.values()]
+      .filter(({ stage }) => stage !== "terminal" && stage !== "completed")
+      .map(({ id }) => id);
+  }
+
+  async function commandDeployment(
+    command: ExecDeployCommand,
+    report: (params: MotuDeployReportParams) => Promise<boolean>,
+    signal: AbortSignal,
+  ) {
+    const { deploymentId, repo: name } = command.params;
+    const repo = Object.hasOwn(settings.repos, name)
+      ? settings.repos[name]
+      : undefined;
+    const deploy = repo?.deploy;
+    let step = "configuration";
+    try {
+      if (
+        repo === undefined ||
+        deploy === undefined ||
+        repo.remote?.baseBranch !== "main"
+      )
+        throw new Error("Deployment requires a configured main remote.");
+      if (command.method === "exec.deployPrepare") {
+        step = "fetch";
+        const target = await ports.refreshBase(repo, signal);
+        if (!target.ok) throw new Error("Deployment base refresh failed.");
+        step = "preview";
+        const { from, titles } = await ports.readLive(
+          { ...repo, deploy },
+          target.base,
+          signal,
+        );
+        if (!signal.aborted)
+          await report({
+            deploymentId,
+            event: {
+              type: "prepared",
+              from,
+              to: target.base,
+              activeWorkIds: activeWorkIds(),
+              titles: titles.map((title) =>
+                cleanText(title, secrets, { maxBytes: 128, singleLine: true }),
+              ),
+            },
+          });
+        return;
+      }
+      step = "request";
+      const requested = await ports.requestDeploy(
+        deploy,
+        command.params,
+        signal,
+      );
+      if (requested === "rejected")
+        throw new Error("Deployment unit did not start.");
+      if (requested === "unknown") {
+        if (!signal.aborted)
+          console.warn(
+            `motu: deployment ${deploymentId} start was not confirmed`,
+          );
+        return;
+      }
+    } catch {
+      if (!signal.aborted) {
+        console.warn(`motu: deployment ${deploymentId} failed at ${step}`);
+        await report({
+          deploymentId,
+          event: { type: "finished", status: "failed", step },
+        });
+      }
+      return;
+    }
+    if (!signal.aborted)
+      await report({ deploymentId, event: { type: "started" } });
+  }
+
+  const stateDirs = new Set(
+    Object.values(settings.repos).flatMap(({ deploy }) =>
+      deploy === undefined ? [] : [deploy.stateDir],
+    ),
+  );
+
+  async function watchDeployments(
+    report: (params: MotuDeployReportParams) => Promise<boolean>,
+    wait: (signal: AbortSignal) => Promise<void>,
+    signal: AbortSignal,
+  ) {
+    if (stateDirs.size === 0) return;
+    while (!signal.aborted) {
+      for (const directory of stateDirs) {
+        if (signal.aborted) return;
+        try {
+          const result = await ports.readDeployResult(directory);
+          if (result === undefined) continue;
+          const { deploymentId, key, status, step } = result;
+          if (deploymentId === null)
+            console.warn(
+              "motu audit: deployment result is missing a deployment ID",
+            );
+          else if (
+            !(await report({
+              deploymentId,
+              event: { type: "finished", status, step },
+            }))
+          )
+            continue;
+          await ports.markDeployReported(directory, key);
+        } catch {
+          if (!signal.aborted)
+            console.warn("motu: could not process deployment result file");
+        }
+      }
+      try {
+        // Startup can precede the oneshot's health check result by more than a minute.
+        await wait(signal);
+      } catch (error) {
+        if (!signal.aborted) throw error;
+      }
+    }
+  }
+
   return {
     command: handle,
+    commandDeployment,
+    watchDeployments,
     async merge(
       target: ExecMergeParams,
       signal: AbortSignal,
@@ -666,15 +793,13 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
             name,
             {
               merge: repo.remote !== undefined,
-              deploy: false,
+              deploy: repo.deploy !== undefined,
               autonomous: false,
             },
           ]),
         ),
         capabilities,
-        activeWorkIds: [...works.values()]
-          .filter(({ stage }) => stage !== "terminal" && stage !== "completed")
-          .map(({ id }) => id),
+        activeWorkIds: activeWorkIds(),
         pendingReplay: pendingReplay(outbox),
       };
     },

@@ -3,6 +3,8 @@ import { isAbsolute, join } from "node:path";
 import {
   ApprovalIdSchema,
   DecisionIdSchema,
+  type DeploymentId,
+  DeploymentIdSchema,
   OidSchema,
   type PublishedEvent,
   type TelegramAccount,
@@ -14,7 +16,7 @@ import { and, eq, lt, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 import { z } from "zod";
-import { accounts, polling, questions } from "./schema";
+import { accounts, deploymentButtons, polling, questions } from "./schema";
 
 type QuestionEvent = Extract<
   PublishedEvent,
@@ -166,6 +168,60 @@ export function openTelegramStore(path: string) {
         )
         .all()
         .map(({ messageId }) => messageId);
+    },
+    rememberDeploymentButton(
+      account: TelegramAccount,
+      deploymentId: DeploymentId,
+      messageId: number,
+    ) {
+      database
+        .insert(deploymentButtons)
+        .values({ account, deploymentId, messageId })
+        .run();
+    },
+    deploymentButtonMessage(
+      account: TelegramAccount,
+      deploymentId: DeploymentId,
+    ) {
+      return database
+        .select({ messageId: deploymentButtons.messageId })
+        .from(deploymentButtons)
+        .where(
+          and(
+            eq(deploymentButtons.account, account),
+            eq(deploymentButtons.deploymentId, deploymentId),
+          ),
+        )
+        .get()?.messageId;
+    },
+    deploymentButtonTarget(account: TelegramAccount, messageId: number) {
+      const row = database
+        .select({ deploymentId: deploymentButtons.deploymentId })
+        .from(deploymentButtons)
+        .where(
+          and(
+            eq(deploymentButtons.account, account),
+            eq(deploymentButtons.messageId, messageId),
+          ),
+        )
+        .get();
+      return row === undefined
+        ? undefined
+        : DeploymentIdSchema.parse(row.deploymentId);
+    },
+    forgetDeploymentButton(
+      account: TelegramAccount,
+      deploymentId: DeploymentId,
+    ) {
+      database
+        .delete(deploymentButtons)
+        .where(
+          and(
+            eq(deploymentButtons.account, account),
+            eq(deploymentButtons.deploymentId, deploymentId),
+          ),
+        )
+        .run();
     },
     offset() {
       return database.select().from(polling).where(eq(polling.id, 1)).get()

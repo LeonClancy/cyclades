@@ -10,7 +10,11 @@ import {
   ChatTurnIdSchema,
   type ClientCommand,
   DecisionIdSchema,
+  DeploymentIdSchema,
+  type DeploymentOrigin,
+  type DeployUpdate,
   type EventRecord,
+  type ExecDeployCommand,
   type ExecMergeParams,
   type ExecutionEvent,
   isTerminal,
@@ -22,6 +26,7 @@ import {
   type MotuChatCommand,
   type MotuChatReportParams,
   type MotuCommand,
+  type MotuDeployReportParams,
   type MotuMergeReportParams,
   type Register,
   type RequestId,
@@ -45,12 +50,14 @@ import {
   groupChatText,
   needsChatHandoff,
 } from "../logic/chat";
+import { deploymentTransition } from "../logic/deploy";
 import { mergeTarget } from "../logic/merge";
 import {
   allows,
   answerTransition,
   canRedeemPairing,
   canSend,
+  deploymentBlocksWork,
   dispatchTarget,
   failure,
   interruptedWorks,
@@ -65,6 +72,8 @@ type Peer = {
   sendChatCommand(command: MotuChatCommand): boolean;
   sendEvent(subscriptionId: RequestId, record: EventRecord): boolean;
   sendCommand(command: MotuCommand, motuSeq: number): boolean;
+  sendDeployCommand(command: ExecDeployCommand): boolean;
+  sendDeployUpdate(subscriptionId: RequestId, update: DeployUpdate): boolean;
   sendMergeCommand(command: ExecMergeParams): boolean;
   sendMergeUpdate(update: MergeUpdate): boolean;
 };
@@ -84,6 +93,8 @@ type Subscription = {
   workId: WorkId | undefined;
   afterSeq: number;
   origin: WorkOrigin | undefined;
+  workEvents?: false;
+  deployViewer?: DeploymentOrigin;
   mergeViewer?: WorkOrigin;
   binding: { bot: string; actor: Actor } | undefined;
 };
@@ -133,6 +144,7 @@ export function createDelos(store: Store) {
   function publish(record: EventRecord, origin: Work["origin"]) {
     for (const [subscriptionId, subscription] of subscriptions) {
       if (
+        subscription.workEvents !== false &&
         record.seq > subscription.afterSeq &&
         (subscription.workId === undefined ||
           subscription.workId === record.event.workId) &&
@@ -143,6 +155,151 @@ export function createDelos(store: Store) {
         subscription.peer.sendEvent(subscriptionId, record);
       }
     }
+  }
+
+  function deliverDeployment(
+    peer: Peer,
+    subscriptionId: RequestId,
+    update: DeployUpdate,
+  ): boolean {
+    if (!peer.sendDeployUpdate(subscriptionId, update)) return false;
+    if (update.state !== "ready" && update.state !== "deploying")
+      store.notifyDeployment(update.deploymentId, Date.now());
+    return true;
+  }
+
+  function publishDeployment({
+    update,
+    origin,
+  }: {
+    update: DeployUpdate;
+    origin: DeploymentOrigin;
+  }) {
+    for (const [subscriptionId, { peer, deployViewer }] of subscriptions) {
+      if (
+        deployViewer === undefined ||
+        !sameOrigin(origin, deployViewer) ||
+        deployViewer.actor?.account !== origin.actor?.account ||
+        deployViewer.actor?.channel !== origin.actor?.channel
+      )
+        continue;
+      deliverDeployment(peer, subscriptionId, update);
+    }
+  }
+
+  function saveDeployment(
+    update: DeployUpdate,
+    previous: DeployUpdate["state"],
+  ): boolean {
+    const saved = store.saveDeployment(update, previous, Date.now());
+    if (saved === undefined) return false;
+    publishDeployment(saved);
+    return true;
+  }
+
+  function deployPrepare(
+    { machine: name, repo }: Extract<ClientCommand, { type: "deployPrepare" }>,
+    origin: DeploymentOrigin,
+  ): Result {
+    const machine = machines().find((candidate) => candidate.name === name);
+    if (machine === undefined) return failure("notFound", "Machine not found.");
+    if (
+      !Object.hasOwn(machine.repoFeatures, repo) ||
+      machine.repoFeatures[repo]?.deploy !== true
+    )
+      return failure("invalid", "Deployment is not configured for this repo.");
+    const motu = motus.get(machine.id);
+    if (!motu?.ready) return failure("offline", "Machine is offline.");
+    const deploymentId = DeploymentIdSchema.parse(crypto.randomUUID());
+    const update: DeployUpdate = {
+      deploymentId,
+      machineId: machine.id,
+      repo,
+      state: "preparing",
+      preview: null,
+      step: null,
+    };
+    const prepared = store.prepareDeployment(update, origin, Date.now());
+    if (!prepared.ok)
+      return failure("conflict", "Machine is preparing or deploying.");
+    if (prepared.cancelled !== undefined) publishDeployment(prepared.cancelled);
+    if (
+      !motu.peer.sendDeployCommand({
+        jsonrpc: "2.0",
+        method: "exec.deployPrepare",
+        params: { deploymentId, repo },
+      })
+    ) {
+      saveDeployment(
+        { ...update, state: "failed", step: "dispatch" },
+        "preparing",
+      );
+      return failure(
+        "unavailable",
+        "Could not deliver deployment preparation to motu.",
+      );
+    }
+    return { ok: true, value: { type: "deployRequested", deploymentId } };
+  }
+
+  function operateDeployment({
+    type,
+    deploymentId,
+  }: Extract<
+    ClientCommand,
+    { type: "deployConfirm" | "deployCancel" | "deployReset" }
+  >): Result {
+    const record = store.deployment(deploymentId);
+    if (record === undefined)
+      return failure("notFound", "Deployment not found.");
+    const { update } = record;
+    if (type === "deployReset") {
+      if (
+        update.state !== "deploying" ||
+        !saveDeployment(
+          { ...update, state: "failed", step: "reset" },
+          "deploying",
+        )
+      )
+        return failure("conflict", "Deployment is not deploying.");
+      return ok;
+    }
+    if (update.state !== "ready" || update.preview === null)
+      return failure("conflict", "Deployment is not ready.");
+    if (type === "deployCancel") {
+      return saveDeployment({ ...update, state: "cancelled" }, "ready")
+        ? ok
+        : failure("conflict", "Deployment is not ready.");
+    }
+    const { machineId, repo } = update;
+    const motu = motus.get(machineId);
+    if (!motu?.ready) return failure("offline", "Machine is offline.");
+    if (store.machine(machineId)?.repoFeatures[repo]?.deploy !== true)
+      return failure("invalid", "Deployment is not configured for this repo.");
+    const confirmed = store.confirmDeployment(
+      deploymentId,
+      machineId,
+      Date.now(),
+    );
+    if (confirmed.type === "activeWork")
+      return failure("conflict", "Machine has active work.");
+    if (confirmed.type === "conflict")
+      return failure("conflict", "Deployment is not ready.");
+    if (
+      !motu.peer.sendDeployCommand({
+        jsonrpc: "2.0",
+        method: "exec.deploy",
+        params: { deploymentId, repo, commit: update.preview.to },
+      })
+    ) {
+      saveDeployment(
+        { ...confirmed.update, state: "failed", step: "dispatch" },
+        "deploying",
+      );
+      return failure("unavailable", "Could not deliver deployment to motu.");
+    }
+    publishDeployment(confirmed);
+    return ok;
   }
 
   function publishMerge(update: MergeUpdate) {
@@ -261,6 +418,8 @@ export function createDelos(store: Store) {
       effort,
     );
     if (!target.ok) return target;
+    const blocked = deploymentBlocksWork(store.deploying(target.value.id));
+    if (blocked !== undefined) return blocked;
     const work: Work = {
       id: WorkIdSchema.parse(crypto.randomUUID()),
       machineId: target.value.id,
@@ -342,8 +501,11 @@ export function createDelos(store: Store) {
     }
     if (motus.get(work.machineId)?.ready !== true)
       return failure("offline", "Machine is offline.");
-    if (command.type === "send" && work.state === "completed")
+    if (command.type === "send" && work.state === "completed") {
+      const blocked = deploymentBlocksWork(store.deploying(work.machineId));
+      if (blocked !== undefined) return blocked;
       store.setState(work.id, "running");
+    }
     return sendCommand(work, command);
   }
 
@@ -732,6 +894,10 @@ export function createDelos(store: Store) {
       return failure("forbidden", "A bound Telegram actor is required.");
 
     const origin = { role, name };
+    const deployOrigin =
+      role === "telegram" && actor !== undefined
+        ? { ...origin, actor }
+        : origin;
     switch (command.type) {
       case "createPairing": {
         const raw = crypto
@@ -780,6 +946,12 @@ export function createDelos(store: Store) {
         return workQuery(command, origin);
       case "merge":
         return merge(command);
+      case "deployPrepare":
+        return deployPrepare(command, deployOrigin);
+      case "deployConfirm":
+      case "deployCancel":
+      case "deployReset":
+        return operateDeployment(command);
       case "createBinding": {
         const { type: _type, ...identity } = command;
         const binding = store.createBinding(identity, Date.now());
@@ -885,11 +1057,9 @@ export function createDelos(store: Store) {
         if (subscriptions.has(subscriptionId))
           return failure("conflict", "Subscription ID is already in use.");
         const filter = command.origin === "self" ? origin : undefined;
-        for (const record of store.events(
-          command.workId,
-          command.afterSeq,
-          filter,
-        )) {
+        for (const record of command.workEvents === false
+          ? []
+          : store.events(command.workId, command.afterSeq, filter)) {
           if (!peer.sendEvent(subscriptionId, record)) {
             return failure("unavailable", "Could not deliver event replay.");
           }
@@ -908,11 +1078,24 @@ export function createDelos(store: Store) {
               store.notifyMerge(pending.update.mergeId, Date.now());
           }
         }
+        if (command.deployUpdates) {
+          for (const { update } of store.pendingDeploymentUpdates(
+            deployOrigin,
+          )) {
+            if (!deliverDeployment(peer, subscriptionId, update))
+              return failure(
+                "unavailable",
+                "Could not deliver deployment updates.",
+              );
+          }
+        }
         subscriptions.set(subscriptionId, {
           peer,
           workId: command.workId,
           afterSeq: command.afterSeq,
+          ...(command.workEvents === false ? { workEvents: false } : {}),
           origin: filter,
+          ...(command.deployUpdates ? { deployViewer: deployOrigin } : {}),
           ...(command.mergeUpdates ? { mergeViewer: origin } : {}),
           binding: actor === undefined ? undefined : { bot: name, actor },
         });
@@ -964,6 +1147,7 @@ export function createDelos(store: Store) {
   for (const turn of store.pendingChatTurns())
     store.finishChatTurn({ ...turn, error: "interrupted" });
   store.interruptMerges(Date.now());
+  store.interruptDeploymentPreparations(Date.now());
 
   return {
     allows,
@@ -1069,6 +1253,30 @@ export function createDelos(store: Store) {
       finishTurn(turn, event);
       return ok;
     },
+    deployReport(
+      peer: Peer,
+      machineId: MachineId,
+      { deploymentId, event }: MotuDeployReportParams,
+    ): Result {
+      if (motus.get(machineId)?.peer !== peer)
+        return failure("forbidden", "Current machine connection required.");
+      const current = store.deployment(deploymentId)?.update;
+      if (current === undefined || current.machineId !== machineId)
+        return failure(
+          "conflict",
+          "Deployment is not pending on this machine.",
+        );
+      const next = deploymentTransition(current, event);
+      if (
+        next === undefined ||
+        (next !== current && !saveDeployment(next, current.state))
+      )
+        return failure(
+          "conflict",
+          "Deployment is not pending on this machine.",
+        );
+      return ok;
+    },
     mergeReport(
       machineId: MachineId,
       { mergeId, result }: MotuMergeReportParams,
@@ -1106,6 +1314,11 @@ export function createDelos(store: Store) {
       chatSubscriptions.delete(peer);
       if (machineId !== undefined && motus.get(machineId)?.peer === peer) {
         motus.delete(machineId);
+        for (const record of store.interruptDeploymentPreparations(
+          Date.now(),
+          machineId,
+        ))
+          publishDeployment(record);
         for (const update of store.interruptMerges(Date.now(), machineId))
           publishMerge(update);
         for (const [sessionId, native] of nativeChats)

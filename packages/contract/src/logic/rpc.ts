@@ -5,6 +5,11 @@ import {
   ChatStopSchema,
 } from "./chat";
 import {
+  DeployUpdateSchema,
+  ExecDeployParamsSchema,
+  ExecDeployPrepareParamsSchema,
+} from "./deploy";
+import {
   AnswerApprovalSchema,
   MachineIdSchema,
   RepoNameSchema,
@@ -79,6 +84,28 @@ export const ExecMergeSchema = z.strictObject({
   method: z.literal("exec.merge"),
   params: ExecMergeParamsSchema,
 });
+
+export const DeployUpdateNotificationSchema = z.strictObject({
+  jsonrpc: version,
+  method: z.literal("deploy.update"),
+  params: z.strictObject({
+    subscriptionId: RequestIdSchema,
+    update: DeployUpdateSchema,
+  }),
+});
+export const ExecDeployCommandSchema = z.discriminatedUnion("method", [
+  z.strictObject({
+    jsonrpc: version,
+    method: z.literal("exec.deployPrepare"),
+    params: ExecDeployPrepareParamsSchema,
+  }),
+  z.strictObject({
+    jsonrpc: version,
+    method: z.literal("exec.deploy"),
+    params: ExecDeployParamsSchema,
+  }),
+]);
+export type ExecDeployCommand = z.infer<typeof ExecDeployCommandSchema>;
 
 const motuCursor = { motuSeq: z.int().nonnegative() };
 export const ExecCommandSchema = z.discriminatedUnion("method", [
