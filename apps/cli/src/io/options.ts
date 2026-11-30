@@ -10,10 +10,6 @@ import type {
   WorkId,
   WorkProfile,
 } from "@cyclades/contract";
-import {
-  GroupTriggerSchema,
-  TelegramGroupChatIdSchema,
-} from "@cyclades/contract";
 import type {
   DelosClient,
   DelosConnectionOptions,
@@ -25,6 +21,7 @@ const WorkIdSchema = z.uuid().brand<"WorkId">();
 const WorkPrefixSchema = z.string().regex(/^[a-f0-9-]{8,36}$/i);
 const Name = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/);
 const Account = z.string().regex(/^[1-9][0-9]{0,15}$/);
+const GroupChatId = z.string().regex(/^-[1-9][0-9]{0,18}$/);
 const Text = z.string().min(1);
 const ConfigSchema = z.strictObject({ url: z.url(), tokenFile: Text });
 const argsSchema = z.object({
@@ -46,9 +43,9 @@ const argsSchema = z.object({
   web: z.boolean().default(false),
   bot: Name.optional(),
   account: Account.optional(),
-  chat: TelegramGroupChatIdSchema.optional(),
+  chat: GroupChatId.optional(),
   title: z.string().min(1).max(256).optional(),
-  trigger: GroupTriggerSchema.default("mention"),
+  trigger: z.enum(["mention", "always"]).default("mention"),
   help: z.boolean().default(false),
 });
 
@@ -188,7 +185,7 @@ function parseCommand(
         .tuple([z.enum(["add", "remove"]), z.literal("telegram")])
         .parse(rest);
       const bot = Name.parse(options.bot);
-      const chatId = TelegramGroupChatIdSchema.parse(options.chat);
+      const chatId = GroupChatId.parse(options.chat);
       if (action === "remove")
         return { type: "removeGroup", channel, bot, chatId };
       return {
