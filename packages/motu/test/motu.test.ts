@@ -2594,6 +2594,8 @@ test("real delos and motu resume three fake chat adapters, hand off history and 
         ...groupKey,
         trigger: "mention",
         defaultAgent: "claude",
+        // The fake adapters check that every provider gets web tools here.
+        webSearch: true,
       }),
     ).toMatchObject({ ok: true });
     expect(

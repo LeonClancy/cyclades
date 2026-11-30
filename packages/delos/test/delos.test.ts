@@ -1506,6 +1506,96 @@ test("allowlisted groups accept guests, enforce owner controls and hand off acro
   expect(await telegram.request(say)).toMatchObject(forbidden);
 });
 
+test("group web search is opt-in per group and private Archon is unchanged", async () => {
+  using temp = sandbox();
+  const files = await credentials(temp.path, ["work"]);
+  await using server = startDelos({ dataDir: files.dataDir, port: 0 });
+  using cli = await entry(server.url, files.cli);
+  using telegram = await entry(
+    server.url,
+    files.telegramToken("work"),
+    "telegram",
+  );
+  await using motu = await fakePeer(server.url);
+  await authenticate(motu, files.motu, "motu");
+  await register(motu, { ...registration, repos: [] });
+  await ready(motu);
+
+  const owner = { channel: "telegram", account: "12" } as const;
+  expect(
+    await cli.request({ type: "createBinding", ...owner, bot: "work" }),
+  ).toMatchObject({ ok: true });
+  const scope = chatScope("work", "-1000000000077", "group");
+  const { kind: _kind, ...group } = scope;
+  const allowlist = (webSearch?: boolean) =>
+    cli.request({
+      type: "upsertGroup",
+      ...group,
+      trigger: "mention",
+      defaultAgent: "claude",
+      ...(webSearch === undefined ? {} : { webSearch }),
+    });
+  async function turn(
+    target: ChatScope,
+    text: string,
+    reply: string,
+  ): Promise<Awaited<ReturnType<typeof chatExecution>>> {
+    expect(
+      await telegram.request({
+        type: "chatSend",
+        scope: target,
+        actor: owner,
+        text,
+      }),
+    ).toMatchObject({ ok: true });
+    const params = await chatExecution(motu);
+    expect(
+      await call(motu, "motu.chatReport", {
+        sessionId: params.sessionId,
+        turnId: params.turnId,
+        event: { type: "completed", reply },
+      }),
+    ).toMatchObject({ result: { type: "ok" } });
+    return params;
+  }
+
+  expect(await allowlist()).toMatchObject({
+    ok: true,
+    value: { type: "group", group: { webSearch: false } },
+  });
+  const plain = await turn(scope, "Hello", "Hi");
+  expect(plain).toMatchObject({ mode: "chat", resetNativeSession: true });
+  expect(plain.web).toBeUndefined();
+  const again = await turn(scope, "Again", "Sure");
+  expect(again).toMatchObject({ resetNativeSession: false });
+  expect(again.web).toBeUndefined();
+
+  expect(await allowlist(true)).toMatchObject({
+    ok: true,
+    value: { type: "group", group: { webSearch: true } },
+  });
+  const searching = await turn(scope, "Look it up", "Found it");
+  expect(searching).toMatchObject({
+    sessionId: plain.sessionId,
+    mode: "chat",
+    web: true,
+    resetNativeSession: true,
+    handoff: [
+      { role: "user", text: "Hello" },
+      { role: "assistant", text: "Hi" },
+      { role: "user", text: "Again" },
+      { role: "assistant", text: "Sure" },
+    ],
+  });
+  const still = await turn(scope, "More", "Done");
+  expect(still).toMatchObject({ web: true, resetNativeSession: false });
+
+  const direct = chatScope("work", owner.account, "private");
+  const archon = await turn(direct, "Status?", "All good");
+  expect(archon).toMatchObject({ mode: "archon" });
+  expect(archon.web).toBeUndefined();
+});
+
 test("admin manages tokens and revocation clears every matching connection", async () => {
   using temp = sandbox();
   const files = await credentials(temp.path, ["work"], true);
