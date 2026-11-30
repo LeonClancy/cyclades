@@ -3,7 +3,6 @@ import {
   AgentSchema,
   type ArchonCommand,
   ArchonCommandSchema,
-  DefaultLimits,
   EffortSchema,
   MachineNameSchema,
   ModelNameSchema,
@@ -181,7 +180,7 @@ export const createArchonMcp: CreateArchonMcp = (callDelos) => {
             profile: {
               agent: command.agent,
               tools: { web },
-              limits: DefaultLimits,
+              limits: {},
             },
           };
         }

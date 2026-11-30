@@ -2,7 +2,6 @@ import {
   type Actor,
   type ChatScope,
   type ChatTurnId,
-  DefaultLimits,
   type DeployUpdate,
   type EventRecord,
   OidSchema,
@@ -721,7 +720,7 @@ async function runSession(
             model: command.model,
             effort: command.effort,
             tools: { web: command.web },
-            limits: DefaultLimits,
+            limits: {},
           },
         });
         if (!result.ok)

@@ -38,8 +38,8 @@ const argsSchema = z.object({
   effort: z
     .enum(["off", "low", "medium", "high"] satisfies Effort[])
     .optional(),
-  "max-turns": z.coerce.number().int().positive().default(15),
-  "max-budget-usd": z.coerce.number().positive().default(0.5),
+  "max-turns": z.coerce.number().int().positive().optional(),
+  "max-budget-usd": z.coerce.number().positive().optional(),
   web: z.boolean().default(false),
   bot: Name.optional(),
   account: Account.optional(),
@@ -86,8 +86,8 @@ export const usage = [
   "  --agent <name>        claude | codex | gemini (default: claude)",
   "  --model <name>        Model override",
   "  --effort <level>      off | low | medium | high",
-  "  --max-turns <n>       Maximum turns (default: 15)",
-  "  --max-budget-usd <n>  Maximum budget in USD (default: 0.5)",
+  "  --max-turns <n>       Maximum turns (default: no limit)",
+  "  --max-budget-usd <n>  Maximum budget in USD (default: no limit)",
   "  --web                 Enable web tools",
 ].join("\n");
 

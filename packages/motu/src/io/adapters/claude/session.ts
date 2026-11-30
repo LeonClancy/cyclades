@@ -399,8 +399,10 @@ export function createClaudeSession(
           allowLocalBinding: false,
         },
       },
-      maxTurns: limits.maxTurns,
-      maxBudgetUsd: limits.maxBudgetUsd,
+      ...(limits.maxTurns === undefined ? {} : { maxTurns: limits.maxTurns }),
+      ...(limits.maxBudgetUsd === undefined
+        ? {}
+        : { maxBudgetUsd: limits.maxBudgetUsd }),
       systemPrompt: {
         type: "preset",
         preset: "claude_code",

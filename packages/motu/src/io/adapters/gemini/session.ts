@@ -10,6 +10,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   EffortSchema,
+  limitsExhausted,
   ModelNameSchema,
   ModelOptionSchema,
 } from "@cyclades/contract";
@@ -540,8 +541,7 @@ export function createGeminiSession(
       turn.onStarted();
       let text = turn.text;
       while (true) {
-        if (turn.limits.maxTurns <= 0 || turn.limits.maxBudgetUsd <= 0)
-          return limitExceeded;
+        if (limitsExhausted(turn.limits)) return limitExceeded;
         state.chunks = [];
         state.tools.clear();
         state.audited.clear();

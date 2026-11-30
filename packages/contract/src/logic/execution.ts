@@ -68,14 +68,21 @@ export const LimitsSchema = z.strictObject({
   maxTurns: z.int().positive().optional(),
   maxBudgetUsd: z.number().positive().optional(),
 });
-export const DefaultLimits = { maxTurns: 15, maxBudgetUsd: 0.5 } as const;
+export type Limits = z.infer<typeof LimitsSchema>;
+// An unset limit means the work runs without that limit.
+export function limitsExhausted({ maxTurns, maxBudgetUsd }: Limits): boolean {
+  return (
+    (maxTurns !== undefined && maxTurns <= 0) ||
+    (maxBudgetUsd !== undefined && maxBudgetUsd <= 0)
+  );
+}
 export const WorkProfileSchema = z.strictObject({
   machine: MachineNameSchema.optional(),
   agent: AgentSchema,
   model: ModelNameSchema.optional(),
   effort: EffortSchema.optional(),
   tools: z.strictObject({ web: z.boolean() }),
-  limits: LimitsSchema.required(),
+  limits: LimitsSchema,
 });
 export type WorkProfile = z.infer<typeof WorkProfileSchema>;
 export const ApprovalAnswerSchema = z.enum(["allow", "deny", "stop"]);

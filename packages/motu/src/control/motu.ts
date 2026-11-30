@@ -2,11 +2,11 @@ import {
   AgentSchema,
   type ApprovalId,
   ApprovalIdSchema,
-  DefaultLimits,
   type ExecCommand,
   type ExecDeployCommand,
   type ExecMergeParams,
   type ExecutionEvent,
+  limitsExhausted,
   type Machine,
   type MergeResult,
   type MotuDeployReportParams,
@@ -167,7 +167,7 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
     if (!isActive(work)) return;
     if (worktree === undefined || session === undefined)
       throw new Error("Motu work is not initialized.");
-    if (limits.maxBudgetUsd <= 0 || limits.maxTurns <= 0) {
+    if (limitsExhausted(limits)) {
       await finish(work, {
         type: "failed",
         workId: id,
@@ -255,8 +255,9 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
         return reply.promise;
       },
       onUsage(usage, turns) {
-        limits.maxTurns -= turns;
-        limits.maxBudgetUsd -= usage.costUsd ?? 0;
+        if (limits.maxTurns !== undefined) limits.maxTurns -= turns;
+        if (limits.maxBudgetUsd !== undefined)
+          limits.maxBudgetUsd -= usage.costUsd ?? 0;
         if (isActive(work)) emit({ type: "usage", workId: id, ...usage });
       },
     });
@@ -463,14 +464,8 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
         web:
           profile?.tools.web === true && settings.allowWeb && selected.allowWeb,
         limits: {
-          maxTurns:
-            profile?.limits.maxTurns ??
-            limits?.maxTurns ??
-            DefaultLimits.maxTurns,
-          maxBudgetUsd:
-            profile?.limits.maxBudgetUsd ??
-            limits?.maxBudgetUsd ??
-            DefaultLimits.maxBudgetUsd,
+          maxTurns: profile?.limits.maxTurns ?? limits?.maxTurns,
+          maxBudgetUsd: profile?.limits.maxBudgetUsd ?? limits?.maxBudgetUsd,
         },
         worktree: undefined,
         session: undefined,

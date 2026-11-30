@@ -5,6 +5,7 @@ import {
   EffortSchema,
   ExecutionEventSchema,
   isTerminal,
+  limitsExhausted,
   MachineIdSchema,
   ModelNameSchema,
   ModelOptionSchema,
@@ -164,4 +165,12 @@ test("model catalogs retain legacy capability fields and validate model metadata
       false,
     );
   }
+});
+
+test("unset work limits never run out while set limits still do", () => {
+  expect(limitsExhausted({})).toBe(false);
+  expect(limitsExhausted({ maxTurns: 1 })).toBe(false);
+  expect(limitsExhausted({ maxTurns: 0 })).toBe(true);
+  expect(limitsExhausted({ maxBudgetUsd: -0.01 })).toBe(true);
+  expect(limitsExhausted({ maxTurns: 5, maxBudgetUsd: 0 })).toBe(true);
 });
