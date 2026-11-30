@@ -1496,6 +1496,7 @@ test("Telegram routes private Archon and allowlisted group chat through real del
                     title: "測試群組",
                     trigger: "always",
                     agent: "codex",
+                    webSearch: true,
                   }
                 : managedGroup,
             );
@@ -1796,6 +1797,7 @@ test("Telegram routes private Archon and allowlisted group chat through real del
     );
     expect(prompt.account).toBe(String(account));
     expect(prompt.text).toContain(adding ? "新增或更新" : "移除");
+    if (adding) expect(prompt.text).toContain("網路搜尋：開啟");
     const data =
       prompt.markup?.inline_keyboard?.[0]?.[allow ? 0 : 1]?.callback_data;
     if (data === undefined) throw new Error("Missing confirmation button.");
@@ -1829,6 +1831,7 @@ test("Telegram routes private Archon and allowlisted group chat through real del
       title: "測試群組",
       trigger: "always",
       defaultAgent: "codex",
+      webSearch: true,
     },
   ]);
   await say("檢查白名單", managedGroup.chatId);

@@ -97,7 +97,7 @@ const tools = [
   {
     name: "cyclades_add_group",
     description:
-      "Request private Telegram confirmation to add or update an allowlisted group. chatId must be a negative integer string.",
+      "Request private Telegram confirmation to add or update an allowlisted group. chatId must be a negative integer string. Set webSearch to true only when the operator asks to enable read-only web search and fetch in that group chat; it defaults to off and every call replaces the group's settings.",
     input: addGroup,
     command: "upsertGroup",
   },

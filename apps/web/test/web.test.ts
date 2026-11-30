@@ -779,9 +779,15 @@ test("Web Admin drives work, event replay, Telegram sessions and token managemen
   };
   expect(
     await value(await request("/api/groups", "POST", group)),
-  ).toMatchObject({ type: "group", group });
+  ).toMatchObject({ type: "group", group: { ...group, webSearch: false } });
   const title = '<img src="x" onerror="window.injected=true">';
-  const changed = { ...group, trigger: "always", title, defaultFast: true };
+  const changed = {
+    ...group,
+    trigger: "always",
+    title,
+    defaultFast: true,
+    webSearch: true,
+  };
   expect(
     await value(await request("/api/groups", "POST", changed)),
   ).toMatchObject({ type: "group", group: changed });

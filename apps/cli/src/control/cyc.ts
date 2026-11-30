@@ -78,7 +78,7 @@ function groupSummary(group: TelegramGroup): string {
     group.title === null
       ? ""
       : ` ${JSON.stringify(group.title.replace(/[\p{Cc}\p{Cf}]/gu, ""))}`;
-  return `${group.channel} bot=${group.bot} chat=${group.chatId} trigger=${group.trigger} agent=${group.defaultAgent} model=${group.defaultModel ?? "default"} effort=${group.defaultEffort ?? "default"} machine=${group.machine ?? "default"}${title}`;
+  return `${group.channel} bot=${group.bot} chat=${group.chatId} trigger=${group.trigger} agent=${group.defaultAgent} model=${group.defaultModel ?? "default"} effort=${group.defaultEffort ?? "default"} machine=${group.machine ?? "default"} web=${group.webSearch ? "on" : "off"}${title}`;
 }
 
 function printResult(

@@ -145,6 +145,12 @@ test("cyc parses Telegram bindings and allowlist management with signed chat IDs
     expect(await parse("groups", "--bot", "work")).toMatchObject({
       command: { type: "listGroups", channel: "telegram", bot: "work" },
     });
+    expect(await parse("group", "add", ...group)).toMatchObject({
+      command: { type: "upsertGroup", webSearch: false },
+    });
+    await expect(parse("group", "remove", ...group, "--web")).rejects.toThrow(
+      "Option --web",
+    );
     expect(await parse("group", "remove", ...group)).toMatchObject({
       command: { type: "removeGroup", bot: "work", chatId: "-1001234567890" },
     });
@@ -165,6 +171,7 @@ test("cyc parses Telegram bindings and allowlist management with signed chat IDs
         "low",
         "--machine",
         "desk",
+        "--web",
       ),
     ).toMatchObject({
       command: {
@@ -177,6 +184,7 @@ test("cyc parses Telegram bindings and allowlist management with signed chat IDs
         defaultModel: "vendor/name",
         defaultEffort: "low",
         machine: "desk",
+        webSearch: true,
       },
     });
     await expect(
@@ -247,7 +255,7 @@ test("cyc renders an allowlisted group with its trigger and settings", async () 
     ),
   ).toBe(true);
   expect(printed).toEqual([
-    'telegram bot=work chat=-100123 trigger=mention agent=codex model=fixture effort=low machine=desk "Demo"',
+    'telegram bot=work chat=-100123 trigger=mention agent=codex model=fixture effort=low machine=desk web=off "Demo"',
   ]);
 });
 

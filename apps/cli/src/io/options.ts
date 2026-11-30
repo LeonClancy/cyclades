@@ -70,8 +70,9 @@ export const usage = [
   "  groups [--bot <name>]                        List allowlisted Telegram groups",
   "  group add telegram --bot <name> --chat <chatId> [--title <text>]",
   "      [--trigger mention|always] [--agent claude|codex|gemini]",
-  "      [--model <name>] [--effort off|low|medium|high] [--machine <name>]",
-  "      Add or update an allowlisted group (defaults: mention, claude)",
+  "      [--model <name>] [--effort off|low|medium|high] [--machine <name>] [--web]",
+  "      Add or update an allowlisted group (defaults: mention, claude, no web)",
+  "      --web enables read-only web search and fetch in the group chat",
   "  group remove telegram --bot <name> --chat <chatId>",
   "      Remove an allowlisted group",
   "  help                                         Show this help message",
@@ -199,6 +200,7 @@ function parseCommand(
         defaultModel: options.model,
         defaultEffort: options.effort,
         machine: options.machine,
+        webSearch: options.web,
       };
     }
     case "pair":
@@ -333,6 +335,7 @@ export async function readOptions(
                 "model",
                 "effort",
                 "machine",
+                "web",
               ]
             : type === "group"
               ? ["bot", "chat"]

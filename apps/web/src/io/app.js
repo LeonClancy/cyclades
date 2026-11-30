@@ -898,16 +898,21 @@ async function loadTelegram() {
   renderList("group-list", groups, "目前沒有白名單群組。", (group) =>
     row(
       group.title ?? group.chatId,
-      `${group.bot} · ${group.chatId} · ${group.trigger} · ${group.defaultAgent}`,
+      `${group.bot} · ${group.chatId} · ${group.trigger} · ${group.defaultAgent}${group.webSearch ? " · 網路搜尋" : ""}`,
       button("編輯", () => {
         for (const field of $("group").elements)
           if (
             field.name &&
-            !["defaultModel", "defaultEffort", "defaultFast"].includes(
-              field.name,
-            )
+            ![
+              "defaultModel",
+              "defaultEffort",
+              "defaultFast",
+              "webSearch",
+            ].includes(field.name)
           )
             field.value = group[field.name] ?? "";
+        $("group").elements.namedItem("webSearch").checked =
+          group.webSearch === true;
         updateModelFields("group", {
           model: group.defaultModel ?? "",
           effort: group.defaultEffort ?? "",
@@ -1035,6 +1040,7 @@ form(
     defaultEffort,
     defaultFast,
     machine,
+    webSearch,
     ...fields
   }) => {
     await api("/groups", "POST", {
@@ -1045,6 +1051,7 @@ form(
       defaultEffort: defaultEffort || null,
       defaultFast: defaultFast === "on",
       machine: machine || null,
+      webSearch: webSearch === "on",
     });
     $("group").reset();
     updateModelFields("group");

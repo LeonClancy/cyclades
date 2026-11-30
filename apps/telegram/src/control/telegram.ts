@@ -999,6 +999,7 @@ async function runSession(
             `Model：${change.defaultModel ?? "預設"}`,
             `Effort：${change.defaultEffort ?? "預設"}`,
             `Fast：${change.defaultFast ? "開啟" : "關閉"}`,
+            `網路搜尋：${change.webSearch ? "開啟" : "關閉"}`,
             `機器：${change.machine ?? "自動選擇"}`,
           );
         }

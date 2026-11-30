@@ -75,7 +75,12 @@ test("Archon MCP authenticates each request and forwards only validated tools", 
           { name: "cyclades_send_work" },
           { name: "cyclades_stop_work" },
           { name: "cyclades_list_groups" },
-          { name: "cyclades_add_group" },
+          {
+            name: "cyclades_add_group",
+            inputSchema: {
+              properties: { webSearch: { type: "boolean" } },
+            },
+          },
           { name: "cyclades_remove_group" },
         ],
       },
@@ -127,6 +132,12 @@ test("Archon MCP authenticates each request and forwards only validated tools", 
         },
       }),
     ).toMatchObject({ result: { isError: false } });
+    expect(
+      await result("tools/call", {
+        name: "cyclades_add_group",
+        arguments: { bot: "work", chatId: "-100123", webSearch: true },
+      }),
+    ).toMatchObject({ result: { isError: false } });
     expect(commands).toMatchObject([
       { type: "machines" },
       { type: "status", workId },
@@ -137,6 +148,15 @@ test("Archon MCP authenticates each request and forwards only validated tools", 
         repo: "repo",
         prompt: "Do work",
         profile: { tools: { web: true } },
+      },
+      {
+        type: "upsertGroup",
+        channel: "telegram",
+        bot: "work",
+        chatId: "-100123",
+        trigger: "mention",
+        defaultAgent: "claude",
+        webSearch: true,
       },
     ]);
   }
