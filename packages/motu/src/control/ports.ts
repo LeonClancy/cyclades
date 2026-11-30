@@ -39,6 +39,7 @@ export type Repo = {
 };
 export type Worktree = {
   path: string;
+  cacheDir: string;
   branch: string;
   base: string;
   baseRef?: string;

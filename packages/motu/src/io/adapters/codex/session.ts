@@ -1,4 +1,5 @@
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import {
   type Effort,
   EffortSchema,
@@ -154,9 +155,72 @@ function tomlTable(entries: Iterable<readonly [string, string]>) {
   return `{${Array.from(entries, ([key, value]) => `${JSON.stringify(key)}=${JSON.stringify(value)}`).join(",")}}`;
 }
 
+const pathGlob = /[[\]*?]/;
+
+function below(path: string, root: string) {
+  return (
+    path !== root && path.startsWith(root.endsWith(sep) ? root : root + sep)
+  );
+}
+
+function filesystemPermissions(settings: SessionSettings) {
+  const { worktree, environment } = settings;
+  const paths = new Map<string, string>();
+  const workspaceRoots = [worktree.path, ...worktree.gitWritable];
+  const writableRoots = [...workspaceRoots];
+  if (process.platform === "linux") {
+    for (const [name, path] of [
+      [":slash_tmp", "/tmp"],
+      [":tmpdir", environment.TMPDIR],
+    ] as const) {
+      if (path === undefined || !isAbsolute(path) || !existsSync(path))
+        continue;
+      const root = realpathSync(path);
+      // Inherited temp writes would cover other worktrees and their Git refs.
+      if (workspaceRoots.some((path) => below(path, root)))
+        paths.set(name, "read");
+      else writableRoots.push(root);
+    }
+  }
+  for (const path of worktree.gitWritable) paths.set(path, "write");
+  for (const path of worktree.gitMetadata) paths.set(path, "read");
+  for (const path of settings.readablePaths) paths.set(path, "read");
+
+  const denied = [...settings.deniedPaths];
+  if (settings.configDir !== undefined) denied.push(settings.configDir);
+  if (environment.HOME !== undefined)
+    denied.push(resolve(environment.HOME, ".codex"));
+  const targets = new Set<string>();
+  for (let path of denied) {
+    if (
+      process.platform === "linux" &&
+      !pathGlob.test(path) &&
+      writableRoots.some((root) => below(path, root))
+    ) {
+      // Bubblewrap masks the first missing component. Emit it only once when
+      // multiple rules refer to absent children of the same directory.
+      while (dirname(path) !== path && !existsSync(dirname(path)))
+        path = dirname(path);
+    }
+    targets.add(path);
+  }
+  const exactTargets = [...targets].filter((path) => !pathGlob.test(path));
+  for (const path of targets) {
+    // Avoid mounting beneath a denied parent unless a writable root reopens it.
+    const covered = exactTargets.some(
+      (parent) =>
+        below(path, parent) &&
+        !writableRoots.some(
+          (root) => below(root, parent) && (path === root || below(path, root)),
+        ),
+    );
+    if (!covered) paths.set(path, "deny");
+  }
+  return tomlTable(paths);
+}
+
 function launchArgs(settings: SessionSettings) {
-  const { worktree, deniedPaths, readablePaths, allowedDomains, environment } =
-    settings;
+  const { worktree, allowedDomains, environment } = settings;
   const shellEnv = Object.entries(environment).filter(
     ([name]) =>
       !/^(?:OPENAI_API_KEY|CODEX_API_KEY|CODEX_ACCESS_TOKEN|CODEX_HOME|SSH_AUTH_SOCK|GH_TOKEN|GITHUB_TOKEN)$/.test(
@@ -167,19 +231,11 @@ function launchArgs(settings: SessionSettings) {
     ["GIT_CONFIG_NOSYSTEM", "1"],
     ["GIT_CONFIG_GLOBAL", "/dev/null"],
   );
-  const paths = new Map<string, string>();
-  for (const path of worktree.gitWritable) paths.set(path, "write");
-  for (const path of worktree.gitMetadata) paths.set(path, "read");
-  for (const path of readablePaths) paths.set(path, "read");
-  for (const path of deniedPaths) paths.set(path, "deny");
-  if (settings.configDir !== undefined) paths.set(settings.configDir, "deny");
-  if (environment.HOME !== undefined)
-    paths.set(resolve(environment.HOME, ".codex"), "deny");
   const domains = tomlTable(allowedDomains.map((domain) => [domain, "allow"]));
   const options = [
     'default_permissions="cyclades"',
     'permissions.cyclades.extends=":workspace"',
-    `permissions.cyclades.filesystem=${tomlTable(paths)}`,
+    `permissions.cyclades.filesystem=${filesystemPermissions(settings)}`,
     `permissions.cyclades.network={enabled=true,mode="limited",domains=${domains},allow_local_binding=false,allow_upstream_proxy=false}`,
     "features.network_proxy=true",
     `approval_policy={granular={${Object.entries(approvalPolicy.granular)

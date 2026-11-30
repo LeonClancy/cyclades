@@ -228,8 +228,17 @@ test("isolation only takes the allowed environment and resolves tracked environm
   expect(toolsMatch(tools, [...tools, "StructuredOutput"], false)).toBe(false);
   expect(toolsMatch(tools, [...tools, "Agent"], true)).toBe(false);
   expect(toolsMatch(tools, tools.slice(1), true)).toBe(false);
-  expect(validWorkBranch(`cyclades/${crypto.randomUUID()}`)).toBe(true);
-  expect(validWorkBranch("cyclades/main; push")).toBe(false);
+});
+
+test("shell policy accepts the local work branch and leaves publication to Motu", () => {
+  const remote = `cyclades/${crypto.randomUUID()}`;
+  const local = `${remote}/work`;
+  expect(validWorkBranch(local)).toBe(true);
+  expect(validWorkBranch(remote)).toBe(false);
+  expect(validWorkBranch(`${local}\n`)).toBe(false);
+  expect(validWorkBranch(`${local}; git push`)).toBe(false);
+  expect(classifyShell(`git switch ${local}`, "/work")).toBe("allow");
+  expect(classifyShell(`git push origin ${local}`, "/work")).toBe("publish");
 });
 
 test("outbox uses the last local and acknowledged cursors", () => {

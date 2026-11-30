@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   rmSync,
@@ -244,7 +245,8 @@ test.each(["/temporary/work", "/temporary/git"])(
         async prepare() {
           return {
             path: "/temporary/work",
-            branch: `cyclades/${workId}`,
+            cacheDir: "/temporary/work-cache",
+            branch: `cyclades/${workId}/work`,
             base: "fixture",
             gitMetadata: [],
             gitWritable: ["/temporary/git/objects"],
@@ -281,6 +283,54 @@ test.each(["/temporary/work", "/temporary/git"])(
   },
 );
 
+test("motu reports failed when a previous worktree still uses the old branch layout", async () => {
+  using temp = fixture();
+  const settings = config(temp.path);
+  const repo = settings.repos.demo;
+  if (repo === undefined) throw new Error("Missing fixture repo.");
+  const workId = WorkIdSchema.parse(crypto.randomUUID());
+  const oldBranch = `cyclades/${workId}`;
+  git(temp.path, "init", "-b", "main", repo.path);
+  git(repo.path, "commit", "--allow-empty", "-m", "Base");
+  const oldPath = join(settings.dataDir, "worktrees", workId);
+  git(repo.path, "worktree", "add", "-b", oldBranch, "--", oldPath);
+  let started = false;
+  await using motu = createMotu(settings, {
+    async refreshBase() {
+      throw new Error("Must not refresh a local repo.");
+    },
+    prepare(selected, id, signal) {
+      return prepareWorktree(settings.dataDir, selected, id, signal);
+    },
+    async publish() {
+      throw new Error("Must not publish an old worktree.");
+    },
+    async audit() {},
+    adapters: mockClaude(() => {
+      started = true;
+      throw new Error("Must not start an agent on an old worktree.");
+    }),
+  });
+  motu.command({
+    jsonrpc: "2.0",
+    method: "exec.start",
+    params: {
+      workId,
+      agent: "claude",
+      motuSeq: 0,
+      repo: "demo",
+      prompt: "fixture",
+    },
+  });
+  expect((await until(() => motu.peek())).event).toEqual({
+    type: "failed",
+    workId,
+    reason: "executionError",
+  });
+  expect(started).toBe(false);
+  expect(git(oldPath, "branch", "--show-current")).toBe(oldBranch);
+});
+
 test("motu resumes with a message received while the prior completion is publishing", async () => {
   const publishing = Promise.withResolvers<void>();
   const donePublishing = Promise.withResolvers<void>();
@@ -293,17 +343,18 @@ test("motu resumes with a message received while the prior completion is publish
     async prepare() {
       return {
         path: "/temporary/work",
-        branch: `cyclades/${workId}`,
+        cacheDir: "/temporary/work-cache",
+        branch: `cyclades/${workId}/work`,
         base: "fixture",
         gitMetadata: [],
         gitWritable: [],
         tracked: [],
       };
     },
-    async publish(_repo, worktree) {
+    async publish() {
       publishing.resolve();
       await donePublishing.promise;
-      return { branch: worktree.branch };
+      return { branch: `cyclades/${workId}` };
     },
     async audit() {},
     adapters: mockClaude(() => {
@@ -376,15 +427,16 @@ test.each(["allow", "deny", "exit", "stop", "answer-stop", "dispose"] as const)(
         async prepare() {
           return {
             path: "/temporary/work",
-            branch: `cyclades/${workId}`,
+            cacheDir: "/temporary/work-cache",
+            branch: `cyclades/${workId}/work`,
             base: "fixture",
             gitMetadata: [],
             gitWritable: [],
             tracked: [],
           };
         },
-        async publish(_repo, worktree) {
-          return { branch: worktree.branch };
+        async publish() {
+          return { branch: `cyclades/${workId}` };
         },
         async audit() {},
         adapters: {
@@ -681,6 +733,7 @@ test("Motu publishes and updates a rebased work branch against the refreshed bas
   git(upstream, "commit", "-m", "Original");
   git(temp.path, "clone", "--", upstream, local);
   const original = git(local, "rev-parse", "HEAD");
+  git(local, "config", "core.logAllRefUpdates", "false");
   await Bun.write(join(upstream, "README"), "original\nfrom remote\n");
   git(upstream, "commit", "-am", "Remote base");
   const base = git(upstream, "rev-parse", "HEAD");
@@ -707,6 +760,29 @@ test("Motu publishes and updates a rebased work branch against the refreshed bas
   });
   const workId = WorkIdSchema.parse(crypto.randomUUID());
   const worktree = await prepareWorktree(temp.path, repo, workId, signal);
+  const localBranch = `cyclades/${workId}/work`;
+  expect(git(worktree.path, "branch", "--show-current")).toBe(localBranch);
+  expect(worktree.branch).toBe(localBranch);
+  const common = git(
+    worktree.path,
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-common-dir",
+  );
+  const workGit = git(worktree.path, "rev-parse", "--absolute-git-dir");
+  expect(worktree.gitWritable).toEqual([
+    workGit,
+    join(common, "objects"),
+    join(common, "refs", "heads", "cyclades", workId),
+    join(common, "logs", "refs", "heads", "cyclades", workId),
+  ]);
+  expect(
+    worktree.gitWritable.every((path) => statSync(path).isDirectory()),
+  ).toBe(true);
+  expect(statSync(join(workGit, "objects", "info")).isDirectory()).toBe(true);
+  expect(worktree.cacheDir).toBe(join(workGit, "cyclades-cache"));
+  expect(statSync(worktree.cacheDir).isDirectory()).toBe(true);
+  expect(git(worktree.path, "status", "--porcelain")).toBe("");
   expect(worktree.base).toBe(base);
   expect(worktree.baseRef).toBe("refs/cyclades/base/main");
   expect(git(worktree.path, "rev-parse", "HEAD")).toBe(base);
@@ -740,6 +816,7 @@ test("Motu publishes and updates a rebased work branch against the refreshed bas
   });
   const workRef = `refs/heads/cyclades/${workId}`;
   expect(git(bare, "rev-parse", workRef)).toBe(commit);
+  expect(git(bare, "branch", "--list", localBranch)).toBe("");
   expect(git(bare, "rev-parse", "refs/heads/main")).toBe(advanced);
   expect(git(local, "rev-parse", "HEAD")).toBe(original);
   expect(await Bun.file(join(local, "README")).text()).toBe("original\n");
@@ -757,7 +834,7 @@ test("Motu publishes and updates a rebased work branch against the refreshed bas
       signal,
     ),
   ).toEqual({
-    branch: worktree.branch,
+    branch: `cyclades/${workId}`,
     commit: rebased,
     diffStat: { files: 1, insertions: 1, deletions: 0 },
   });
@@ -821,7 +898,7 @@ test("Motu leaves the remote unchanged when the worktree still points to its ori
       worktree,
       signal,
     ),
-  ).toEqual({ branch: worktree.branch });
+  ).toEqual({ branch: `cyclades/${workId}` });
   expect(git(bare, "for-each-ref", "--format=%(refname)", "refs/heads")).toBe(
     "refs/heads/main",
   );
@@ -856,7 +933,8 @@ test.each(["start", "send"] as const)(
       async prepare() {
         return {
           path: "/temporary/work",
-          branch: `cyclades/${workId}`,
+          cacheDir: "/temporary/work-cache",
+          branch: `cyclades/${workId}/work`,
           base: "fixture",
           baseRef: "refs/cyclades/base/main",
           gitMetadata: [],
@@ -864,8 +942,8 @@ test.each(["start", "send"] as const)(
           tracked: [],
         };
       },
-      async publish(_repo, worktree) {
-        return { branch: worktree.branch };
+      async publish() {
+        return { branch: `cyclades/${workId}` };
       },
       async audit(_workId, entry) {
         if (entry.reason !== undefined) audits.push(entry.reason);
@@ -1364,9 +1442,11 @@ async function codexSettings(
     `#!${process.execPath}\nimport ${JSON.stringify(join(import.meta.dir, "fake-codex.ts"))};\n`,
   );
   chmodSync(binaryPath, 0o700);
+  const configDir = join(path, "codex-home");
+  mkdirSync(configDir);
   return {
     ...config(path),
-    agents: { codex: { enabled: true, binaryPath, configDir: path } },
+    agents: { codex: { enabled: true, binaryPath, configDir } },
     extraEnv: ["CYC_CODEX_FIXTURE", "CYC_CODEX_MODE", "OPENAI_API_KEY"],
     deniedPaths: ["/fixture/protected"],
     readablePaths: ["/fixture/read-only"],
@@ -1505,6 +1585,7 @@ test("Codex stdio resumes one thread, handles live approval and steering, and pu
     branch,
   );
   expect(completed.output.commit).toBe(commit);
+  expect(completed.output.branch).toBe(`cyclades/${workId}`);
   expect(commit).not.toBe(original);
   expect(git(repo.path, "rev-parse", "HEAD")).toBe(original);
   expect(records.filter(({ event }) => event.type === "started")).toHaveLength(
@@ -1554,7 +1635,8 @@ test.each([
     async prepare() {
       return {
         path: temp.path,
-        branch: `cyclades/${workId}`,
+        cacheDir: "/temporary/work-cache",
+        branch: `cyclades/${workId}/work`,
         base: "fixture",
         gitMetadata: [],
         gitWritable: [],
@@ -1864,7 +1946,8 @@ test.each([
       async prepare() {
         return {
           path: temp.path,
-          branch: `cyclades/${workId}`,
+          cacheDir: "/temporary/work-cache",
+          branch: `cyclades/${workId}/work`,
           base: "fixture",
           gitMetadata: [],
           gitWritable: [],

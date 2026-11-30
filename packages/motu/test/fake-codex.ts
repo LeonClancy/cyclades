@@ -1,4 +1,5 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
 
@@ -117,18 +118,54 @@ for await (const line of createInterface({ input: process.stdin })) {
   const call = frame.parse(raw);
   switch (call.method) {
     case "initialize": {
-      const args = Bun.argv.slice(2).join(" ");
+      const flags = Bun.argv.slice(2);
+      const args = flags.join(" ");
       check(args.includes("app-server --stdio --strict-config"));
       check(args.includes('inherit="none",ignore_default_excludes=false'));
       check(args.includes("features.default_mode_request_user_input=false"));
       check(args.includes('web_search="disabled"'));
       check(args.includes('trust_level="untrusted"'));
       check(args.includes("sandbox_approval=false"));
-      check(args.includes("permissions.cyclades.filesystem="));
+      const filesystemArg = flags.find((flag) =>
+        flag.startsWith("permissions.cyclades.filesystem="),
+      );
+      const {
+        permissions: {
+          cyclades: { filesystem },
+        },
+      } = z
+        .object({
+          permissions: z.object({
+            cyclades: z.object({
+              filesystem: z.record(
+                z.string(),
+                z.enum(["read", "write", "deny"]),
+              ),
+            }),
+          }),
+        })
+        .parse(Bun.TOML.parse(filesystemArg ?? ""));
+      check(filesystem[join(fixture, ".codex")] === "deny");
+      check(filesystem[join(fixture, ".codex", "auth.json")] === undefined);
+      if (mode === "flow") {
+        const writable = Object.entries(filesystem)
+          .filter(([, access]) => access === "write")
+          .map(([path]) => path);
+        check(writable.length === 4);
+        check(writable.every((path) => statSync(path).isDirectory()));
+        check(filesystem[join(process.cwd(), ".git")] === "read");
+        check(filesystem[join(process.cwd(), ".env")] === "deny");
+        const cache = z.string().parse(process.env.BUN_INSTALL_CACHE_DIR);
+        check(statSync(cache).isDirectory());
+        check(writable.some((path) => cache === join(path, "cyclades-cache")));
+        check(
+          args.includes(`"BUN_INSTALL_CACHE_DIR"=${JSON.stringify(cache)}`),
+        );
+      }
       check(args.includes('"/fixture/protected"="deny"'));
       check(args.includes('"/fixture/read-only"="read"'));
       check(!args.includes("fixture-api-key"));
-      check(process.env.CODEX_HOME === fixture);
+      check(process.env.CODEX_HOME === join(fixture, "codex-home"));
       check(process.env.CYC_ENV_NOT_WHITELISTED === undefined);
       send({
         id: call.id,
@@ -172,7 +209,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       check(
         params.developerInstructions.includes("Machine: desk") &&
           params.developerInstructions.includes(process.cwd()) &&
-          params.developerInstructions.includes("Work branch: cyclades/"),
+          /^Work branch: cyclades\/[0-9a-f-]+\/work$/m.test(
+            params.developerInstructions,
+          ),
       );
       send({
         id: call.id,

@@ -1,6 +1,11 @@
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { type DiffStat, OidSchema, type WorkId } from "@cyclades/contract";
+import {
+  type DiffStat,
+  OidSchema,
+  type WorkId,
+  WorkIdSchema,
+} from "@cyclades/contract";
 import { z } from "zod";
 import type {
   GitFailure,
@@ -208,7 +213,7 @@ export async function prepareWorktree(
   const directory = join(dataDir, "worktrees");
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const path = join(await realpath(directory), workId);
-  const branch = `cyclades/${workId}`;
+  const branch = `cyclades/${workId}/work`;
   const root = await realpath(repo.path);
   const refName = repo.remote === undefined ? undefined : baseRef(repo.remote);
   const base = OidSchema.parse(
@@ -257,16 +262,25 @@ export async function prepareWorktree(
     .parse(
       (await git(path, ["ls-files", "-z"], signal)).split("\0").filter(Boolean),
     );
-  const ref = join(common, "refs", "heads", branch);
+  const branchDirectory = join("refs", "heads", "cyclades", workId);
   const gitWritable = [
     workGit,
     join(common, "objects"),
-    ref,
-    `${ref}.lock`,
-    join(common, "logs", "refs", "heads", branch),
+    join(common, branchDirectory),
+    join(common, "logs", branchDirectory),
   ];
+  // The linked gitdir is already writable for this work and is outside the checkout.
+  const cacheDir = join(workGit, "cyclades-cache");
+  // Bubblewrap needs the parent of the protected objects/info mount to exist.
+  await Promise.all(
+    [...gitWritable, join(workGit, "objects", "info")].map((directory) =>
+      mkdir(directory, { recursive: true }),
+    ),
+  );
+  await mkdir(cacheDir, { mode: 0o700 });
   return {
     path,
+    cacheDir,
     branch,
     base,
     gitMetadata,
@@ -284,8 +298,13 @@ export async function pushWorktree(
   signal: AbortSignal,
   onFailure?: GitFailure,
 ) {
-  const { path, branch, base, baseRef } = worktree;
-  const ref = `refs/heads/${branch}`;
+  const { path, branch: localBranch, base, baseRef } = worktree;
+  const workId = WorkIdSchema.safeParse(localBranch.split("/")[1]);
+  if (!workId.success || localBranch !== `cyclades/${workId.data}/work`)
+    throw new Error("Invalid work branch.");
+  const branch = `cyclades/${workId.data}`;
+  const localRef = `refs/heads/${localBranch}`;
+  const remoteRef = `refs/heads/${branch}`;
   const remote = repo.remote;
   if (remote !== undefined) {
     if (baseRef === undefined)
@@ -303,7 +322,7 @@ export async function pushWorktree(
         "--no-recurse-submodules",
         "--",
         path,
-        `${ref}:${ref}`,
+        `${localRef}:${remoteRef}`,
         `${baseRef}:${baseRef}`,
       ],
       signal,
@@ -312,7 +331,7 @@ export async function pushWorktree(
       (
         await git(
           sender.path,
-          ["rev-parse", "--verify", `${ref}^{commit}`],
+          ["rev-parse", "--verify", `${remoteRef}^{commit}`],
           signal,
         )
       ).trim(),
@@ -336,7 +355,7 @@ export async function pushWorktree(
       throw new Error("Git diff statistics are invalid.");
     const result = await runGit(
       sender.path,
-      ["push", "--", remote.url, `+${commit}:${ref}`],
+      ["push", "--", remote.url, `+${commit}:${remoteRef}`],
       signal,
       remoteGit.environment(remote),
     );
@@ -347,7 +366,7 @@ export async function pushWorktree(
     return { branch, commit, diffStat };
   }
   const commit = OidSchema.parse(
-    (await git(path, ["rev-parse", "--verify", ref], signal)).trim(),
+    (await git(path, ["rev-parse", "--verify", localRef], signal)).trim(),
   );
   if (commit === base) return { branch };
   if (repo.pushDestination === undefined)
@@ -370,10 +389,14 @@ export async function pushWorktree(
       "--no-recurse-submodules",
       "--",
       path,
-      `${ref}:${ref}`,
+      `${localRef}:${remoteRef}`,
     ],
     signal,
   );
-  await git(sender.path, ["push", "--", destination, `${ref}:${ref}`], signal);
+  await git(
+    sender.path,
+    ["push", "--", destination, `${remoteRef}:${remoteRef}`],
+    signal,
+  );
   return { branch, commit };
 }

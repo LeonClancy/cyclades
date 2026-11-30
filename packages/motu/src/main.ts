@@ -5,6 +5,7 @@ import type {
   MotuPorts,
   MotuSettings,
   ProbeSettings,
+  SessionSettings,
 } from "./control/ports";
 import {
   claudeCapabilities,
@@ -40,6 +41,16 @@ import {
   untrustedAgentFiles,
 } from "./logic/isolation";
 import { shellPathWords } from "./logic/shell";
+
+function withWorkCache(settings: SessionSettings): SessionSettings {
+  return {
+    ...settings,
+    environment: {
+      ...settings.environment,
+      BUN_INSTALL_CACHE_DIR: settings.worktree.cacheDir,
+    },
+  };
+}
 
 export async function startMotu(
   settings: MotuSettings,
@@ -125,14 +136,19 @@ export async function startMotu(
             create:
               typeof adapters === "function"
                 ? adapters
-                : createClaudeSession.bind(undefined, claudeEffortOptions),
+                : (work) =>
+                    createClaudeSession(
+                      claudeEffortOptions,
+                      withWorkCache(work),
+                    ),
             capabilities: { ...claudeCapabilities, ...claude },
           }
         : undefined,
       codex:
         settings.agents?.codex?.enabled === true
           ? {
-              create: createCodexSession.bind(undefined, codexEffort),
+              create: (work) =>
+                createCodexSession(codexEffort, withWorkCache(work)),
               capabilities: { ...codexCapabilities, ...codex },
             }
           : undefined,

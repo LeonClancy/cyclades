@@ -1,3 +1,4 @@
+import { WorkIdSchema } from "@cyclades/contract";
 import { isSecretEnvName } from "./isolation";
 
 const shell = /^(?:bash|dash|sh|zsh|ksh)$/;
@@ -326,7 +327,9 @@ export function commandSummary(command: string): string {
 }
 
 export function validWorkBranch(branch: string): boolean {
-  return /^cyclades\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-    branch,
+  const workId = branch.split("/")[1];
+  return (
+    WorkIdSchema.safeParse(workId).success &&
+    branch === `cyclades/${workId}/work`
   );
 }
