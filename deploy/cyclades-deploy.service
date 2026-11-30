@@ -1,0 +1,11 @@
+[Unit]
+Description=Deploy Cyclades and roll back on failure
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/sbin/cyclades-deploy
+TimeoutStartSec=infinity
+Environment=BOT_TOKEN_FILE=/srv/cyclades/private/bot.token
+# Replace with the operator's numeric private chat ID at install time.
+Environment=FALLBACK_CHAT_ID=REPLACE_WITH_PRIVATE_CHAT_ID

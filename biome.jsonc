@@ -6,6 +6,7 @@
       "biome.jsonc",
       "packages/**",
       "apps/**",
+      "deploy/**",
       "test/**",
       "!!**/src/store/migrations"
     ]
