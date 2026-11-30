@@ -468,21 +468,27 @@ test("無法完成備份時啟動原服務並保留原資料", () => {
   expect(result.commands).not.toContain("checkout --detach");
 });
 
-test("鎖被佔用時寫出失敗結果，不抓取也不停服務", () => {
+test("鎖被佔用時保留原有結果", () => {
   using fixture = new DeploymentFixture();
   fixture.prepare();
   const to = "a".repeat(40);
   fixture.request(to);
+  const resultPath = join(fixture.state, "result.json");
+  const previousResult = JSON.stringify({
+    deploymentId: "00000000-0000-4000-8000-000000000000",
+    status: "succeeded",
+    step: null,
+    from: "b".repeat(40),
+    to: "c".repeat(40),
+  });
+  writeFileSync(resultPath, previousResult);
 
   const result = fixture.run("locked");
 
   expect(result.exitCode).not.toBe(0);
-  expect(result.record).toEqual({
-    deploymentId,
-    status: "failed",
-    step: "lock",
-    from: null,
-    to,
-  });
+  expect(result.journal).toBe(
+    `Cyclades deployment could not acquire lock: ${fixture.env.LOCK_FILE}\n`,
+  );
+  expect(readFileSync(resultPath, "utf8")).toBe(previousResult);
   expect(result.commands).toBe("");
 });

@@ -28,7 +28,6 @@ units=("$DELOS_UNIT" "$MOTU_UNIT" "$WEB_UNIT" "$TELEGRAM_UNIT")
 deployment_id=
 from=
 to=
-step=lock
 recovery=none
 partial_backup=
 backup=
@@ -181,16 +180,15 @@ finish() {
   exit "$code"
 }
 
-trap finish EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
 if ! { exec 9>>"$LOCK_FILE" && flock -n 9; }; then
-  read_request || true
+  printf 'Cyclades deployment could not acquire lock: %s\n' "$LOCK_FILE" >&2
   exit 1
 fi
 
 step=validate-request
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 read_request
 step=validate-arguments
 allow_non_main=false
