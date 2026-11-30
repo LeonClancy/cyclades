@@ -93,6 +93,20 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
     return ports.audit(workId, { ...entry, time: new Date().toISOString() });
   }
 
+  function auditGitFailure(work: Work, tool: string) {
+    const remote = work.repo.remote;
+    const privateValues =
+      remote === undefined
+        ? secrets
+        : [...secrets, remote.sshKeyFile, remote.knownHostsFile];
+    return (reason: string) =>
+      audit(work.id, {
+        kind: "git",
+        tool,
+        reason: cleanText(reason, privateValues),
+      }).catch(() => console.error("motu: audit write failed"));
+  }
+
   function fail(id: WorkId, confirmed: number) {
     emit({ type: "failed", workId: id, reason: "executionError" }, confirmed);
   }
@@ -325,6 +339,7 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
           work.repo,
           worktree,
           work.abort.signal,
+          auditGitFailure(work, "git push"),
         );
         if (!isActive(work)) return;
         await finish(work, {
@@ -457,6 +472,22 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
       };
       works.set(workId, next);
       launch(next, async () => {
+        if (selected.remote !== undefined) {
+          const refreshed = await ports.refreshBase(
+            selected,
+            next.abort.signal,
+            auditGitFailure(next, "git fetch"),
+          );
+          if (!isActive(next)) return;
+          if (!refreshed.ok) {
+            await finish(next, {
+              type: "failed",
+              workId,
+              reason: "executionError",
+            });
+            return;
+          }
+        }
         const worktree = await ports.prepare(
           selected,
           workId,
@@ -506,7 +537,19 @@ export function createMotu(settings: MotuSettings, ports: MotuPorts) {
             work.pendingText.push(command.params.text);
           return;
         }
-        if (work.stage === "decision" || work.stage === "completed")
+        if (work.stage === "completed" && work.repo.remote !== undefined) {
+          work.stage = "preparing";
+          launch(work, async () => {
+            const onFailure = auditGitFailure(work, "git fetch");
+            try {
+              await ports.refreshBase(work.repo, work.abort.signal, onFailure);
+            } catch {
+              if (!isActive(work)) return;
+              await onFailure("Git base could not be refreshed.");
+            }
+            await run(work, command.params.text);
+          });
+        } else if (work.stage === "decision" || work.stage === "completed")
           launch(work, () => run(work, command.params.text));
         else fail(workId, motuSeq);
         return;

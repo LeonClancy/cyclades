@@ -3,15 +3,36 @@ import {
   ApprovalIdSchema,
   CapabilitiesSchema,
   EffortSchema,
+  ExecutionEventSchema,
   isTerminal,
   MachineIdSchema,
   ModelNameSchema,
   ModelOptionSchema,
+  OidSchema,
   StartWorkSchema,
   transition,
   WorkIdSchema,
 } from "./execution";
 import { ClientCommandSchema, WorkSchema } from "./protocol";
+
+test("completion accepts old events and validates optional Git statistics", () => {
+  const workId = WorkIdSchema.parse(crypto.randomUUID());
+  const event = { type: "completed", workId, summary: "Done." };
+  expect(ExecutionEventSchema.parse({ ...event, output: {} }).type).toBe(
+    "completed",
+  );
+  const parseStats = (files: number) =>
+    ExecutionEventSchema.safeParse({
+      ...event,
+      output: { diffStat: { files, insertions: 0, deletions: 2 } },
+    }).success;
+  expect(parseStats(1)).toBe(true);
+  expect(parseStats(-1)).toBe(false);
+  expect(parseStats(0.5)).toBe(false);
+  expect(OidSchema.safeParse("a".repeat(40)).success).toBe(true);
+  expect(OidSchema.safeParse("2".repeat(64)).success).toBe(true);
+  expect(OidSchema.safeParse("z".repeat(40)).success).toBe(false);
+});
 
 test("decision, approval and termination events use legal transitions", () => {
   const workId = WorkIdSchema.parse(crypto.randomUUID());

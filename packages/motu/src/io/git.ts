@@ -1,11 +1,17 @@
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
-import type { WorkId } from "@cyclades/contract";
+import { type DiffStat, OidSchema, type WorkId } from "@cyclades/contract";
 import { z } from "zod";
-import type { Repo, Worktree } from "../control/ports";
+import type {
+  GitFailure,
+  GitRemote,
+  RefreshBaseResult,
+  Repo,
+  Worktree,
+} from "../control/ports";
 
-const OidSchema = z.string().regex(/^[a-f0-9]{40}$|^[a-f0-9]{64}$/);
 const OutputPath = z.string().startsWith("/");
+const ObjectFormat = z.enum(["sha1", "sha256"]);
 const safeGit = [
   "git",
   "-c",
@@ -17,8 +23,6 @@ const safeGit = [
   "-c",
   "protocol.ext.allow=never",
   "-c",
-  "protocol.file.allow=always",
-  "-c",
   "submodule.recurse=false",
 ];
 const gitEnvironment = {
@@ -28,22 +32,171 @@ const gitEnvironment = {
   GIT_TERMINAL_PROMPT: "0",
   GIT_NO_REPLACE_OBJECTS: "1",
   GIT_ALLOW_PROTOCOL: "file",
+  LC_ALL: "C",
 };
 
-async function git(cwd: string, args: string[], signal: AbortSignal) {
-  const child = Bun.spawn([...safeGit, ...args], {
-    cwd,
-    env: gitEnvironment,
-    signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
-    stdout: "pipe",
-    stderr: "ignore",
-  });
-  const [code, output] = await Promise.all([
-    child.exited,
-    new Response(child.stdout).text(),
+type RemoteEnvironment = (
+  remote: GitRemote,
+) =>
+  | { GIT_ALLOW_PROTOCOL: "ssh"; GIT_SSH_COMMAND: string }
+  | { GIT_ALLOW_PROTOCOL: "file" };
+
+type RemoteGit = {
+  environment: RemoteEnvironment;
+  parseShortstat(output: string): DiffStat | undefined;
+};
+
+function baseRef(remote: GitRemote) {
+  return `refs/cyclades/base/${remote.baseBranch}`;
+}
+
+async function runGit(
+  cwd: string,
+  args: string[],
+  signal: AbortSignal,
+  remote?: ReturnType<RemoteEnvironment>,
+) {
+  const deadline = AbortSignal.any([
+    signal,
+    AbortSignal.timeout(remote === undefined ? 30_000 : 120_000),
   ]);
+  const processGroup = remote !== undefined && process.platform !== "win32";
+  deadline.throwIfAborted();
+  await using child = Bun.spawn([...safeGit, ...args], {
+    cwd,
+    env: { ...gitEnvironment, ...remote },
+    ...(processGroup ? {} : { signal: deadline }),
+    detached: processGroup,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: remote === undefined ? "ignore" : "pipe",
+  });
+  function abortGroup() {
+    try {
+      // SSH can keep Git's pipes open after Git itself exits.
+      process.kill(-child.pid, "SIGKILL");
+    } catch (error) {
+      if (
+        !(error instanceof Error && "code" in error && error.code === "ESRCH")
+      )
+        console.error("motu: could not stop Git process group");
+    }
+  }
+  if (processGroup)
+    deadline.addEventListener("abort", abortGroup, { once: true });
+  try {
+    const [code, output, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    return { code, output, stderr };
+  } finally {
+    if (processGroup) deadline.removeEventListener("abort", abortGroup);
+  }
+}
+
+async function git(cwd: string, args: string[], signal: AbortSignal) {
+  const { code, output } = await runGit(cwd, args, signal);
   if (code !== 0) throw new Error("Git operation failed.");
   return output;
+}
+
+async function temporaryGit(dataDir: string, operation: string) {
+  const path = await mkdtemp(join(dataDir, operation));
+  return {
+    path,
+    [Symbol.asyncDispose]: () => rm(path, { recursive: true, force: true }),
+  };
+}
+
+function initBare(path: string, objectFormat: string, signal: AbortSignal) {
+  return git(
+    path,
+    ["init", "--bare", "--template=", `--object-format=${objectFormat}`],
+    signal,
+  );
+}
+
+const refreshing = new Map<string, Promise<RefreshBaseResult>>();
+
+export async function refreshBase(
+  dataDir: string,
+  environment: RemoteEnvironment,
+  repo: Repo,
+  signal: AbortSignal,
+  onFailure?: GitFailure,
+): Promise<RefreshBaseResult> {
+  const root = await realpath(repo.path);
+  const remote = repo.remote;
+  if (remote === undefined) {
+    const base = OidSchema.parse(
+      (
+        await git(root, ["rev-parse", "--verify", "HEAD^{commit}"], signal)
+      ).trim(),
+    );
+    return { ok: true, base };
+  }
+  const ref = baseRef(remote);
+  const previous = refreshing.get(root);
+  // Serialize refreshes so a slow fetch cannot replace a newer base.
+  const task = (async (): Promise<RefreshBaseResult> => {
+    await previous?.catch(() => undefined);
+    if (signal.aborted) return { ok: false, reason: "network" };
+    await using receiver = await temporaryGit(dataDir, "base-");
+    const format = ObjectFormat.parse(
+      (await git(root, ["rev-parse", "--show-object-format"], signal)).trim(),
+    );
+    await initBare(receiver.path, format, signal);
+    // Keep the repository's own Git configuration out of the SSH process.
+    const result = await runGit(
+      receiver.path,
+      [
+        "fetch",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--",
+        remote.url,
+        `refs/heads/${remote.baseBranch}:${ref}`,
+      ],
+      signal,
+      environment(remote),
+    );
+    if (result.code !== 0) {
+      await onFailure?.(result.stderr.trim() || "Git fetch did not complete.");
+      const rejected =
+        /couldn't find remote ref|permission denied|host key verification failed|repository not found|\[rejected\]/i.test(
+          result.stderr,
+        );
+      return { ok: false, reason: rejected ? "rejected" : "network" };
+    }
+    await git(
+      root,
+      [
+        "fetch",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--no-write-fetch-head",
+        "--no-auto-maintenance",
+        "--",
+        receiver.path,
+        `+${ref}:${ref}`,
+      ],
+      signal,
+    );
+    const base = OidSchema.parse(
+      (
+        await git(root, ["rev-parse", "--verify", `${ref}^{commit}`], signal)
+      ).trim(),
+    );
+    return { ok: true, base };
+  })();
+  refreshing.set(root, task);
+  try {
+    return await task;
+  } finally {
+    if (refreshing.get(root) === task) refreshing.delete(root);
+  }
 }
 
 export async function prepareWorktree(
@@ -57,9 +210,14 @@ export async function prepareWorktree(
   const path = join(await realpath(directory), workId);
   const branch = `cyclades/${workId}`;
   const root = await realpath(repo.path);
+  const refName = repo.remote === undefined ? undefined : baseRef(repo.remote);
   const base = OidSchema.parse(
     (
-      await git(root, ["rev-parse", "--verify", "HEAD^{commit}"], signal)
+      await git(
+        root,
+        ["rev-parse", "--verify", `${refName ?? "HEAD"}^{commit}`],
+        signal,
+      )
     ).trim(),
   );
   await git(root, ["worktree", "add", "-b", branch, "--", path, base], signal);
@@ -87,6 +245,12 @@ export async function prepareWorktree(
     ...[common, workGit].flatMap((directory) =>
       protectedFiles.map((file) => join(directory, file)),
     ),
+    ...(refName === undefined
+      ? []
+      : [
+          join(common, "refs", "cyclades", "base"),
+          join(common, "packed-refs"),
+        ]),
   ];
   const tracked = z
     .array(z.string())
@@ -101,21 +265,92 @@ export async function prepareWorktree(
     `${ref}.lock`,
     join(common, "logs", "refs", "heads", branch),
   ];
-  return { path, branch, base, gitMetadata, gitWritable, tracked };
+  return {
+    path,
+    branch,
+    base,
+    gitMetadata,
+    gitWritable,
+    tracked,
+    ...(refName === undefined ? {} : { baseRef: refName }),
+  };
 }
 
 export async function pushWorktree(
   dataDir: string,
+  remoteGit: RemoteGit,
   repo: Repo,
   worktree: Worktree,
   signal: AbortSignal,
+  onFailure?: GitFailure,
 ) {
-  const { path, branch, base } = worktree;
+  const { path, branch, base, baseRef } = worktree;
   const ref = `refs/heads/${branch}`;
+  const remote = repo.remote;
+  if (remote !== undefined) {
+    if (baseRef === undefined)
+      throw new Error("Worktree is missing its base ref.");
+    await using sender = await temporaryGit(dataDir, "push-");
+    const format = ObjectFormat.parse(
+      (await git(path, ["rev-parse", "--show-object-format"], signal)).trim(),
+    );
+    await initBare(sender.path, format, signal);
+    await git(
+      sender.path,
+      [
+        "fetch",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--",
+        path,
+        `${ref}:${ref}`,
+        `${baseRef}:${baseRef}`,
+      ],
+      signal,
+    );
+    const commit = OidSchema.parse(
+      (
+        await git(
+          sender.path,
+          ["rev-parse", "--verify", `${ref}^{commit}`],
+          signal,
+        )
+      ).trim(),
+    );
+    const shortstat = await git(
+      sender.path,
+      [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--shortstat",
+        baseRef,
+        commit,
+        "--",
+      ],
+      signal,
+    );
+    const diffStat = remoteGit.parseShortstat(shortstat);
+    if (diffStat === undefined)
+      throw new Error("Git diff statistics are invalid.");
+    const result = await runGit(
+      sender.path,
+      ["push", "--", remote.url, `${commit}:${ref}`],
+      signal,
+      remoteGit.environment(remote),
+    );
+    if (result.code !== 0) {
+      await onFailure?.(result.stderr.trim() || "Git push did not complete.");
+      throw new Error("Git operation failed.");
+    }
+    return { branch, commit, diffStat };
+  }
   const commit = OidSchema.parse(
     (await git(path, ["rev-parse", "--verify", ref], signal)).trim(),
   );
   if (commit === base) return { branch };
+  if (repo.pushDestination === undefined)
+    throw new Error("Push destination is missing.");
   const destination = await realpath(repo.pushDestination);
   const bare = await git(
     destination,
@@ -124,24 +359,20 @@ export async function pushWorktree(
   );
   if (bare.trim() !== "true")
     throw new Error("Push destination must be a bare repository.");
-  const sender = await mkdtemp(join(dataDir, "push-"));
-  try {
-    await git(sender, ["init", "--bare", "--template="], signal);
-    await git(
-      sender,
-      [
-        "fetch",
-        "--no-tags",
-        "--no-recurse-submodules",
-        "--",
-        path,
-        `${ref}:${ref}`,
-      ],
-      signal,
-    );
-    await git(sender, ["push", "--", destination, `${ref}:${ref}`], signal);
-    return { branch, commit };
-  } finally {
-    await rm(sender, { recursive: true, force: true });
-  }
+  await using sender = await temporaryGit(dataDir, "push-");
+  await git(sender.path, ["init", "--bare", "--template="], signal);
+  await git(
+    sender.path,
+    [
+      "fetch",
+      "--no-tags",
+      "--no-recurse-submodules",
+      "--",
+      path,
+      `${ref}:${ref}`,
+    ],
+    signal,
+  );
+  await git(sender.path, ["push", "--", destination, `${ref}:${ref}`], signal);
+  return { branch, commit };
 }

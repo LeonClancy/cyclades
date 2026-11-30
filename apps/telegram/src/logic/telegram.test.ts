@@ -228,3 +228,27 @@ test("agent content is labeled, cleaned and truncated within the Telegram limit"
     ],
   });
 });
+
+test("Telegram completion shows a short commit and optional diff statistics", () => {
+  const workId = WorkIdSchema.parse(crypto.randomUUID());
+  const event = {
+    type: "completed",
+    workId,
+    summary: "Fixture done.",
+  } as const;
+  const commit = "0123456789abcdef0123456789abcdef01234567";
+  const message = eventMessage({
+    ...event,
+    output: {
+      branch: `cyclades/${workId}`,
+      commit,
+      diffStat: { files: 3, insertions: 0, deletions: 7 },
+    },
+  });
+  expect(message?.text).toContain(`Branch　cyclades/${workId}`);
+  expect(message?.text).toContain("Commit　01234567\n");
+  expect(message?.text).toContain("3 個檔案，+0／-7");
+  expect(eventMessage({ ...event, output: {} })?.text).toBe(
+    `工作 ${workId.slice(0, 8)} 已完成。\n\nAgent 摘要\nFixture done.`,
+  );
+});

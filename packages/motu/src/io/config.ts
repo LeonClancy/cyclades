@@ -14,6 +14,30 @@ import { z } from "zod";
 import type { MotuSettings } from "../control/ports";
 
 const absolute = z.string().refine(isAbsolute);
+const sshPath = absolute.regex(/^[A-Za-z0-9._/-]+$/);
+const remote = z.strictObject({
+  url: z
+    .string()
+    .regex(
+      /^git@[A-Za-z0-9][A-Za-z0-9.-]*:[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+\.git$/,
+    ),
+  baseBranch: z
+    .string()
+    .regex(/^[A-Za-z0-9_][A-Za-z0-9._/-]*$/)
+    .refine(
+      (branch) =>
+        branch !== "HEAD" &&
+        !branch.includes("..") &&
+        !branch.endsWith(".") &&
+        branch
+          .split("/")
+          .every(
+            (part) => part && !part.startsWith(".") && !part.endsWith(".lock"),
+          ),
+    ),
+  sshKeyFile: sshPath,
+  knownHostsFile: sshPath,
+});
 const repo = z.strictObject({
   path: absolute,
   trusted: z.boolean().default(false),
@@ -32,7 +56,8 @@ const repo = z.strictObject({
       ]),
     )
     .default([]),
-  pushDestination: absolute,
+  pushDestination: absolute.optional(),
+  remote: remote.optional(),
 });
 const agent = z.strictObject({
   enabled: z.boolean().default(true),
@@ -59,7 +84,14 @@ const ConfigSchema = z
     tokenFile: absolute,
     name: MachineNameSchema,
     dataDir: absolute,
-    repos: z.record(RepoNameSchema, repo),
+    repos: z.record(
+      RepoNameSchema,
+      repo.refine(
+        ({ pushDestination, remote }) =>
+          pushDestination !== undefined || remote !== undefined,
+        "Configure remote or pushDestination.",
+      ),
+    ),
     extraEnv: z.array(z.string().regex(/^[A-Za-z_]\w*$/)).default([]),
     deniedPaths: z.array(absolute).default([]),
     allowedDomains: z
@@ -92,6 +124,22 @@ export async function readMotuConfig(args: string[]) {
     ({ enabled, configDir }) =>
       enabled && configDir !== undefined ? [configDir] : [],
   );
+  const remotePaths: string[] = [];
+  for (const { remote } of Object.values(config.repos)) {
+    if (remote === undefined) continue;
+    const [sshKeyFile, knownHostsFile] = await Promise.all([
+      realpath(remote.sshKeyFile),
+      realpath(remote.knownHostsFile),
+    ]);
+    remotePaths.push(
+      remote.sshKeyFile,
+      remote.knownHostsFile,
+      sshKeyFile,
+      knownHostsFile,
+    );
+    remote.sshKeyFile = sshPath.parse(sshKeyFile);
+    remote.knownHostsFile = sshPath.parse(knownHostsFile);
+  }
   const privatePaths = [
     path,
     realConfig,
@@ -102,6 +150,7 @@ export async function readMotuConfig(args: string[]) {
     dirname(tokenFile),
     dirname(realToken),
     ...agentConfigDirs,
+    ...remotePaths,
     ...(await Promise.all(
       agentConfigDirs.map((directory) => realpath(directory)),
     )),

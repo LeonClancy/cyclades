@@ -100,6 +100,11 @@ function instructions(settings: SessionSettings) {
     `Machine: ${settings.machine}`,
     `Working directory: ${settings.worktree.path}`,
     `Work branch: ${settings.worktree.branch}`,
+    ...(settings.worktree.baseRef === undefined
+      ? []
+      : [
+          `Latest base ref (refreshed by motu before each turn): ${settings.worktree.baseRef}`,
+        ]),
   ].join("\n");
 }
 

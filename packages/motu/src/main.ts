@@ -29,8 +29,9 @@ import { openAudit } from "./io/audit";
 import { prepareChatWorkspace } from "./io/chat-workspace";
 import { readMotuConfig } from "./io/config";
 import { linkDelos } from "./io/delos";
-import { prepareWorktree, pushWorktree } from "./io/git";
+import { prepareWorktree, pushWorktree, refreshBase } from "./io/git";
 import { parseGeminiOutput } from "./logic/gemini";
+import { gitSshCommand, parseShortstat } from "./logic/git-remote";
 import {
   allowedEnvironment,
   claudeEffortOptions,
@@ -97,6 +98,10 @@ export async function startMotu(
       probeGeminiCapabilities,
     ),
   ]);
+  const remoteEnvironment: Parameters<typeof refreshBase>[1] = (remote) => ({
+    GIT_ALLOW_PROTOCOL: "ssh",
+    GIT_SSH_COMMAND: gitSshCommand(remote),
+  });
   const motu = createMotu(settings, {
     chat: {
       prepare: (sessionId) => prepareChatWorkspace(settings.dataDir, sessionId),
@@ -148,8 +153,17 @@ export async function startMotu(
     audit: audit.write,
     prepare: (repo, workId, signal) =>
       prepareWorktree(settings.dataDir, repo, workId, signal),
-    publish: (repo, worktree, signal) =>
-      pushWorktree(settings.dataDir, repo, worktree, signal),
+    refreshBase: (repo, signal, onFailure) =>
+      refreshBase(settings.dataDir, remoteEnvironment, repo, signal, onFailure),
+    publish: (repo, worktree, signal, onFailure) =>
+      pushWorktree(
+        settings.dataDir,
+        { environment: remoteEnvironment, parseShortstat },
+        repo,
+        worktree,
+        signal,
+        onFailure,
+      ),
   });
   const done = linkDelos(url, token, motu, stop.signal).catch(() => {
     console.error("motu: delos link stopped unexpectedly");

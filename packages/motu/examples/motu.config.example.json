@@ -9,6 +9,15 @@
       "trusted": false,
       "allowWeb": true,
       "pushDestination": "/absolute/demo.git"
+    },
+    "demo-remote": {
+      "path": "/absolute/demo-remote",
+      "remote": {
+        "url": "git@github.com:example/demo.git",
+        "baseBranch": "main",
+        "sshKeyFile": "/absolute/private/cyclades/example-deploy-key",
+        "knownHostsFile": "/absolute/private/cyclades/example-known-hosts"
+      }
     }
   },
   "extraEnv": [],

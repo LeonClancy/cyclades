@@ -6,6 +6,7 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import {
@@ -52,7 +53,9 @@ import {
 } from "../src/io/adapters/gemini/session";
 import { readMotuConfig } from "../src/io/config";
 import { linkDelos } from "../src/io/delos";
+import { prepareWorktree, pushWorktree, refreshBase } from "../src/io/git";
 import { parseGeminiOutput } from "../src/logic/gemini";
+import { parseShortstat } from "../src/logic/git-remote";
 import {
   claudeEffortOptions,
   codexEffort,
@@ -184,6 +187,9 @@ function mockClaude(create: AdapterFactory): MotuPorts["adapters"] {
 
 test("motu reports failed for unknown repos and unknown work using the delos cursor", async () => {
   await using motu = createMotu(config("/temporary"), {
+    async refreshBase() {
+      throw new Error("Must not refresh a local repo.");
+    },
     async prepare() {
       throw new Error("Must not prepare.");
     },
@@ -229,6 +235,9 @@ test("motu resumes with a message received while the prior completion is publish
   const workId = WorkIdSchema.parse(crypto.randomUUID());
   const messages: (string | undefined)[] = [];
   await using motu = createMotu(config("/temporary"), {
+    async refreshBase() {
+      throw new Error("Must not refresh a local repo.");
+    },
     async prepare() {
       return {
         path: "/temporary/work",
@@ -309,6 +318,9 @@ test.each(["allow", "deny", "exit", "stop", "answer-stop", "dispose"] as const)(
         },
       },
       {
+        async refreshBase() {
+          throw new Error("Must not refresh a local repo.");
+        },
         async prepare() {
           return {
             path: "/temporary/work",
@@ -491,8 +503,261 @@ test("Motu config defaults to Claude and accepts validated per-agent settings", 
   await expect(readMotuConfig(args)).rejects.toThrow();
 });
 
+test("Motu validates remote settings and denies both SSH path aliases and real paths", async () => {
+  using temp = fixture();
+  const file = join(temp.path, "config", "motu.json");
+  const token = join(temp.path, "config", "motu.token");
+  const key = join(temp.path, "key");
+  const knownHosts = join(temp.path, "hosts");
+  const keyLink = join(temp.path, "key-link");
+  await Bun.write(token, "0".repeat(64));
+  await Bun.write(key, "fixture");
+  await Bun.write(knownHosts, "fixture");
+  symlinkSync(key, keyLink);
+  const raw = {
+    delosUrl: "ws://127.0.0.1/",
+    tokenFile: token,
+    name: "desk",
+    dataDir: join(temp.path, "data"),
+  };
+  const remote = {
+    url: "git@github.com:example/demo.git",
+    baseBranch: "release/main",
+    sshKeyFile: keyLink,
+    knownHostsFile: knownHosts,
+  };
+  const args = ["--config", file];
+  await Bun.write(
+    file,
+    JSON.stringify({ ...raw, repos: { demo: { path: temp.path, remote } } }),
+  );
+  const { settings } = await readMotuConfig(args);
+  expect(settings.repos.demo?.remote?.sshKeyFile).toBe(key);
+  expect(settings.privatePaths).toEqual(
+    expect.arrayContaining([key, keyLink, knownHosts]),
+  );
+
+  const invalid = [
+    { path: temp.path },
+    {
+      path: temp.path,
+      remote: { ...remote, url: "https://github.com/example/demo.git" },
+    },
+    { path: temp.path, remote: { ...remote, baseBranch: "main..old" } },
+    { path: temp.path, remote: { ...remote, sshKeyFile: `${key} bad` } },
+    { path: temp.path, remote: { ...remote, knownHostsFile: "relative" } },
+  ];
+  for (const demo of invalid) {
+    await Bun.write(file, JSON.stringify({ ...raw, repos: { demo } }));
+    await expect(readMotuConfig(args)).rejects.toThrow();
+  }
+});
+
+test("Motu refreshes a remote base and pushes only the work branch with current diff statistics", async () => {
+  using temp = fixture();
+  const upstream = join(temp.path, "upstream");
+  const local = join(temp.path, "local");
+  const bare = join(temp.path, "remote.git");
+  git(temp.path, "init", "--bare", bare);
+  git(temp.path, "init", "-b", "main", upstream);
+  await Bun.write(join(upstream, "README"), "original\n");
+  git(upstream, "add", "README");
+  git(upstream, "commit", "-m", "Original");
+  git(temp.path, "clone", "--", upstream, local);
+  const original = git(local, "rev-parse", "HEAD");
+  await Bun.write(join(upstream, "README"), "original\nfrom remote\n");
+  git(upstream, "commit", "-am", "Remote base");
+  const base = git(upstream, "rev-parse", "HEAD");
+  git(upstream, "push", "--", bare, "main");
+
+  const repo = {
+    path: local,
+    trusted: false,
+    allowWeb: true,
+    disabledTools: [],
+    pushDestination: join(temp.path, "unused"),
+    remote: {
+      url: bare,
+      baseBranch: "main",
+      sshKeyFile: "/fixture/key",
+      knownHostsFile: "/fixture/known_hosts",
+    },
+  };
+  const environment = () => ({ GIT_ALLOW_PROTOCOL: "file" }) as const;
+  const signal = AbortSignal.timeout(10_000);
+  expect(await refreshBase(temp.path, environment, repo, signal)).toEqual({
+    ok: true,
+    base,
+  });
+  const workId = WorkIdSchema.parse(crypto.randomUUID());
+  const worktree = await prepareWorktree(temp.path, repo, workId, signal);
+  expect(worktree.base).toBe(base);
+  expect(worktree.baseRef).toBe("refs/cyclades/base/main");
+  expect(git(worktree.path, "rev-parse", "HEAD")).toBe(base);
+  await Bun.write(
+    join(worktree.path, "README"),
+    "original\nfrom remote\nfrom work\n",
+  );
+  git(worktree.path, "commit", "-am", "Work");
+  const commit = git(worktree.path, "rev-parse", "HEAD");
+  await Bun.write(join(upstream, "upstream-only"), "another change\n");
+  git(upstream, "add", "upstream-only");
+  git(upstream, "commit", "-m", "Advance upstream");
+  const advanced = git(upstream, "rev-parse", "HEAD");
+  git(upstream, "push", "--", bare, "main");
+  expect(await refreshBase(temp.path, environment, repo, signal)).toEqual({
+    ok: true,
+    base: advanced,
+  });
+  expect(
+    await pushWorktree(
+      temp.path,
+      { environment, parseShortstat },
+      repo,
+      worktree,
+      signal,
+    ),
+  ).toEqual({
+    branch: `cyclades/${workId}`,
+    commit,
+    diffStat: { files: 2, insertions: 1, deletions: 1 },
+  });
+  const workRef = `refs/heads/cyclades/${workId}`;
+  expect(git(bare, "rev-parse", workRef)).toBe(commit);
+  expect(git(bare, "rev-parse", "refs/heads/main")).toBe(advanced);
+  expect(git(local, "rev-parse", "HEAD")).toBe(original);
+  expect(await Bun.file(join(local, "README")).text()).toBe("original\n");
+
+  const diagnostics: string[] = [];
+  const capture = async (stderr: string) => {
+    diagnostics.push(stderr);
+  };
+  git(bare, "update-ref", workRef, advanced);
+  await expect(
+    pushWorktree(
+      temp.path,
+      { environment, parseShortstat },
+      repo,
+      worktree,
+      signal,
+      capture,
+    ),
+  ).rejects.toThrow("Git operation failed.");
+  expect(git(bare, "rev-parse", workRef)).toBe(advanced);
+  expect(diagnostics[0]).toContain("[rejected]");
+
+  git(bare, "update-ref", "-d", "refs/heads/main");
+  const failed = await refreshBase(
+    temp.path,
+    environment,
+    repo,
+    signal,
+    capture,
+  );
+  expect(failed).toEqual({ ok: false, reason: "rejected" });
+  expect(diagnostics[1]).toContain("couldn't find remote ref");
+  expect(git(local, "rev-parse", "refs/cyclades/base/main")).toBe(advanced);
+});
+
+test.each(["start", "send"] as const)(
+  "Motu handles a remote refresh failure during %s",
+  async (stage) => {
+    const workId = WorkIdSchema.parse(crypto.randomUUID());
+    const settings = config("/temporary");
+    const events: ExecutionEvent[] = [];
+    const audits: string[] = [];
+    const prompts: (string | undefined)[] = [];
+    let refreshes = 0;
+    const key = "/fixture/key";
+    const repo = settings.repos.demo;
+    if (repo === undefined) throw new Error("Missing fixture repo.");
+    repo.remote = {
+      url: "git@github.com:example/demo.git",
+      baseBranch: "main",
+      sshKeyFile: key,
+      knownHostsFile: "/fixture/known_hosts",
+    };
+    await using motu = createMotu(settings, {
+      async refreshBase(_repo, _signal, onFailure) {
+        refreshes++;
+        if (stage === "send" && refreshes === 1)
+          return { ok: true, base: "fixture" };
+        await onFailure?.(`Git error for ${key} and private-fixture`);
+        return { ok: false, reason: "network" };
+      },
+      async prepare() {
+        return {
+          path: "/temporary/work",
+          branch: `cyclades/${workId}`,
+          base: "fixture",
+          baseRef: "refs/cyclades/base/main",
+          gitMetadata: [],
+          gitWritable: [],
+          tracked: [],
+        };
+      },
+      async publish(_repo, worktree) {
+        return { branch: worktree.branch };
+      },
+      async audit(_workId, entry) {
+        if (entry.reason !== undefined) audits.push(entry.reason);
+      },
+      adapters: mockClaude(() => ({
+        async run({ text }) {
+          prompts.push(text);
+          return { type: "completed", summary: "Done." };
+        },
+        steer: () => false,
+        async interrupt() {},
+        [Symbol.dispose]() {},
+      })),
+    });
+    motu.onReport(() => {
+      const report = motu.peek();
+      if (report === undefined) return;
+      events.push(report.event);
+      motu.acknowledge(report, true);
+    });
+    motu.command({
+      jsonrpc: "2.0",
+      method: "exec.start",
+      params: {
+        workId,
+        agent: "claude",
+        motuSeq: 0,
+        repo: "demo",
+        prompt: "Start",
+      },
+    });
+    if (stage === "start") {
+      expect(
+        await until(() => events.find(({ type }) => type === "failed")),
+      ).toEqual({ workId, type: "failed", reason: "executionError" });
+      expect(prompts).toEqual([]);
+    } else {
+      await until(() => events.find(({ type }) => type === "completed"));
+      motu.command({
+        jsonrpc: "2.0",
+        method: "exec.send",
+        params: { workId, motuSeq: 2, text: "Continue" },
+      });
+      await until(() =>
+        events.filter(({ type }) => type === "completed").length === 2
+          ? true
+          : undefined,
+      );
+      expect(events.some(({ type }) => type === "failed")).toBe(false);
+      expect(prompts).toEqual(["Start", "Continue"]);
+    }
+    expect(audits).toEqual(["Git error for [redacted] and [redacted]"]);
+  },
+);
+
 test("motu ignores malformed frames and replays the same event after a lost acknowledgement", async () => {
   await using motu = createMotu(config("/temporary"), {
+    async refreshBase() {
+      throw new Error("Must not refresh a local repo.");
+    },
     async prepare() {
       throw new Error("Must not prepare.");
     },
@@ -585,7 +850,8 @@ test("delos, motu and client drive fake Claude through decision, web approval, d
   const motuPath = await token(temp.path, dataDir, "motu", "desk");
   const settings = config(temp.path);
   const repo = settings.repos.demo;
-  if (repo === undefined) throw new Error("Fixture repo is required.");
+  if (repo?.pushDestination === undefined)
+    throw new Error("Fixture push destination is required.");
   git(temp.path, "init", "--template=", "--quiet", repo.path);
   git(
     temp.path,
@@ -938,7 +1204,8 @@ test("Codex stdio resumes one thread, handles live approval and steering, and pu
   using temp = fixture();
   const settings = await codexSettings(temp.path, "flow");
   const repo = settings.repos.demo;
-  if (repo === undefined) throw new Error("Fixture repo is required.");
+  if (repo?.pushDestination === undefined)
+    throw new Error("Fixture push destination is required.");
   const dataDir = join(temp.path, "delos");
   const cliPath = await token(temp.path, dataDir, "cli", "operator");
   const motuPath = await token(temp.path, dataDir, "motu", "desk");
@@ -1083,6 +1350,9 @@ test.each([
   const workId = WorkIdSchema.parse(crypto.randomUUID());
   const events: ExecutionEvent[] = [];
   await using motu = createMotu(settings, {
+    async refreshBase() {
+      throw new Error("Must not refresh a local repo.");
+    },
     async prepare() {
       return {
         path: temp.path,
@@ -1198,7 +1468,8 @@ test("Gemini ACP resumes one session, handles live approvals, queues steering, a
   using temp = fixture();
   const settings = await geminiSettings(temp.path, "flow");
   const repo = settings.repos.demo;
-  if (repo === undefined) throw new Error("Fixture repo is required.");
+  if (repo?.pushDestination === undefined)
+    throw new Error("Fixture push destination is required.");
   const dataDir = join(temp.path, "delos");
   const cliPath = await token(temp.path, dataDir, "cli", "operator");
   const motuPath = await token(temp.path, dataDir, "motu", "desk");
@@ -1388,6 +1659,9 @@ test.each([
     let attemptedPublish = false;
     const reasons: (string | undefined)[] = [];
     await using motu = createMotu(settings, {
+      async refreshBase() {
+        throw new Error("Must not refresh a local repo.");
+      },
       async prepare() {
         return {
           path: temp.path,

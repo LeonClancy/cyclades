@@ -8,6 +8,13 @@ export const MachineNameSchema = z
   .string()
   .regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/);
 export const RepoNameSchema = MachineNameSchema;
+export const OidSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+export const DiffStatSchema = z.strictObject({
+  files: z.int().nonnegative(),
+  insertions: z.int().nonnegative(),
+  deletions: z.int().nonnegative(),
+});
+export type DiffStat = z.infer<typeof DiffStatSchema>;
 
 export type WorkId = z.infer<typeof WorkIdSchema>;
 export type MachineId = z.infer<typeof MachineIdSchema>;
@@ -174,6 +181,7 @@ const otherEvents = [
       branch: z.string().optional(),
       commit: z.string().optional(),
       pullRequest: z.string().optional(),
+      diffStat: DiffStatSchema.optional(),
     }),
   }),
   z.strictObject({

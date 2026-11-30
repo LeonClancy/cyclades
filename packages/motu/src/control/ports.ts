@@ -4,6 +4,7 @@ import type {
   ChatMode,
   ChatToolCall,
   ChatUsage,
+  DiffStat,
   ExecutionEvent,
   Machine,
   ModelName,
@@ -20,17 +21,26 @@ export { summarizeChatToolInput } from "../logic/chat";
 export type { Report } from "../logic/outbox";
 export type { ToolCall, ToolDecision } from "../logic/tools";
 
+export type GitRemote = {
+  url: string;
+  baseBranch: string;
+  sshKeyFile: string;
+  knownHostsFile: string;
+};
+
 export type Repo = {
   path: string;
   trusted: boolean;
   allowWeb: boolean;
   disabledTools: string[];
-  pushDestination: string;
+  pushDestination?: string | undefined;
+  remote?: GitRemote | undefined;
 };
 export type Worktree = {
   path: string;
   branch: string;
   base: string;
+  baseRef?: string;
   gitMetadata: string[];
   gitWritable: string[];
   tracked: string[];
@@ -174,7 +184,7 @@ type AgentAdapter =
     };
 
 export type Audit = {
-  kind: "tools" | "tool" | "finished";
+  kind: "tools" | "tool" | "finished" | "git";
   time: string;
   tools?: string[];
   tool?: string;
@@ -183,14 +193,25 @@ export type Audit = {
   reason?: string;
 };
 
+export type RefreshBaseResult =
+  | { ok: true; base: string }
+  | { ok: false; reason: "network" | "rejected" };
+export type GitFailure = (reason: string) => Promise<void>;
+
 export type MotuPorts = {
   chat?: MotuChatPorts;
   prepare(repo: Repo, workId: WorkId, signal: AbortSignal): Promise<Worktree>;
+  refreshBase(
+    repo: Repo,
+    signal: AbortSignal,
+    onFailure?: GitFailure,
+  ): Promise<RefreshBaseResult>;
   publish(
     repo: Repo,
     worktree: Worktree,
     signal: AbortSignal,
-  ): Promise<{ branch: string; commit?: string }>;
+    onFailure?: GitFailure,
+  ): Promise<{ branch: string; commit?: string; diffStat?: DiffStat }>;
   audit(workId: WorkId, entry: Audit): Promise<void>;
   adapters: Record<Agent, AgentAdapter | undefined>;
 };

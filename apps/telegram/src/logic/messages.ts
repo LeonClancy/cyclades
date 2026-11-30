@@ -289,16 +289,22 @@ export function eventMessage(event: PublishedEvent): EventMessage | undefined {
         },
       };
     }
-    case "completed":
+    case "completed": {
+      const { branch, commit, diffStat } = event.output;
       return {
         text: [
           `${work} 已完成。`,
-          event.output.branch ? `Branch　${event.output.branch}` : "",
+          branch ? `Branch　${branch}` : "",
+          commit ? `Commit　${commit.slice(0, 8)}` : "",
+          diffStat
+            ? `${diffStat.files} 個檔案，+${diffStat.insertions}／-${diffStat.deletions}`
+            : "",
           `Agent 摘要\n${event.summary}`,
         ]
           .filter(Boolean)
           .join("\n\n"),
       };
+    }
     case "failed":
       return { text: `${work} 失敗（${failureReasons[event.reason]}）。` };
     case "stopped":
