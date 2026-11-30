@@ -553,7 +553,7 @@ test("Motu validates remote settings and denies both SSH path aliases and real p
   }
 });
 
-test("Motu refreshes a remote base and pushes only the work branch with current diff statistics", async () => {
+test("Motu publishes and updates a rebased work branch against the refreshed base", async () => {
   using temp = fixture();
   const upstream = join(temp.path, "upstream");
   const local = join(temp.path, "local");
@@ -628,24 +628,30 @@ test("Motu refreshes a remote base and pushes only the work branch with current 
   expect(git(local, "rev-parse", "HEAD")).toBe(original);
   expect(await Bun.file(join(local, "README")).text()).toBe("original\n");
 
-  const diagnostics: string[] = [];
-  const capture = async (stderr: string) => {
-    diagnostics.push(stderr);
-  };
-  git(bare, "update-ref", workRef, advanced);
-  await expect(
-    pushWorktree(
+  git(worktree.path, "rebase", "refs/cyclades/base/main");
+  const rebased = git(worktree.path, "rev-parse", "HEAD");
+  expect(rebased).not.toBe(commit);
+  expect(git(worktree.path, "merge-base", commit, rebased)).toBe(base);
+  expect(
+    await pushWorktree(
       temp.path,
       { environment, parseShortstat },
       repo,
       worktree,
       signal,
-      capture,
     ),
-  ).rejects.toThrow("Git operation failed.");
-  expect(git(bare, "rev-parse", workRef)).toBe(advanced);
-  expect(diagnostics[0]).toContain("[rejected]");
+  ).toEqual({
+    branch: worktree.branch,
+    commit: rebased,
+    diffStat: { files: 1, insertions: 1, deletions: 0 },
+  });
+  expect(git(bare, "rev-parse", workRef)).toBe(rebased);
+  expect(git(bare, "rev-parse", "refs/heads/main")).toBe(advanced);
 
+  const diagnostics: string[] = [];
+  const capture = async (stderr: string) => {
+    diagnostics.push(stderr);
+  };
   git(bare, "update-ref", "-d", "refs/heads/main");
   const failed = await refreshBase(
     temp.path,
@@ -655,8 +661,54 @@ test("Motu refreshes a remote base and pushes only the work branch with current 
     capture,
   );
   expect(failed).toEqual({ ok: false, reason: "rejected" });
-  expect(diagnostics[1]).toContain("couldn't find remote ref");
+  expect(diagnostics[0]).toContain("couldn't find remote ref");
   expect(git(local, "rev-parse", "refs/cyclades/base/main")).toBe(advanced);
+});
+
+test("Motu leaves the remote unchanged when the worktree still points to its original base", async () => {
+  using temp = fixture();
+  const local = join(temp.path, "local");
+  const bare = join(temp.path, "remote.git");
+  git(temp.path, "init", "--bare", bare);
+  git(temp.path, "init", "-b", "main", local);
+  git(local, "commit", "--allow-empty", "-m", "Original base");
+  git(local, "push", "--", bare, "main");
+  const repo = {
+    path: local,
+    trusted: false,
+    allowWeb: true,
+    disabledTools: [],
+    remote: {
+      url: bare,
+      baseBranch: "main",
+      sshKeyFile: "/fixture/key",
+      knownHostsFile: "/fixture/known_hosts",
+    },
+  };
+  const environment = () => ({ GIT_ALLOW_PROTOCOL: "file" }) as const;
+  const signal = AbortSignal.timeout(10_000);
+  await refreshBase(temp.path, environment, repo, signal);
+  const workId = WorkIdSchema.parse(crypto.randomUUID());
+  const worktree = await prepareWorktree(temp.path, repo, workId, signal);
+
+  await Bun.write(join(local, "README"), "new upstream change\n");
+  git(local, "add", "README");
+  git(local, "commit", "-m", "Advance upstream");
+  git(local, "push", "--", bare, "main");
+  await refreshBase(temp.path, environment, repo, signal);
+
+  expect(
+    await pushWorktree(
+      temp.path,
+      { environment, parseShortstat },
+      repo,
+      worktree,
+      signal,
+    ),
+  ).toEqual({ branch: worktree.branch });
+  expect(git(bare, "for-each-ref", "--format=%(refname)", "refs/heads")).toBe(
+    "refs/heads/main",
+  );
 });
 
 test.each(["start", "send"] as const)(

@@ -317,6 +317,7 @@ export async function pushWorktree(
         )
       ).trim(),
     );
+    if (commit === base) return { branch };
     const shortstat = await git(
       sender.path,
       [
@@ -335,7 +336,7 @@ export async function pushWorktree(
       throw new Error("Git diff statistics are invalid.");
     const result = await runGit(
       sender.path,
-      ["push", "--", remote.url, `${commit}:${ref}`],
+      ["push", "--", remote.url, `+${commit}:${ref}`],
       signal,
       remoteGit.environment(remote),
     );
