@@ -151,7 +151,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         const writable = Object.entries(filesystem)
           .filter(([, access]) => access === "write")
           .map(([path]) => path);
-        check(writable.length === 4);
+        check(writable.length === (process.platform === "linux" ? 5 : 4));
         check(writable.every((path) => statSync(path).isDirectory()));
         check(filesystem[join(process.cwd(), ".git")] === "read");
         check(filesystem[join(process.cwd(), ".env")] === "deny");
@@ -161,6 +161,16 @@ for await (const line of createInterface({ input: process.stdin })) {
         check(
           args.includes(`"BUN_INSTALL_CACHE_DIR"=${JSON.stringify(cache)}`),
         );
+        if (process.platform === "linux") {
+          const temporary = z.string().parse(process.env.TMPDIR);
+          check(statSync(temporary).isDirectory());
+          check(
+            writable.some((path) =>
+              temporary.startsWith(`${path}/cyclades-tmp-`),
+            ),
+          );
+          check(args.includes(`"TMPDIR"=${JSON.stringify(temporary)}`));
+        }
       }
       check(args.includes('"/fixture/protected"="deny"'));
       check(args.includes('"/fixture/read-only"="read"'));

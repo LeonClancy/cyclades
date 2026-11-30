@@ -387,6 +387,7 @@ export async function prepareWorktree(
     cacheDir,
     branch,
     base,
+    gitCommonDir: common,
     gitMetadata,
     gitWritable,
     tracked,

@@ -52,6 +52,7 @@ export type Worktree = {
   branch: string;
   base: string;
   baseRef?: string;
+  gitCommonDir: string;
   gitMetadata: string[];
   gitWritable: string[];
   tracked: string[];

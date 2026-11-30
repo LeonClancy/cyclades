@@ -1,5 +1,5 @@
-import { existsSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { existsSync, mkdtempSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   type Effort,
   EffortSchema,
@@ -156,6 +156,17 @@ function tomlTable(entries: Iterable<readonly [string, string]>) {
 }
 
 const pathGlob = /[[\]*?]/;
+// The platform roots included in Codex 0.172's Linux :minimal policy.
+const linuxSystemRoots = [
+  "/bin",
+  "/sbin",
+  "/usr",
+  "/etc",
+  "/lib",
+  "/lib64",
+  "/nix/store",
+  "/run/current-system/sw",
+];
 
 function below(path: string, root: string) {
   return (
@@ -163,24 +174,15 @@ function below(path: string, root: string) {
   );
 }
 
-function filesystemPermissions(settings: SessionSettings) {
+function filesystemPermissions(settings: SessionSettings, linux: boolean) {
   const { worktree, environment } = settings;
   const paths = new Map<string, string>();
-  const workspaceRoots = [worktree.path, ...worktree.gitWritable];
-  const writableRoots = [...workspaceRoots];
-  if (process.platform === "linux") {
-    for (const [name, path] of [
-      [":slash_tmp", "/tmp"],
-      [":tmpdir", environment.TMPDIR],
-    ] as const) {
-      if (path === undefined || !isAbsolute(path) || !existsSync(path))
-        continue;
-      const root = realpathSync(path);
-      // Inherited temp writes would cover other worktrees and their Git refs.
-      if (workspaceRoots.some((path) => below(path, root)))
-        paths.set(name, "read");
-      else writableRoots.push(root);
-    }
+  const writableRoots = [worktree.path, ...worktree.gitWritable];
+  if (linux) {
+    paths.set(":minimal", "read");
+    paths.set(worktree.path, "write");
+    for (const entry of ["refs", "logs", "packed-refs", "shallow"])
+      paths.set(join(worktree.gitCommonDir, entry), "read");
   }
   for (const path of worktree.gitWritable) paths.set(path, "write");
   for (const path of worktree.gitMetadata) paths.set(path, "read");
@@ -188,12 +190,34 @@ function filesystemPermissions(settings: SessionSettings) {
 
   const denied = [...settings.deniedPaths];
   if (settings.configDir !== undefined) denied.push(settings.configDir);
-  if (environment.HOME !== undefined)
-    denied.push(resolve(environment.HOME, ".codex"));
+  const defaultHome =
+    environment.HOME === undefined
+      ? undefined
+      : resolve(environment.HOME, ".codex");
+  if (defaultHome !== undefined) denied.push(defaultHome);
+  const codexHome = settings.configDir ?? defaultHome;
+  const isolatedCodexHomes = new Set<string>();
+  if (linux && codexHome !== undefined) {
+    const homes = [resolve(codexHome)];
+    if (existsSync(codexHome)) homes.push(realpathSync(codexHome));
+    // Codex adds one exact read mount for its generated public CA. The
+    // parent deny can be omitted only if no other grant exposes its contents.
+    const roots = [...linuxSystemRoots, ...paths.keys()].filter(isAbsolute);
+    if (
+      !homes.some((home) =>
+        roots.some(
+          (root) => home === root || below(home, root) || below(root, home),
+        ),
+      )
+    )
+      for (const home of homes) isolatedCodexHomes.add(home);
+    denied.push(join(codexHome, "auth.json"));
+  }
   const targets = new Set<string>();
   for (let path of denied) {
+    if (isolatedCodexHomes.has(resolve(path))) continue;
     if (
-      process.platform === "linux" &&
+      linux &&
       !pathGlob.test(path) &&
       writableRoots.some((root) => below(path, root))
     ) {
@@ -219,7 +243,11 @@ function filesystemPermissions(settings: SessionSettings) {
   return tomlTable(paths);
 }
 
-function launchArgs(settings: SessionSettings) {
+export function launchArgs(
+  settings: SessionSettings,
+  platform = process.platform,
+) {
+  const linux = platform === "linux";
   const { worktree, allowedDomains, environment } = settings;
   const shellEnv = Object.entries(environment).filter(
     ([name]) =>
@@ -234,8 +262,8 @@ function launchArgs(settings: SessionSettings) {
   const domains = tomlTable(allowedDomains.map((domain) => [domain, "allow"]));
   const options = [
     'default_permissions="cyclades"',
-    'permissions.cyclades.extends=":workspace"',
-    `permissions.cyclades.filesystem=${filesystemPermissions(settings)}`,
+    ...(linux ? [] : ['permissions.cyclades.extends=":workspace"']),
+    `permissions.cyclades.filesystem=${filesystemPermissions(settings, linux)}`,
     `permissions.cyclades.network={enabled=true,mode="limited",domains=${domains},allow_local_binding=false,allow_upstream_proxy=false}`,
     "features.network_proxy=true",
     `approval_policy={granular={${Object.entries(approvalPolicy.granular)
@@ -335,9 +363,16 @@ export function createCodexSession(
   let usage = { inputTokens: 0, outputTokens: 0 };
   const cwd = settings.worktree.path;
   const env = { ...settings.environment };
+  if (process.platform === "linux") {
+    // Keep temporary files inside the existing per-work Git write grant.
+    env.TMPDIR = mkdtempSync(
+      join(dirname(settings.worktree.cacheDir), "cyclades-tmp-"),
+    );
+  }
+  const args = launchArgs({ ...settings, environment: env });
   if (settings.configDir !== undefined) env.CODEX_HOME = settings.configDir;
   else delete env.CODEX_HOME;
-  const rpc = spawnCodexRpc(launchArgs(settings), cwd, env, onCall, () => {
+  const rpc = spawnCodexRpc(args, cwd, env, onCall, () => {
     active?.finished.resolve(executionError);
   });
 
